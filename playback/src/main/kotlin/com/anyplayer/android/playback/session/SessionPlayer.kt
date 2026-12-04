@@ -127,8 +127,8 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
     }
     override fun handleSetMediaItems(mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long): ListenableFuture<*> {
         val q = engine.queue.value
-        val resolved = mediaItems.mapNotNull { requested -> q.entries.firstOrNull { it.uid.toString() == requested.mediaId }
-            ?: q.entries.firstOrNull { trackIdsMatch(it.track.id, requested.mediaId) } }
+        val ids = QueueMediaIds(q)
+        val resolved = mediaItems.mapNotNull { ids.resolve(it.mediaId) }
         if (resolved.isNotEmpty() && resolved.map { it.uid }.toSet() != q.entries.map { it.uid }.toSet()) {
             engine.setQueue(resolved.map { it.track }, startIndex.coerceIn(resolved.indices), autoPlay = false)
             if (startPositionMs != C.TIME_UNSET) engine.seekTo(startPositionMs)

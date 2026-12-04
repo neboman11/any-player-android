@@ -14,6 +14,7 @@ import com.anyplayer.android.core.model.*
 import com.anyplayer.android.playback.PlaybackEngine
 import com.anyplayer.android.playback.PlaybackNotifications
 import com.anyplayer.android.playback.R
+import com.anyplayer.android.playback.session.QueueMediaIds
 import com.anyplayer.android.playback.session.SessionPlayer
 import com.anyplayer.android.playback.session.toMediaItem
 import com.google.common.collect.ImmutableList
@@ -96,8 +97,8 @@ class AnyPlayerMediaLibraryService : MediaLibraryService() {
         override fun onSetMediaItems(session: MediaSession, controller: MediaSession.ControllerInfo, mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = future {
             withTimeoutOrNull(5000) { engine.awaitRestored() }
             val q = engine.queue.value
-            val matches = mediaItems.mapNotNull { requested -> q.entries.firstOrNull { it.uid.toString() == requested.mediaId }
-                ?: q.entries.firstOrNull { trackIdsMatch(it.track.id, requested.mediaId) } }
+            val ids = QueueMediaIds(q)
+            val matches = mediaItems.mapNotNull { ids.resolve(it.mediaId) }
             val same = matches.isNotEmpty() && matches.map { it.uid }.toSet() == q.entries.map { it.uid }.toSet()
             if (same || matches.isEmpty()) MediaSession.MediaItemsWithStartPosition(queueItems(), q.cursor.coerceAtLeast(0), engine.positionMs())
             else MediaSession.MediaItemsWithStartPosition(matches.map { it.toMediaItem() }, startIndex.coerceIn(matches.indices), startPositionMs)
@@ -107,12 +108,14 @@ class AnyPlayerMediaLibraryService : MediaLibraryService() {
                 .setMediaMetadata(MediaMetadata.Builder().setIsBrowsable(true).setIsPlayable(false).setTitle("Any Player").build()).build(), params))
         override fun onGetChildren(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, parentId: String, page: Int, pageSize: Int, params: LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
             val from = (page.toLong() * pageSize).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
-            val items = if (parentId == "root" && page >= 0 && pageSize > 0) queueItems().drop(from).take(pageSize) else emptyList()
+            val q = engine.queue.value
+            val items = if (parentId == "root" && page >= 0 && pageSize > 0 && from < q.order.size)
+                q.order.subList(from, (from.toLong() + pageSize).coerceAtMost(q.order.size.toLong()).toInt()).map { q.entries[it].toMediaItem() } else emptyList()
             return Futures.immediateFuture(LibraryResult.ofItemList(items, params))
         }
         override fun onGetItem(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, mediaId: String): ListenableFuture<LibraryResult<MediaItem>> {
             val q = engine.queue.value
-            val entry = q.entries.firstOrNull { it.uid.toString() == mediaId } ?: q.entries.firstOrNull { trackIdsMatch(it.track.id, mediaId) }
+            val entry = QueueMediaIds(q).resolve(mediaId)
             return Futures.immediateFuture(entry?.let { LibraryResult.ofItem(it.toMediaItem(), null) } ?: LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
         }
     }

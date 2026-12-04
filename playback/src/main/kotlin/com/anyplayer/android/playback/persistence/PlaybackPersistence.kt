@@ -31,6 +31,8 @@ class RoomPlaybackPersistence @Inject constructor(
 ) : PlaybackPersistence {
     private val json = AppJson
     private val mutex = Mutex()
+    /** Entries list last committed to `queue_entries`; QueueOps keeps the instance when only the order changes. */
+    private var writtenEntries: List<QueueEntry>? = null
     override suspend fun restore(): QueueState = withContext(Dispatchers.IO) {
         migrator.migrate()
         val snapshot = database.queueDao().snapshot()
@@ -41,9 +43,15 @@ class RoomPlaybackPersistence @Inject constructor(
         require(order.size == entries.size) { "Persisted queue order is incomplete" }
         QueueState(entries, order, order.indexOfFirst { entries[it].uid == meta.cursorUid },
             contentVersion = meta.contentVersion, nextUid = (entries.maxOfOrNull { it.uid } ?: 0) + 1)
+            .also { mutex.withLock { writtenEntries = entries } }
     }
     override suspend fun writeContent(queue: QueueState) = withContext(Dispatchers.IO) {
-        mutex.withLock { database.queueDao().replace(queue.toRows(json), queue.toMeta()) }
+        mutex.withLock {
+            // Shuffle toggles only reorder: rewrite the meta row, not every JSON-encoded entry.
+            if (queue.entries === writtenEntries) database.queueDao().insertMeta(queue.toMeta())
+            else database.queueDao().replace(queue.toRows(json), queue.toMeta())
+            writtenEntries = queue.entries
+        }
     }
     override suspend fun writeCursor(queue: QueueState) = withContext(Dispatchers.IO) {
         mutex.withLock { database.queueDao().updateCursor(queue.current?.uid, queue.contentVersion) }

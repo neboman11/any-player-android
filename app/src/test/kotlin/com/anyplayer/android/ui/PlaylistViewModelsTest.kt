@@ -94,6 +94,21 @@ class PlaylistViewModelsTest {
         assertEquals("Title line\tArtist name\tAlbum", TrackTables.clipboardText(listOf(track(title = "Title\nline", artist = "Artist\tname").copy(album = "Album"))))
     }
 
+    @Test fun durationAndQualityLabelsMatchFormatterOutput() {
+        assertEquals("0:00", formatDuration(null))
+        assertEquals("0:09", formatDuration(9_999))
+        assertEquals("12:05", formatDuration(725_000))
+        assertEquals("1:00:00", formatDuration(3_600_000))
+        assertEquals("10:07:03", formatDuration(36_423_000))
+        fun quality(hz: Int?, kbps: Int? = null) = qualityLabel(track("q", "Q").copy(sampleRateHz = hz, bitrateKbps = kbps))
+        assertNull(quality(null))
+        assertEquals("320 kbps • 44.1 kHz", quality(44_100, 320))
+        assertEquals("48 kHz", quality(48_000))
+        assertEquals("22.1 kHz", quality(22_050))
+        assertEquals("11.0 kHz", quality(11_025))
+        assertEquals("0.1 kHz", quality(50))
+    }
+
     @Test fun listCreateDeleteAndRefreshUseRepositoryFlows() = runTest(dispatcher) {
         val playlists = UiPlaylists()
         val vm = PlaylistsViewModel(UiCatalog(), playlists, RecordingEngine(), dispatcher).also { viewModels += it }

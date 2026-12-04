@@ -31,13 +31,14 @@ class RoomPlaylistRepository @Inject constructor(
     private val fetches = Semaphore(4)
     private suspend fun <T> locked(id: String, block: suspend () -> T): T = locks.getOrPut(id) { Mutex() }.withLock { block() }
 
-    override val customPlaylists = dao.observeAll().map { rows -> rows.map { it.toModel() } }
-    override fun observePlaylist(id: String) = dao.observe(id).map { it?.toModel() }
+    // Room re-queries on any write to an observed table; identical rows are dropped before mapping/decoding.
+    override val customPlaylists = dao.observeAll().distinctUntilChanged().map { rows -> rows.map { it.toModel() } }
+    override fun observePlaylist(id: String) = dao.observe(id).distinctUntilChanged().map { it?.toModel() }
     @OptIn(ExperimentalCoroutinesApi::class)
-    override fun observeTracks(id: String): Flow<List<Track>> = dao.observe(id).flatMapLatest { playlist ->
-        when (playlist?.playlistType) {
-            PlaylistType.STANDARD -> dao.observeTracks(id).map { rows -> rows.map { it.toTrack() } }
-            PlaylistType.UNION -> cache.observe("u:$id").map { rows -> rows.map { AppJson.decodeFromString<Track>(it.trackJson) } }
+    override fun observeTracks(id: String): Flow<List<Track>> = dao.observe(id).map { it?.playlistType }.distinctUntilChanged().flatMapLatest { type ->
+        when (type) {
+            PlaylistType.STANDARD -> dao.observeTracks(id).distinctUntilChanged().map { rows -> rows.map { it.toTrack() } }
+            PlaylistType.UNION -> cache.observe("u:$id").distinctUntilChanged().map { rows -> rows.map { AppJson.decodeFromString<Track>(it.trackJson) } }
             null -> flowOf(emptyList())
         }
     }.flowOn(Dispatchers.Default)

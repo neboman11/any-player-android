@@ -3,7 +3,6 @@ package com.anyplayer.android.ui.components
 import androidx.compose.runtime.Immutable
 import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.Track
-import java.util.Locale
 
 enum class TrackSortColumn(val label: String) {
     TITLE("Title"),
@@ -50,32 +49,34 @@ enum class TrackRowAction(val label: String) {
 
 object TrackTables {
     /** Sorts (stable, by original index on ties) then filters on title/artist/album substrings. */
-    fun buildRows(tracks: List<Track>, sort: TrackSort, filter: String): List<TrackRowUi> {
-        val indexed = tracks.indices.toMutableList()
-        val column = sort.column
-        if (column != null) {
-            val comparator: Comparator<Int> = when (column) {
-                TrackSortColumn.TITLE -> compareBy(String.CASE_INSENSITIVE_ORDER) { tracks[it].title }
-                TrackSortColumn.ARTIST -> compareBy(String.CASE_INSENSITIVE_ORDER) { tracks[it].artist }
-                TrackSortColumn.ALBUM -> compareBy(String.CASE_INSENSITIVE_ORDER) { tracks[it].album.orEmpty() }
-                TrackSortColumn.DURATION -> compareBy { tracks[it].durationMs ?: 0L }
-                TrackSortColumn.SOURCE -> compareBy { tracks[it].source.name }
-            }
-            indexed.sortWith(if (sort.ascending) comparator else comparator.reversed())
+    fun buildRows(tracks: List<Track>, sort: TrackSort, filter: String): List<TrackRowUi> =
+        select(tracks.mapIndexed(::rowFor), sortedOrder(tracks, sort), filter)
+
+    /** Display order of [tracks] for [sort]; null means the original order. */
+    fun sortedOrder(tracks: List<Track>, sort: TrackSort): List<Int>? {
+        val column = sort.column ?: return null
+        val comparator: Comparator<Int> = when (column) {
+            TrackSortColumn.TITLE -> compareBy(String.CASE_INSENSITIVE_ORDER) { tracks[it].title }
+            TrackSortColumn.ARTIST -> compareBy(String.CASE_INSENSITIVE_ORDER) { tracks[it].artist }
+            TrackSortColumn.ALBUM -> compareBy(String.CASE_INSENSITIVE_ORDER) { tracks[it].album.orEmpty() }
+            TrackSortColumn.DURATION -> compareBy { tracks[it].durationMs ?: 0L }
+            TrackSortColumn.SOURCE -> compareBy { tracks[it].source.name }
         }
+        return tracks.indices.sortedWith(if (sort.ascending) comparator else comparator.reversed())
+    }
+
+    /** Prebuilt [rows] (indexed by original position) in [order], keeping title/artist/album matches of [filter]. */
+    fun select(rows: List<TrackRowUi>, order: List<Int>?, filter: String): List<TrackRowUi> {
         val needle = filter.trim()
-        return indexed.mapNotNull { index ->
-            val track = tracks[index]
-            if (needle.isNotEmpty() &&
-                !track.title.contains(needle, ignoreCase = true) &&
-                !track.artist.contains(needle, ignoreCase = true) &&
-                track.album?.contains(needle, ignoreCase = true) != true
-            ) {
-                null
-            } else {
-                rowFor(index, track)
-            }
+        if (needle.isEmpty()) return if (order == null) rows else order.map(rows::get)
+        val result = ArrayList<TrackRowUi>()
+        for (position in rows.indices) {
+            val row = rows[order?.get(position) ?: position]
+            val track = row.track
+            if (track.title.contains(needle, ignoreCase = true) || track.artist.contains(needle, ignoreCase = true) ||
+                track.album?.contains(needle, ignoreCase = true) == true) result += row
         }
+        return result
     }
 
     fun rowFor(index: Int, track: Track) = TrackRowUi(
@@ -105,10 +106,11 @@ fun formatDuration(durationMs: Long?): String {
     val hours = totalSeconds / 3600L
     val minutes = (totalSeconds % 3600L) / 60L
     val seconds = totalSeconds % 60L
-    return if (hours > 0) {
-        String.format(Locale.ROOT, "%d:%02d:%02d", hours, minutes, seconds)
-    } else {
-        String.format(Locale.ROOT, "%d:%02d", minutes, seconds)
+    return buildString(8) {
+        if (hours > 0) { append(hours).append(':'); if (minutes < 10) append('0') }
+        append(minutes).append(':')
+        if (seconds < 10) append('0')
+        append(seconds)
     }
 }
 
@@ -127,8 +129,9 @@ fun qualityLabel(track: Track): String? {
     if (bitrate > 0) parts += "$bitrate kbps"
     val sampleRate = track.sampleRateHz ?: 0
     if (sampleRate > 0) {
-        val khz = sampleRate / 1000.0
-        parts += if (khz % 1.0 == 0.0) "${khz.toInt()} kHz" else String.format(Locale.ROOT, "%.1f kHz", khz)
+        // One decimal, rounded half up like "%.1f"; whole kHz without a decimal.
+        val tenths = (sampleRate + 50) / 100
+        parts += if (sampleRate % 1000 == 0) "${sampleRate / 1000} kHz" else "${tenths / 10}.${tenths % 10} kHz"
     }
     return if (parts.isEmpty()) null else parts.joinToString(" • ")
 }

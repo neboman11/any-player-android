@@ -56,14 +56,21 @@ internal object VoiceProcessor {
         val block = (0.4 * fs).toInt()
         val step = (0.1 * fs).toInt()
         val powers = if (z.size < block) {
-            listOf(meanSquare(z, 0, z.size))
+            doubleArrayOf(meanSquare(z, 0, z.size))
         } else {
-            (0..(z.size - block) step step).map { meanSquare(z, it, block) }
+            DoubleArray((z.size - block) / step + 1) { meanSquare(z, it * step, block) }
         }
-        val absolute = powers.filter { blockLoudness(it) > -70.0 }
-        if (absolute.isEmpty()) return Double.NEGATIVE_INFINITY
-        val relativeGate = blockLoudness(absolute.average()) - 10.0
-        return blockLoudness(absolute.filter { blockLoudness(it) > relativeGate }.average())
+        val absolute = gatedAverage(powers, -70.0)
+        if (absolute.isNaN()) return Double.NEGATIVE_INFINITY
+        return blockLoudness(gatedAverage(powers, maxOf(-70.0, blockLoudness(absolute) - 10.0)))
+    }
+
+    /** Mean power of the blocks louder than [gate] LUFS; NaN when none pass. */
+    private fun gatedAverage(powers: DoubleArray, gate: Double): Double {
+        var sum = 0.0
+        var count = 0
+        for (power in powers) if (blockLoudness(power) > gate) { sum += power; count++ }
+        return if (count == 0) Double.NaN else sum / count
     }
 
     private fun meanSquare(z: DoubleArray, from: Int, count: Int): Double {
@@ -101,7 +108,7 @@ internal object VoiceProcessor {
                 2 * abs(over) < kneeDb -> (1 / ratio - 1) * (over + kneeDb / 2).pow(2) / (2 * kneeDb)
                 else -> (1 / ratio - 1) * over
             }
-            x[i] *= dbToLinear(reductionDb)
+            if (reductionDb != 0.0) x[i] *= dbToLinear(reductionDb)
         }
     }
 
@@ -113,10 +120,23 @@ internal object VoiceProcessor {
     private fun limit(x: DoubleArray, fs: Double, ceiling: Double, lookaheadMs: Double, releaseMs: Double) {
         val window = max(1, (lookaheadMs / 1000 * fs).toInt())
         val needed = DoubleArray(x.size) { min(1.0, ceiling / max(abs(x[it]), 1e-12)) }
-        val minimum = DoubleArray(x.size) { i ->
-            var m = 1.0
-            for (k in i until min(x.size, i + window)) m = min(m, needed[k])
-            m
+        // Forward window minimum over needed[i until i + window], O(n) with a monotonic deque.
+        val minimum = DoubleArray(x.size)
+        val deque = IntArray(x.size)
+        var head = 0
+        var tail = 0
+        for (j in x.indices) {
+            while (tail > head && needed[deque[tail - 1]] >= needed[j]) tail--
+            deque[tail++] = j
+            val start = j - window + 1
+            if (start >= 0) {
+                if (deque[head] < start) head++
+                minimum[start] = needed[deque[head]]
+            }
+        }
+        for (start in max(0, x.size - window + 1) until x.size) {
+            while (deque[head] < start) head++
+            minimum[start] = needed[deque[head]]
         }
         val release = exp(-1.0 / (releaseMs / 1000 * fs))
         var running = 0.0
