@@ -49,8 +49,9 @@ abstract class CustomPlaylistDao {
     abstract suspend fun nextSourcePosition(id: String): Int
     @Query("UPDATE custom_playlists SET trackCount = (SELECT COUNT(*) FROM playlist_tracks WHERE playlistId = :id), updatedAt = :now WHERE id = :id")
     abstract suspend fun updateTrackCount(id: String, now: String)
-    /** Plain (re)materialization: count only. Legacy never moved a union up the list for Play/Open. */
-    @Query("UPDATE custom_playlists SET trackCount = :count WHERE id = :id")
+    /** Plain (re)materialization: count only. Legacy never moved a union up the list for Play/Open.
+     * An unchanged count touches no row, so it does not invalidate playlist observers (or trigger a sync export). */
+    @Query("UPDATE custom_playlists SET trackCount = :count WHERE id = :id AND trackCount != :count")
     abstract suspend fun materialized(id: String, count: Int)
     @Query("UPDATE custom_playlists SET updatedAt = :now WHERE id = :id")
     abstract suspend fun touch(id: String, now: String)

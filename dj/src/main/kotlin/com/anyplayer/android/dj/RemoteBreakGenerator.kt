@@ -16,35 +16,55 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 
+/** Asks the sync server to write and voice one break, then levels the returned speech locally. */
 class RemoteBreakGenerator internal constructor(
     http: OkHttpClient, private val sync: SyncSettingsStore, private val settings: DjSettingsStore,
-    private val voices: VoiceSynthesizer, private val diagnostics: DjDiagnostics,
+    private val diagnostics: DjDiagnostics,
 ) {
     private val client = http.newBuilder().readTimeout(5, TimeUnit.MINUTES).callTimeout(6, TimeUnit.MINUTES).build()
     @Serializable private data class BodyPassage(@SerialName("chunk_id") val chunkId: Long, val text: String, val source: String)
     @Serializable private data class Body(val title: String, val artist: String, val passages: List<BodyPassage>,
         @SerialName("voice_id") val voiceId: String? = null)
-    suspend fun generate(track: Track, passages: Passages, file: File): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val account = sync.djAccount()
-            if (account.base.isBlank()) return@withContext false
-            val body = Json.encodeToString(Body(track.title, track.artist,
-                passages.passages.map { BodyPassage(it.chunkId, it.text, it.source) }, settings.awaitLoaded().selectedVoiceId))
-            client.newCall(account.request("v1/dj-breaks").post(body.toRequestBody("application/json".toMediaType())).build())
-                .await().use { response ->
-                    if (response.code == 204) { diagnostics.log("DjRemote", "Server fact-check rejected script"); return@withContext false }
-                    if (response.code != 200) {
-                        diagnostics.log("DjRemote", describeFailure(response.code, null,
-                            "This sync server doesn't have AI DJ break generation configured yet. Ask the server admin."))
-                        return@withContext false
-                    }
-                    val input = response.body?.byteStream() ?: return@withContext false
-                    input.use { stream -> file.outputStream().use { stream.copyTo(it) } }
+
+    suspend fun generate(track: Track, passages: Passages, file: File): Boolean = try {
+        val wave = fetch(track, passages)
+        wave != null && finish(wave, file)
+    } catch (e: Throwable) {
+        if (e is CancellationException) throw e
+        diagnostics.log("DjRemote", "Remote break generation failed", e); false
+    }
+
+    private suspend fun fetch(track: Track, passages: Passages): ByteArray? = withContext(Dispatchers.IO) {
+        val account = sync.djAccount()
+        if (account.base.isBlank()) return@withContext null
+        val body = Json.encodeToString(Body(track.title, track.artist,
+            passages.passages.map { BodyPassage(it.chunkId, it.text, it.source) }, settings.awaitLoaded().selectedVoiceId))
+        client.newCall(account.request("v1/dj-breaks").post(body.toRequestBody(JSON)).build()).await().use { response ->
+            when (response.code) {
+                200 -> response.body?.bytes()
+                204 -> { diagnostics.log("DjRemote", "Server fact-check rejected script"); null }
+                else -> {
+                    diagnostics.log("DjRemote", describeFailure(response.code, null,
+                        "This sync server doesn't have AI DJ break generation configured yet. Ask the server admin."))
+                    null
                 }
-            voices.normalizeWaveFile(file)
-        } catch (e: Throwable) {
-            if (e is CancellationException) throw e
-            diagnostics.log("DjRemote", "Remote break generation failed", e); false
+            }
         }
     }
+
+    /** Decodes, processes and re-encodes in memory so the file is written exactly once. */
+    private suspend fun finish(wave: ByteArray, file: File): Boolean {
+        val level = settings.awaitLoaded().voiceLevel.coerceIn(0.5f, 2f)
+        val encoded = withContext(Dispatchers.Default) {
+            val audio = try { Wav.decode(wave) } catch (e: IllegalArgumentException) {
+                diagnostics.log("DjRemote", "Server audio could not be decoded", e); return@withContext null
+            }
+            VoiceProcessor.process(audio.samples, audio.sampleRate, level).takeIf { it.isNotEmpty() }
+                ?.let { Wav.encodePcm16(it, audio.sampleRate) }
+        } ?: return false
+        withContext(Dispatchers.IO) { file.writeBytes(encoded) }
+        return true
+    }
+
+    private companion object { val JSON = "application/json".toMediaType() }
 }

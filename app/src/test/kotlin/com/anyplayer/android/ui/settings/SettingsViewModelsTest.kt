@@ -228,13 +228,6 @@ class SettingsViewModelsTest {
         runCurrent(); vm.editVoiceLevel(9f); vm.commitVoiceLevel()
         assertEquals(listOf(2f), dj.levelWrites)
     }
-    @Test fun pickerAllowsSwitchAndRetryButNotConcurrentDownload() {
-        val model = com.anyplayer.android.dj.ModelDescriptor("new", "New model", "1", 0, "")
-        val catalog = com.anyplayer.android.dj.ArtifactCatalogState(items = listOf(model), selectedId = "new", activeId = "old")
-        assertTrue(canDownload(catalog, com.anyplayer.android.dj.ArtifactDownloadState.Ready(java.io.File("old"))))
-        assertTrue(canDownload(catalog, com.anyplayer.android.dj.ArtifactDownloadState.Failed("offline")))
-        assertFalse(canDownload(catalog, com.anyplayer.android.dj.ArtifactDownloadState.Downloading(0.5f)))
-    }
     @Test fun stateImportAppliesReturnedPlaybackSettingsToEngine() = runTest(dispatcher) {
         val engine = FakeEngine()
         val transfer = FakeTransfer().apply { summary = ImportSummary(playbackSettings = ImportedPlaybackSettings(37, true, RepeatMode.ALL)) }

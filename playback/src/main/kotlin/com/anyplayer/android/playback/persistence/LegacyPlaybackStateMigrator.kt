@@ -58,8 +58,12 @@ class LegacyPlaybackStateMigrator @Inject constructor(
     private val json = AppJson
     suspend fun migrate() = withContext(Dispatchers.IO) {
         mutex.withLock {
+            // Opening the encrypted file costs a Keystore/Tink keyset load on every cold start; skip it once retired.
+            val plain = context.getSharedPreferences("player_settings", Context.MODE_PRIVATE)
+            if (plain.getBoolean(MIGRATED_KEY, false)) return@withLock
             val prefs = secure.open(SecurePrefs.PLAYBACK_STATE)
-            val encoded = prefs.getString("status", null) ?: return@withLock
+            val encoded = prefs.getString("status", null)
+            if (encoded == null) { plain.edit().putBoolean(MIGRATED_KEY, true).apply(); return@withLock }
             val legacy = json.decodeFromString<LegacyPlaybackState>(encoded)
             val flags = legacy.toSettings()
             settings.awaitLoaded()
@@ -80,6 +84,8 @@ class LegacyPlaybackStateMigrator @Inject constructor(
                 .putBoolean("aiDjEnabled", flags.aiDjEnabled)
                 .putBoolean("showDjEntriesInQueue", flags.showDjEntriesInQueue).commit())
             check(prefs.edit().remove("status").commit()) { "Could not retire legacy playback state" }
+            plain.edit().putBoolean(MIGRATED_KEY, true).apply()
         }
     }
+    private companion object { const val MIGRATED_KEY = "legacyPlaybackStateRetired" }
 }

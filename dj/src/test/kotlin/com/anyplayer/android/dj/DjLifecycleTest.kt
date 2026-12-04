@@ -1,10 +1,10 @@
 package com.anyplayer.android.dj
 
-import android.content.ComponentCallbacks2
 import android.content.Context
 import com.anyplayer.android.core.model.*
 import com.anyplayer.android.data.settings.*
 import com.anyplayer.android.playback.*
+import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -24,7 +24,7 @@ class DjLifecycleTest {
         override fun update(transform: (PlayerSettings) -> PlayerSettings) { settings.value = transform(settings.value) }
     }
     private class DjPrefs : DjSettingsStore {
-        override val settings = MutableStateFlow(DjSettings(remoteGeneration = false))
+        override val settings = MutableStateFlow(DjSettings())
         var failWrites = false
         override suspend fun awaitLoaded() = settings.value
         override suspend fun update(transform: (DjSettings) -> DjSettings) {
@@ -32,56 +32,42 @@ class DjLifecycleTest {
             settings.value = transform(settings.value)
         }
     }
-    @Test fun `hiding UI keeps native models while background and low memory release them`() = runTest {
+
+    @Test fun `startup reclaims removed on-device model and voice files but keeps passages`() = runTest {
+        val files = temporary.root
+        File(files, "dj_models/gemma/1.task").apply { parentFile!!.mkdirs(); writeText("model") }
+        File(files, "dj_tts/voice/active-voice.json").apply { parentFile!!.mkdirs(); writeText("{}") }
+        File(files, "dj_filler/stale.wav").apply { parentFile!!.mkdirs(); writeText("wav") }
         val context = mock(Context::class.java)
-        `when`(context.filesDir).thenReturn(temporary.root)
+        `when`(context.filesDir).thenReturn(files)
         val engine = mock(PlaybackEngine::class.java)
         val events = MutableSharedFlow<EngineEvent>()
         `when`(engine.queue).thenReturn(MutableStateFlow(QueueState()))
         `when`(engine.player).thenReturn(MutableStateFlow(PlayerState()))
         `when`(engine.events).thenReturn(events)
-        val local = mock(OnDeviceBreakGenerator::class.java)
-        val coordinator = DjCoordinator(context, engine, PlayerPrefs(), DjPrefs(), mock(PassageRepository::class.java),
-            mock(RemoteBreakGenerator::class.java), local, DjDiagnostics(), backgroundScope)
+        DjCoordinator(context, engine, PlayerPrefs(), mock(PassageRepository::class.java),
+            mock(RemoteBreakGenerator::class.java), DjDiagnostics(), backgroundScope)
         events.subscriptionCount.first { it > 0 }
-        runCurrent()
-        coordinator.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
-        runCurrent()
-        verifyNoInteractions(local)
-        coordinator.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
-        runCurrent()
-        verify(local, times(1)).release()
-        coordinator.onLowMemory()
-        runCurrent()
-        verify(local, times(2)).release()
+        assertFalse(File(files, "dj_models").exists())
+        assertFalse(File(files, "dj_tts").exists())
+        assertTrue(File(files, "dj_filler").isDirectory)
+        assertFalse(File(files, "dj_filler/stale.wav").exists())
     }
 
-    @Suppress("UNCHECKED_CAST")
-    @Test fun `initialization and persisted download selection failures are logged not uncaught`() = runTest {
-        val models = mock(ArtifactStore::class.java) as ArtifactStore<ModelDescriptor>
-        val voices = mock(ArtifactStore::class.java) as ArtifactStore<VoiceDescriptor>
-        val descriptor = ModelDescriptor("model", "Model", "1", 1, "0".repeat(64))
-        `when`(models.catalog).thenReturn(MutableStateFlow(ArtifactCatalogState(items = listOf(descriptor), defaultId = "model")))
-        `when`(voices.catalog).thenReturn(MutableStateFlow(ArtifactCatalogState()))
-        `when`(models.download).thenReturn(MutableStateFlow(ArtifactDownloadState.NotDownloaded))
-        `when`(voices.download).thenReturn(MutableStateFlow(ArtifactDownloadState.NotDownloaded))
-        `when`(models.downloaded).thenReturn(MutableStateFlow(emptyList()))
-        `when`(voices.downloaded).thenReturn(MutableStateFlow(emptyList()))
-        doAnswer { throw IOException("migration disk full") }.`when`(models).initialize()
-        doAnswer { throw IllegalStateException("incomplete voice") }.`when`(voices).initialize()
+    @Test fun `persisted voice selection failures are logged not uncaught`() = runTest {
+        val voices = mock(VoiceCatalog::class.java)
+        `when`(voices.catalog).thenReturn(MutableStateFlow(VoiceCatalogState(items = listOf(DjVoice("voice", "Voice")))))
         val coordinator = mock(DjCoordinator::class.java)
         `when`(coordinator.songsAway).thenReturn(MutableStateFlow(null))
         `when`(coordinator.preparationStatus).thenReturn(MutableStateFlow(PreparationStatus.NOT_STARTED))
         val prefs = DjPrefs().apply { failWrites = true }
         val logs = DjDiagnostics()
-        val controller = DefaultDjController(PlayerPrefs(), prefs, coordinator, models, voices,
-            mock(OnDeviceBreakGenerator::class.java), logs, backgroundScope)
+        val controller = DefaultDjController(PlayerPrefs(), prefs, coordinator, voices, logs, backgroundScope)
+        runCurrent()
+        controller.selectVoice("voice")
+        controller.setVoiceLevel(1.5f)
         runCurrent()
         assertEquals(2, logs.entries.value.size)
-        controller.downloadModel()
-        runCurrent()
-        assertEquals(3, logs.entries.value.size)
         assertTrue(logs.entries.value.all { it.message.startsWith("DJ action failed") })
-        verify(models, never()).downloadSelected()
     }
 }

@@ -367,6 +367,63 @@ class DefaultSyncEngineTest {
     private fun pushedCurrentId(push: okhttp3.mockwebserver.RecordedRequest) =
         json(push.body.readUtf8())["data"]!!.jsonObject["current_track"]!!.jsonObject.string("id")
 
+    @Test fun `transport changes merge without the queue until another write or a queue edit intervenes`() = runTest {
+        val f = Fixture(this)
+        f.start(); request(); runCurrent()
+        fun stored(version: Long) = MockResponse().setBody("{\"version\":$version,\"namespace\":\"app_state\"}")
+        suspend fun push(): Pair<String, JsonObject> = request().let { it.method!! to json(it.body.readUtf8()) }
+
+        server.enqueue(stored(5))
+        f.engine.setQueue(listOf(song, secondSong)); runCurrent()
+        val (firstMethod, first) = push()
+        assertEquals("PUT", firstMethod)
+        assertEquals(2, first.getValue("data").jsonObject.getValue("queue").jsonArray.size)
+
+        server.enqueue(stored(6))
+        f.engine.pause(); runCurrent()
+        val (mergeMethod, merge) = push()
+        assertEquals("PATCH", mergeMethod)
+        assertEquals(5L, merge.number("expected_version"))
+        val mergeData = merge.getValue("data").jsonObject
+        assertFalse("queue" in mergeData)
+        assertEquals("paused", mergeData.string("state"))
+        assertEquals("one", mergeData.getValue("current_track").jsonObject.string("id"))
+        assertEquals(appStateSignature(song, listOf(song, secondSong), false, "off"), f.base.values.value[SyncBase.APP_STATE to f.target])
+
+        // Another client wrote in between: the merge conflicts and the full state replaces it.
+        server.enqueue(MockResponse().setResponseCode(409))
+        server.enqueue(stored(9))
+        f.engine.seekTo(1_000); runCurrent()
+        assertEquals("PATCH", push().first)
+        val (retryMethod, retry) = push()
+        assertEquals("PUT", retryMethod)
+        assertEquals(2, retry.getValue("data").jsonObject.getValue("queue").jsonArray.size)
+
+        // A merged document may exceed the server's size cap even when the full replacement fits.
+        server.enqueue(MockResponse().setResponseCode(413))
+        server.enqueue(stored(10))
+        f.engine.seekTo(1_500); runCurrent()
+        assertEquals("PATCH", push().first)
+        assertEquals("PUT", push().first)
+
+        // A queue edit always sends the queue.
+        server.enqueue(stored(11))
+        f.engine.playNext(secondSong); runCurrent()
+        val (editMethod, edit) = push()
+        assertEquals("PUT", editMethod)
+        assertEquals(3, edit.getValue("data").jsonObject.getValue("queue").jsonArray.size)
+
+        // A server without PATCH gets one probe, then only full pushes.
+        server.enqueue(MockResponse().setResponseCode(405))
+        server.enqueue(stored(12))
+        f.engine.play(); runCurrent()
+        assertEquals("PATCH", push().first)
+        assertEquals("PUT", push().first)
+        server.enqueue(stored(13))
+        f.engine.setVolume(40); runCurrent()
+        assertEquals("PUT", push().first)
+    }
+
     @Test fun `startup pushes playback changed since the last sync instead of rewinding to the unchanged server copy`() = runTest {
         val f = Fixture(this)
         // The server still holds what this device last pushed; playback moved on while it was unreachable.

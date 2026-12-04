@@ -418,23 +418,16 @@ class SettingsUiTest {
         absent("Old phone playlist")
     }
 
-    @Test fun aiDjTogglesPersistAcrossRecreationAndGenerationModes() = runBlocking {
+    @Test fun aiDjTogglesPersistAcrossRecreation() = runBlocking {
         openSettings()
         compose.onNodeWithTag("settings_tab_AI_DJ").performClick()
         click("Enable AI DJ")
         click("Show DJ entries in queue")
-        click("This device")
-        awaitUntil { playerSettings.settings.value.aiDjEnabled && playerSettings.settings.value.showDjEntriesInQueue && !djSettings.settings.value.remoteGeneration }
-        val persisted = secure.open(SecurePrefs.SYNC_PREFERENCES)
-        awaitUntil { !persisted.getBoolean("dj_remote_generation", true) }
+        awaitUntil { playerSettings.settings.value.aiDjEnabled && playerSettings.settings.value.showDjEntriesInQueue }
         awaitUntil { playerPrefs().getBoolean("aiDjEnabled", false) && playerPrefs().getBoolean("showDjEntriesInQueue", false) }
         activity!!.recreate()
         selected("Enable AI DJ")
         selected("Show DJ entries in queue")
-        selected("This device")
-        click("Sync server")
-        awaitUntil { djSettings.settings.value.remoteGeneration }
-        awaitUntil { persisted.getBoolean("dj_remote_generation", false) }
         click("Enable AI DJ")
         click("Show DJ entries in queue")
         awaitUntil { !playerSettings.settings.value.aiDjEnabled && !playerSettings.settings.value.showDjEntriesInQueue }
@@ -442,7 +435,6 @@ class SettingsUiTest {
     }
 
     @Test fun aiDjUnauthorizedCatalogExplainsTokenAndLogsCanBeCleared(): Unit = runBlocking {
-        server.server.json("GET", "/v1/dj-models", 401) { "{}" }
         server.server.json("GET", "/v1/dj-voice-models", 401) { "{}" }
         openSettings()
         compose.onNodeWithTag("settings_tab_AI_DJ").performClick()
@@ -450,7 +442,7 @@ class SettingsUiTest {
         status("Sync server rejected the auth token. Check the Sync Auth Token setting.")
         assertTrue(server.server.requestsTo("/v1/dj-voice-models").isNotEmpty())
         awaitUntil { dj.get().logs.value.isNotEmpty() }
-        click("Enable AI DJ") // Collapse artifact controls, keeping logs visible.
+        click("Enable AI DJ") // Collapse voice controls, keeping logs visible.
         click("Clear logs")
         status("No AI DJ logs yet.")
         assertTrue(dj.get().logs.value.isEmpty())

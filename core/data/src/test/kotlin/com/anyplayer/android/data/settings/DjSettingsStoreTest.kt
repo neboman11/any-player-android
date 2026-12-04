@@ -7,23 +7,23 @@ import org.junit.Test
 
 class DjSettingsStoreTest {
     @Test fun storedIdsAreTrimmedAndBlankMeansCatalogDefaultLikeLegacy() = runTest {
-        val prefs = MemoryPreferences(mutableMapOf("selected_dj_voice_id" to "  voice-1 \n", "selected_dj_model_id" to "   "))
-        val store = SecureDjSettingsStore { prefs }
-        val loaded = store.awaitLoaded()
-        assertEquals("voice-1", loaded.selectedVoiceId)
-        assertNull(loaded.selectedModelId)
+        val blank = SecureDjSettingsStore { MemoryPreferences(mutableMapOf("selected_dj_voice_id" to "   ")) }
+        assertNull(blank.awaitLoaded().selectedVoiceId)
+        val prefs = MemoryPreferences(mutableMapOf("selected_dj_voice_id" to "  voice-1 \n"))
+        assertEquals("voice-1", SecureDjSettingsStore { prefs }.awaitLoaded().selectedVoiceId)
     }
 
-    @Test fun blankOrNullIdsRemoveTheKeyInsteadOfStoringIt() = runTest {
-        val prefs = MemoryPreferences(mutableMapOf("selected_dj_voice_id" to "voice", "selected_dj_model_id" to "model"))
+    @Test fun blankOrNullIdsRemoveTheKeyAndLegacyOnDeviceKeysAreDropped() = runTest {
+        val prefs = MemoryPreferences(mutableMapOf("selected_dj_voice_id" to "voice", "selected_dj_model_id" to "model",
+            "dj_remote_generation" to false))
         val store = SecureDjSettingsStore { prefs }
-        store.update { it.copy(selectedVoiceId = " ", selectedModelId = " model-2 ") }
-        assertFalse(prefs.contains("selected_dj_voice_id"))
-        assertEquals("model-2", prefs.getString("selected_dj_model_id", null))
-        assertNull(store.settings.value.selectedVoiceId)
-        assertEquals("model-2", store.settings.value.selectedModelId)
-        store.update { it.copy(selectedModelId = null) }
+        store.update { it.copy(selectedVoiceId = " voice-2 ") }
+        assertEquals("voice-2", prefs.getString("selected_dj_voice_id", null))
         assertFalse(prefs.contains("selected_dj_model_id"))
+        assertFalse(prefs.contains("dj_remote_generation"))
+        store.update { it.copy(selectedVoiceId = " ") }
+        assertFalse(prefs.contains("selected_dj_voice_id"))
+        assertNull(store.settings.value.selectedVoiceId)
     }
 }
 

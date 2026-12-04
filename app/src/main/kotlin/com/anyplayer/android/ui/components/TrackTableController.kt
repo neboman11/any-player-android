@@ -8,13 +8,14 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 
 /**
  * Filter + sort state of a [TrackTable], persisted in [SavedStateHandle] under [keyPrefix].
- * Rows are rebuilt on [computeDispatcher] whenever the tracks, filter or sort change.
+ * Rows are built on [computeDispatcher]; see [table] for what each input change recomputes.
  */
 class TrackTableController(
     private val savedStateHandle: SavedStateHandle,
@@ -37,8 +38,17 @@ class TrackTableController(
         TrackSort(column?.let { name -> TrackSortColumn.entries.firstOrNull { it.name == name } }, ascending)
     }
 
-    val table: StateFlow<TrackTableUi> = combine(tracks, sort, filter) { list, s, f -> Triple(list, s, f) }
-        .map { (list, s, f) -> TrackTableUi(s, TrackTables.buildRows(list, s, f), list.size) }
+    private class Built(val tracks: List<Track>, val rows: List<TrackRowUi>)
+    private class Sorted(val built: Built, val sort: TrackSort, val order: List<Int>?)
+
+    /** Rows are built once per track list and sorted once per sort; a filter keystroke only selects. */
+    val table: StateFlow<TrackTableUi> = combine(
+        tracks.map { list -> Built(list, list.mapIndexed(TrackTables::rowFor)) },
+        sort.distinctUntilChanged(),
+    ) { built, s -> Sorted(built, s, TrackTables.sortedOrder(built.tracks, s)) }
+        .combine(filter) { sorted, f ->
+            TrackTableUi(sorted.sort, TrackTables.select(sorted.built.rows, sorted.order, f), sorted.built.tracks.size)
+        }
         .flowOn(computeDispatcher)
         .stateIn(scope, SharingStarted.Eagerly, TrackTableUi())
 

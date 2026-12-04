@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.anyplayer.android.core.model.PlaybackStateType
+import com.anyplayer.android.core.model.QueueState
 import com.anyplayer.android.core.model.RepeatMode
 import com.anyplayer.android.core.model.Track
 import com.anyplayer.android.dj.DjController
@@ -53,7 +54,10 @@ class NowPlayingViewModel @Inject constructor(
     @ComputeDispatcher computeDispatcher: CoroutineDispatcher,
 ) : ViewModel() {
 
-    /** Rebuilt off-main only when the queue content or cursor (or the DJ hint) changes. */
+    /** Queue content the cached rows were built from; only touched by the [queueUi] collector. */
+    private var rowSource: Pair<QueueState, List<QueueRowUi>>? = null
+
+    /** Built off-main when the queue content or cursor (or the DJ hint) changes; rows are rebuilt only for new content. */
     private val queueUi = combine(
         engine.queue.distinctUntilChanged { old, new ->
             old.contentVersion == new.contentVersion && old.cursor == new.cursor
@@ -61,8 +65,14 @@ class NowPlayingViewModel @Inject constructor(
         combine(dj.showEntriesInQueue, dj.songsAway, dj.preparationStatus) { show, away, status ->
             DjQueueHint(show, away, status)
         },
-    ) { queue, hint -> QueueUiBuilder.build(queue, hint) }
+    ) { queue, hint -> QueueUiBuilder.build(queue, hint, rowsFor(queue)) }
         .flowOn(computeDispatcher)
+
+    private fun rowsFor(queue: QueueState): List<QueueRowUi> {
+        val cached = rowSource
+        if (cached != null && cached.first.entries === queue.entries && cached.first.order === queue.order) return cached.second
+        return QueueUiBuilder.rows(queue).also { rowSource = queue to it }
+    }
 
     private val queueHeader = engine.queue
         .map { QueueHeader(it.current?.track, it.shuffle, it.repeat) }

@@ -51,8 +51,8 @@ class RoomCatalogRepository @Inject constructor(
         val id = normalizePlaylistId(source, playlistId)
         val key = providerOwnerKey(source, id)
         val owner = dao.owner(key)
-        val cached = cachedTracks(source, id)
         if (!forceRefresh && owner != null) {
+            val cached = cachedTracks(source, id)
             if (System.currentTimeMillis() - owner.updatedAtMs >= 6 * 60 * 60 * 1000L) {
                 scope.launch {
                     try { fetchTracks(source, id, owner.updatedAtMs) }

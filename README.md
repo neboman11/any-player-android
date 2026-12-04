@@ -3,8 +3,8 @@
 Any Player combines Spotify, Jellyfin and Plex in one Android music player. Spotify
 playback controls a Spotify Connect device; Jellyfin and Plex audio streams locally
 through Media3 ExoPlayer. Mixed queues, shuffle/repeat, custom STANDARD/UNION playlists,
-distinct playback, search, sync, state/config import/export, and remote or on-device
-AI DJ breaks share the same playback engine. Background playback exposes notification
+distinct playback, search, sync, state/config import/export, and AI DJ breaks generated
+by the sync server share the same playback engine. Background playback exposes notification
 controls and Android Auto media browsing.
 
 The integrated v2 app uses Kotlin, Jetpack Compose, Media3, Hilt, Room and Coroutines/Flow.
@@ -17,7 +17,7 @@ See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for implementation and compatibility
 | `:core:model` | Pure Kotlin/JVM models, queue operations, run planning, DJ schedule, dedupe and normalization |
 | `:core:data` | Repository/store contracts and implementations, Room, provider clients, auth, transfer; sync/startup contracts |
 | `:playback` | Playback contract/engine, ExoPlayer and Spotify Connect backends, persistence, media service/session |
-| `:dj` | DJ controller/coordinator, passages, artifact downloads, remote generation and on-device LLM/TTS |
+| `:dj` | DJ controller/coordinator, passages, sync-server voice catalog and break generation |
 | `:app` | Application/Activity, Compose screens and ViewModels, sync/startup implementations and cross-module Hilt wiring |
 
 Dependency versions live in `gradle/libs.versions.toml`; Room schemas in `core/data/schemas`.
@@ -29,10 +29,8 @@ Dependency versions live in `gradle/libs.versions.toml`; Room schemas in `core/d
 - Android 8.0/API 26 or newer to run the app.
 - Internet access for initial dependency downloads.
 
-**No Rust toolchain, Cargo, Android NDK or sibling Rust checkout is required.** Native
-LLM/TTS runtimes arrive as prebuilt dependencies. `:dj:downloadSherpaOnnxAar` downloads
-the pinned sherpa-onnx AAR into gitignored `dj/libs/` on the first build and verifies its
-SHA-256. DJ models/voices are downloaded separately through the app.
+**No Rust toolchain, Cargo, Android NDK or sibling Rust checkout is required.** The app
+bundles no native LLM/TTS runtimes: the sync server writes and voices every AI DJ break.
 
 ## Local configuration
 
@@ -59,8 +57,9 @@ adb shell am start -n com.anyplayer.android/.MainActivity
 Select the intended target with `ANDROID_SERIAL` when multiple devices are attached
 (and use `adb -s <serial>` for direct adb commands).
 
-APK: `app/build/outputs/apk/debug/app-debug.apk`. Debug builds bundle **arm64-v8a +
-x86_64** only (64-bit phones and emulators); release builds retain the dependency ABIs.
+APK: `app/build/outputs/apk/debug/app-debug.apk`. `./gradlew :app:assembleRelease` builds an
+unsigned, R8-minified and resource-shrunk release APK; app keep rules live in
+`app/proguard-rules.pro`.
 
 ## Tests and lint
 

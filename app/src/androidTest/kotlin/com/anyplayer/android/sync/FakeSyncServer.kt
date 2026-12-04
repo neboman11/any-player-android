@@ -48,10 +48,25 @@ class FakeSyncServer(val server: TestServer = TestServer()) {
             if (!online) return@route unavailable()
             val namespace = request.path.removePrefix("/v1/state/")
             val data = AppJson.parseToJsonElement(request.body).jsonObject.getValue("data")
-            if (namespace == "app-state") { appState = data.jsonObject; acceptedPushes.put(data.jsonObject) }
-            else namespaces[namespace.replace('-', '_')] = data
-            version++
-            json(JsonObject(emptyMap()))
+            synchronized(this) {
+                if (namespace == "app-state") { appState = data.jsonObject; acceptedPushes.put(data.jsonObject) }
+                else namespaces[namespace.replace('-', '_')] = data
+                version++
+                json(buildJsonObject { put("version", version) })
+            }
+        }
+        // Merge write like the real server: app-state keys overwrite, others are kept; stale versions conflict.
+        server.route("PATCH", "/v1/state/app-state") { request ->
+            if (!online) return@route unavailable()
+            val body = AppJson.parseToJsonElement(request.body).jsonObject
+            synchronized(this) {
+                val expected = body["expected_version"]?.jsonPrimitive?.longOrNull
+                if (expected != null && expected != version) return@route MockResponse().setResponseCode(409)
+                appState = JsonObject(appState + body.getValue("data").jsonObject)
+                acceptedPushes.put(appState)
+                version++
+                json(buildJsonObject { put("version", version) })
+            }
         }
         server.route("GET", "/v1/ws") {
             if (!online) unavailable() else MockResponse().withWebSocketUpgrade(object : WebSocketListener() {

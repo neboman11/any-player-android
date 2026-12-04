@@ -78,6 +78,10 @@ class DefaultSyncEngine internal constructor(
     @Volatile private var observedQueue = false
     @Volatile private var suppressUntil = Long.MIN_VALUE
     private var lastAppPushAt = Long.MIN_VALUE
+    /** The queue this client last stored on [ServerQueue.target], valid while the document stays at [ServerQueue.version]. */
+    private var serverQueue: ServerQueue? = null
+    /** Sync targets whose server rejected `PATCH` (predates merge writes); they always get full pushes. */
+    private val mergeUnsupported = HashSet<String>()
     @Volatile internal var lastSyncVersion = 0L
         private set
     private var versionTarget: Pair<String, String>? = null
@@ -468,13 +472,28 @@ class DefaultSyncEngine internal constructor(
         if (!canPush()) return true
         if (lastAppPushAt != Long.MIN_VALUE) delay((MIN_PUSH_INTERVAL_MS - (now() - lastAppPushAt)).coerceAtLeast(0))
         if (!canPush()) return true
-        val payload = withContext(applyDispatcher) { AppStateSyncPayload.capture(engine) }
-        val success = client.push(preferences, "app-state", settings.clientId(), payload.toJson())
+        val (payload, entries) = withContext(applyDispatcher) { AppStateSyncPayload.capture(engine) to engine.queue.value.entries }
+        val target = syncBaseTarget(preferences)
+        val clientId = settings.clientId()
+        // Transport-only changes (play/pause/seek/next) merge without the queue while the server still
+        // holds the exact queue this client stored; any other write to the document makes the merge conflict.
+        val known = serverQueue?.takeIf {
+            it.target == target && it.entries === entries && payload.currentTrack != null && target !in mergeUnsupported
+        }
+        var result = known?.let { client.merge(preferences, "app-state", clientId, payload.toJson(includeQueue = false), it.version) }
+        if (result == WriteResult.Unsupported) mergeUnsupported += target
+        if (result == null || result == WriteResult.RetryFull || result == WriteResult.Unsupported) {
+            result = client.pushVersioned(preferences, "app-state", clientId, payload.toJson())
+        }
         // Even failed attempts are throttled: never burst on a failing server.
         lastAppPushAt = now()
-        if (success) base.set(SyncBase.APP_STATE, syncBaseTarget(preferences), payload.signature())
-        return success
+        if (result !is WriteResult.Stored) return false
+        serverQueue = result.version?.let { ServerQueue(target, entries, it) }
+        base.set(SyncBase.APP_STATE, target, payload.signature())
+        return true
     }
+
+    private class ServerQueue(val target: String, val entries: List<QueueEntry>, val version: Long)
 
     private suspend fun pushLocal(preferences: SyncPreferences): Boolean = supervisorScope {
         val id = settings.clientId()
@@ -708,11 +727,11 @@ internal data class AppStateSyncPayload(
     val currentTrack: Track? = null,
     val queue: List<Track> = emptyList(),
 ) {
-    fun toJson(): JsonObject = buildJsonObject {
+    fun toJson(includeQueue: Boolean = true): JsonObject = buildJsonObject {
         put("state", state); put("shuffle", shuffle); put("repeat_mode", repeatMode)
         put("volume", volume); put("position", position); put("duration", duration)
         currentTrack?.let { put("current_track", AppJson.encodeToJsonElement(Track.serializer(), it)) }
-        if (queue.isNotEmpty()) put("queue", JsonArray(queue.map { AppJson.encodeToJsonElement(Track.serializer(), it) }))
+        if (includeQueue && queue.isNotEmpty()) put("queue", JsonArray(queue.map { AppJson.encodeToJsonElement(Track.serializer(), it) }))
     }
     fun signature() = appStateSignature(currentTrack, queue, shuffle, repeatMode)
     companion object {

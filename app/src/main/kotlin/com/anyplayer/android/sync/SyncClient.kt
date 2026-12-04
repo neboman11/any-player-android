@@ -22,6 +22,15 @@ internal sealed interface SocketMessage {
     data object Open : SocketMessage
     data class Update(val event: SyncUpdate) : SocketMessage
 }
+internal sealed interface WriteResult {
+    /** Accepted; [version] is the document version after the write, when the server reports it. */
+    data class Stored(val version: Long?) : WriteResult
+    /** PATCH could not apply against the expected version or within the merged-state size limit. */
+    data object RetryFull : WriteResult
+    /** The server does not support merge (`PATCH`) writes. */
+    data object Unsupported : WriteResult
+    data object Failed : WriteResult
+}
 
 /** HTTP bodies are consumed on the caller's IO dispatcher; cancellation also cancels the call. */
 class SyncClient @Inject constructor(private val http: OkHttpClient) {
@@ -56,12 +65,37 @@ class SyncClient @Inject constructor(private val http: OkHttpClient) {
         }
     }
 
-    internal suspend fun push(preferences: SyncPreferences, namespace: String, clientId: String, data: JsonElement): Boolean = safely {
-        val body = buildJsonObject { put("client_id", clientId); put("data", data) }
-        val request = request(preferences, "/v1/state/$namespace")
-            .put(body.toString().toRequestBody("application/json".toMediaType())).build()
-        http.newCall(request).await().use { it.isSuccessful }
-    } ?: false
+    internal suspend fun push(preferences: SyncPreferences, namespace: String, clientId: String, data: JsonElement): Boolean =
+        write(preferences, namespace, clientId, data, merge = false, expectedVersion = null, readVersion = false) is WriteResult.Stored
+
+    /** Full `PUT` that also reports the document version the server stored it at (null if the server didn't say). */
+    internal suspend fun pushVersioned(preferences: SyncPreferences, namespace: String, clientId: String, data: JsonElement): WriteResult =
+        write(preferences, namespace, clientId, data, merge = false, expectedVersion = null, readVersion = true)
+
+    /** `PATCH`: [data]'s top-level keys overwrite the stored object's, only while the document is still at [expectedVersion]. */
+    internal suspend fun merge(preferences: SyncPreferences, namespace: String, clientId: String, data: JsonObject, expectedVersion: Long): WriteResult =
+        write(preferences, namespace, clientId, data, merge = true, expectedVersion = expectedVersion, readVersion = true)
+
+    private suspend fun write(preferences: SyncPreferences, namespace: String, clientId: String, data: JsonElement,
+        merge: Boolean, expectedVersion: Long?, readVersion: Boolean): WriteResult = safely {
+        val body = buildJsonObject {
+            expectedVersion?.let { put("expected_version", it) }
+            put("client_id", clientId); put("data", data)
+        }.toString().toRequestBody("application/json".toMediaType())
+        val request = request(preferences, "/v1/state/$namespace").method(if (merge) "PATCH" else "PUT", body).build()
+        http.newCall(request).await().use { response ->
+            when {
+                response.isSuccessful -> WriteResult.Stored(if (readVersion) response.body?.string()?.let(::responseVersion) else null)
+                merge && (response.code == 409 || response.code == 413) -> WriteResult.RetryFull
+                // Servers predating PATCH answer 405 (or 404/501 behind some proxies).
+                merge && response.code in setOf(404, 405, 501) -> WriteResult.Unsupported
+                else -> WriteResult.Failed
+            }
+        }
+    } ?: WriteResult.Failed
+
+    private fun responseVersion(body: String): Long? =
+        (try { AppJson.parseToJsonElement(body) } catch (_: Exception) { null } as? JsonObject)?.number("version")
 
     internal fun updates(preferences: SyncPreferences): Flow<SocketMessage> = callbackFlow {
         val socket = http.newWebSocket(request(preferences, "/v1/ws").build(), object : WebSocketListener() {

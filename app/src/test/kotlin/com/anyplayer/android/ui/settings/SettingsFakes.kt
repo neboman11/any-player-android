@@ -120,15 +120,9 @@ internal class FakeCatalog : CatalogRepository {
 internal class FakeDj : DjController {
     override val enabled = MutableStateFlow(false)
     override val showEntriesInQueue = MutableStateFlow(false)
-    override val remoteGeneration = MutableStateFlow(true)
     override val songsAway = MutableStateFlow<Int?>(null)
     override val preparationStatus = MutableStateFlow(PreparationStatus.NOT_STARTED)
-    override val modelCatalogState = MutableStateFlow(ArtifactCatalogState<ModelDescriptor>())
-    override val modelDownloadState = MutableStateFlow<ArtifactDownloadState>(ArtifactDownloadState.NotDownloaded)
-    override val downloadedModels = MutableStateFlow<List<DownloadedArtifact>>(emptyList())
-    override val voiceCatalogState = MutableStateFlow(ArtifactCatalogState<VoiceDescriptor>())
-    override val voiceDownloadState = MutableStateFlow<ArtifactDownloadState>(ArtifactDownloadState.NotDownloaded)
-    override val downloadedVoices = MutableStateFlow<List<DownloadedArtifact>>(emptyList())
+    override val voiceCatalog = MutableStateFlow(VoiceCatalogState())
     override val voiceLevel = MutableStateFlow(1f)
     override val voiceLevelRange = 0.5f..2f
     override val logs = MutableStateFlow<List<DjLogEntry>>(emptyList())
@@ -137,14 +131,8 @@ internal class FakeDj : DjController {
     var refreshes = 0
     override fun setEnabled(enabled: Boolean) { this.enabled.value = enabled }
     override fun setShowEntriesInQueue(show: Boolean) { showEntriesInQueue.value = show }
-    override fun setRemoteGeneration(remote: Boolean) { remoteGeneration.value = remote }
-    override fun refreshCatalogs() { refreshes++ }
-    override fun selectModel(id: String) = Unit
-    override fun downloadModel() = Unit
-    override fun deleteModel(item: DownloadedArtifact) = Unit
+    override fun refreshVoices() { refreshes++ }
     override fun selectVoice(id: String) = Unit
-    override fun downloadVoice() = Unit
-    override fun deleteVoice(item: DownloadedArtifact) = Unit
     override fun setVoiceLevel(level: Float) { levelWrites += level; voiceLevel.value = level }
     override fun clearLogs() { logs.value = emptyList() }
     override fun setDebugLogging(enabled: Boolean) { debugLogging.value = enabled }

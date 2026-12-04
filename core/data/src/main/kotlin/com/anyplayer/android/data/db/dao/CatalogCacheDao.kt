@@ -37,7 +37,8 @@ abstract class CatalogCacheDao {
         putTracks(tracks)
         putOwner(owner)
     }
-    @Query("UPDATE cached_playlists SET trackCount = :count WHERE source = :source AND id = :id")
+    // Unchanged counts touch no row, so Room does not invalidate observers of cached_playlists.
+    @Query("UPDATE cached_playlists SET trackCount = :count WHERE source = :source AND id = :id AND trackCount != :count")
     abstract suspend fun updateTrackCount(source: SourceType, id: String, count: Int)
 
     @Transaction
