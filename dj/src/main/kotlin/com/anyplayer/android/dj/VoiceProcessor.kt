@@ -22,9 +22,8 @@ internal object VoiceProcessor {
     private const val SILENCE_DB = -50.0
 
     fun process(input: FloatArray, sampleRate: Int, level: Float = 1f): FloatArray {
-        val trimmed = trimSilence(input, sampleRate)
-        if (trimmed.isEmpty()) return trimmed
-        val x = DoubleArray(trimmed.size) { trimmed[it].toDouble() }
+        val x = trimSilence(input, sampleRate)
+        if (x.isEmpty()) return FloatArray(0)
         val fs = sampleRate.toDouble()
         // Rumble/DC out, a little warmth, less boxiness, more presence and air.
         Biquad.highPass(fs, 80.0, 0.707).run(x)
@@ -36,19 +35,26 @@ internal object VoiceProcessor {
         // Limiting peaky speech lowers its loudness, so re-measure and top up; the limiter
         // only ever pulls peaks down, and each pass converges closer to the target.
         val target = TARGET_LUFS + 20 * log10(level.toDouble())
+        val weighted = DoubleArray(x.size)
+        val lookahead = min(x.size, max(1, (0.003 * fs).toInt()))
+        val peaks = IntArray(lookahead)
+        val minimums = DoubleArray(lookahead)
         repeat(3) {
-            val loudness = integratedLoudness(x, fs)
+            val loudness = integratedLoudness(x, fs, weighted)
             if (!loudness.isFinite()) return@repeat
             val gain = dbToLinear(target - loudness)
             for (i in x.indices) x[i] *= gain
-            limit(x, fs, dbToLinear(CEILING_DB), lookaheadMs = 3.0, releaseMs = 80.0)
+            limit(x, fs, dbToLinear(CEILING_DB), peaks, minimums, releaseMs = 80.0)
         }
         return padAndFade(x, sampleRate)
     }
 
     /** ITU-R BS.1770-4 gated integrated loudness in LUFS; -Infinity for silence. */
-    fun integratedLoudness(samples: DoubleArray, fs: Double): Double {
-        val z = samples.copyOf()
+    fun integratedLoudness(samples: DoubleArray, fs: Double): Double =
+        integratedLoudness(samples, fs, DoubleArray(samples.size))
+
+    private fun integratedLoudness(samples: DoubleArray, fs: Double, z: DoubleArray): Double {
+        samples.copyInto(z)
         // K-weighting (pre-filter shelf + RLB high-pass) as RBJ biquads, matching
         // pyloudnorm's any-sample-rate approximation of the standard's 48 kHz coefficients.
         Biquad.highShelf(fs, 1500.0, 0.7071067811865475, 4.0).run(z)
@@ -81,13 +87,15 @@ internal object VoiceProcessor {
 
     private fun blockLoudness(power: Double): Double = -0.691 + 10 * log10(power)
 
-    private fun trimSilence(input: FloatArray, sampleRate: Int): FloatArray {
+    private fun trimSilence(input: FloatArray, sampleRate: Int): DoubleArray {
         val threshold = dbToLinear(SILENCE_DB).toFloat()
         val first = input.indexOfFirst { abs(it) > threshold }
-        if (first < 0) return FloatArray(0)
+        if (first < 0) return DoubleArray(0)
         val last = input.indexOfLast { abs(it) > threshold }
         val margin = sampleRate / 50
-        return input.copyOfRange(max(0, first - margin), min(input.size, last + margin + 1))
+        val start = max(0, first - margin)
+        val end = min(input.size, last + margin + 1)
+        return DoubleArray(end - start) { input[start + it].toDouble() }
     }
 
     /** Feed-forward compressor: peak envelope follower driving a soft-knee gain computer. */
@@ -117,33 +125,30 @@ internal object VoiceProcessor {
      *  from windows that all cover the current sample, so the smoothed gain ramps down ahead
      *  of a peak yet never exceeds what that peak needs. Recovery uses a one-pole release,
      *  which only ever lags below the target, so it stays safe too. */
-    private fun limit(x: DoubleArray, fs: Double, ceiling: Double, lookaheadMs: Double, releaseMs: Double) {
-        val window = max(1, (lookaheadMs / 1000 * fs).toInt())
-        val needed = DoubleArray(x.size) { min(1.0, ceiling / max(abs(x[it]), 1e-12)) }
-        // Forward window minimum over needed[i until i + window], O(n) with a monotonic deque.
-        val minimum = DoubleArray(x.size)
-        val deque = IntArray(x.size)
+    private fun limit(x: DoubleArray, fs: Double, ceiling: Double, peaks: IntArray, minimums: DoubleArray, releaseMs: Double) {
+        val window = peaks.size
+        val release = exp(-1.0 / (releaseMs / 1000 * fs))
         var head = 0
         var tail = 0
-        for (j in x.indices) {
-            while (tail > head && needed[deque[tail - 1]] >= needed[j]) tail--
-            deque[tail++] = j
-            val start = j - window + 1
-            if (start >= 0) {
-                if (deque[head] < start) head++
-                minimum[start] = needed[deque[head]]
-            }
-        }
-        for (start in max(0, x.size - window + 1) until x.size) {
-            while (deque[head] < start) head++
-            minimum[start] = needed[deque[head]]
-        }
-        val release = exp(-1.0 / (releaseMs / 1000 * fs))
+        var next = 0
         var running = 0.0
         var gain = 1.0
         for (i in x.indices) {
-            running += minimum[i]
-            if (i >= window) running -= minimum[i - window]
+            // Keep unmodified peak indices in descending amplitude order. Expire the
+            // previous output before reading ahead so the deque never needs more than one window.
+            if (head < tail && peaks[head % window] < i) head++
+            val end = min(x.size, i + window)
+            while (next < end) {
+                val peak = abs(x[next])
+                while (tail > head && abs(x[peaks[(tail - 1) % window]]) <= peak) tail--
+                peaks[tail % window] = next++
+                tail++
+            }
+            val minimum = min(1.0, ceiling / max(abs(x[peaks[head % window]]), 1e-12))
+            val slot = i % window
+            running += minimum
+            if (i >= window) running -= minimums[slot]
+            minimums[slot] = minimum
             val averaged = running / min(i + 1, window)
             gain = if (averaged < gain) averaged else release * gain + (1 - release) * averaged
             x[i] *= gain

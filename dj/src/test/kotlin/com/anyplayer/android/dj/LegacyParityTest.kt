@@ -15,6 +15,21 @@ class LegacyParityTest {
             assertArrayEquals("rate=$rate level=$level", golden, actual, 1e-7f)
         }
     }
+
+    @Test fun `lookahead preserves output for clips shorter than its window and peaks near the tail`() {
+        val rate = 48_000
+        for (length in listOf(48, rate * 2)) {
+            val input = FloatArray(length) { i ->
+                if (i % 541 < 2 || i >= length - 2) 0.95f else (0.12 * sin(2 * PI * 173 * i / rate)).toFloat()
+            }
+            assertArrayEquals(
+                "length=$length",
+                LegacyVoiceProcessor.process(input, rate, 2f),
+                VoiceProcessor.process(input, rate, 2f),
+                1e-7f,
+            )
+        }
+    }
     @Test fun `diagnostics ring caps at two hundred and honors debug flag`() {
         val logs = DjDiagnostics()
         logs.log("Backend", "debug-only", debug = true); assertTrue(logs.entries.value.isEmpty())

@@ -17,13 +17,11 @@ import kotlin.math.abs
 @OptIn(UnstableApi::class)
 class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Looper.getMainLooper()) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val mediaItems = HashMap<Long, MediaItem>()
-    private val itemData = HashMap<Long, MediaItemData>()
+    private var itemData = HashMap<Long, MediaItemData>()
     private var version = -1L
     private var start = 0
     private var end = -1
     private var window = emptyList<MediaItemData>()
-    private var windowKeys = emptyList<Any>()
     private var breakId: String? = null
     private var breakDuration = -1L
     private var cachedCurrentDuration = -1L
@@ -36,34 +34,43 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
     override fun getState(): State {
         val q = engine.queue.value; val p = engine.player.value
         val builder = State.Builder().setAvailableCommands(COMMANDS)
-        if (q.current == null) return builder.setPlaybackState(Player.STATE_IDLE).build()
-        val activeBreak = p.activeBreak
-        val changed = version != q.contentVersion
-        if (changed) {
-            val uids = q.entries.mapTo(HashSet()) { it.uid }
-            mediaItems.keys.retainAll(uids); itemData.keys.retainAll(uids)
+        val current = q.current
+        if (current == null) {
+            if (window.isNotEmpty()) {
+                itemData = HashMap()
+                window = emptyList()
+                end = -1
+                cachedCurrentUid = null
+                lastAnchorUid = null
+            }
+            return builder.setPlaybackState(Player.STATE_IDLE).build()
         }
-        if (changed || q.cursor !in (start + 25)..(end - 25) && !(start == 0 && q.cursor < 25) && !(end == q.order.lastIndex && q.cursor > end - 25) || end < start) {
-            start = (q.cursor - 100).coerceAtLeast(0)
-            end = (q.cursor + 400).coerceAtMost(q.order.lastIndex)
+        val activeBreak = p.activeBreak
+        val first = (q.cursor - 10).coerceAtLeast(0)
+        val last = (q.cursor + 50).coerceAtMost(q.order.lastIndex)
+        if (version != q.contentVersion || start != first || end != last) {
+            start = first
+            end = last
             version = q.contentVersion
-            window = (start..end).map { index -> data(q.entryAt(index)) }
-            windowKeys = (start..end).map { q.entryAt(it).uid }
+            val previousData = itemData
+            itemData = HashMap()
+            window = (start..end).map { index ->
+                val entry = q.entryAt(index)
+                (previousData[entry.uid] ?: entry.toMediaItemData()).also { itemData[entry.uid] = it }
+            }
             breakId = null
         }
         if (cachedCurrentUid != p.currentUid || cachedCurrentDuration != p.durationMs) {
             cachedCurrentUid = p.currentUid; cachedCurrentDuration = p.durationMs
-            val entry = q.current!!
             if (p.activeBreak == null && p.durationMs > 0) {
-                val updated = MediaItemData.Builder(entry.uid).setMediaItem(mediaItems.getOrPut(entry.uid) { entry.toMediaItem() })
+                val updated = MediaItemData.Builder(current.uid).setMediaItem(itemData.getValue(current.uid).mediaItem)
                     .setDurationUs(p.durationMs * 1000).setIsSeekable(true).build()
-                itemData[entry.uid] = updated
-                window = window.map { if (it.uid == entry.uid) updated else it }
+                itemData[current.uid] = updated
+                window = window.map { if (it.uid == current.uid) updated else it }
             }
         }
         if (breakId != activeBreak?.breakId || breakDuration != (activeBreak?.durationMs ?: -1L)) {
-            window = (start..end).map { data(q.entryAt(it)) }
-            windowKeys = (start..end).map { q.entryAt(it).uid }
+            window = (start..end).map { itemData.getValue(q.entryAt(it).uid) }
             breakId = activeBreak?.breakId; breakDuration = activeBreak?.durationMs ?: -1
             activeBreak?.let {
                 val id = "dj-filler:${it.breakId}"
@@ -72,10 +79,10 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
                     .setDurationUs(it.durationMs.takeIf { d -> d > 0 }?.times(1000) ?: C.TIME_UNSET).build()
                 val insertion = (q.cursor - start + 1).coerceIn(0, window.size)
                 window = window.toMutableList().apply { add(insertion, dj) }
-                windowKeys = windowKeys.toMutableList().apply { add(insertion, id) }
             }
         }
-        val currentIndex = if (activeBreak != null) windowKeys.indexOf("dj-filler:${activeBreak.breakId}") else windowKeys.indexOf(q.current!!.uid)
+        val currentUid = if (activeBreak != null) "dj-filler:${activeBreak.breakId}" else current.uid
+        val currentIndex = window.indexOfFirst { it.uid == currentUid }
         // Engine-originated seeks (UI, sync, restart-on-previous) only move the anchor, which SimpleBasePlayer cannot see
         // through the position supplier; report a seek discontinuity when the anchor jumps within the same item.
         if (p.anchorPositionMs != lastAnchorPositionMs || p.anchorElapsedRealtimeMs != lastAnchorElapsedMs || p.currentUid != lastAnchorUid) {
@@ -98,10 +105,8 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
             .setRepeatMode(when (q.repeat) { RepeatMode.OFF -> Player.REPEAT_MODE_OFF; RepeatMode.ONE -> Player.REPEAT_MODE_ONE; RepeatMode.ALL -> Player.REPEAT_MODE_ALL })
             .setVolume(p.volume / 100f).setContentPositionMs { engine.positionMs() }.build()
     }
-    private fun data(entry: QueueEntry): MediaItemData = itemData.getOrPut(entry.uid) {
-        MediaItemData.Builder(entry.uid).setMediaItem(mediaItems.getOrPut(entry.uid) { entry.toMediaItem() })
-            .setDurationUs(entry.track.durationMs?.takeIf { it > 0 }?.times(1000) ?: C.TIME_UNSET).setIsSeekable(true).build()
-    }
+    private fun QueueEntry.toMediaItemData(): MediaItemData = MediaItemData.Builder(uid).setMediaItem(toMediaItem())
+        .setDurationUs(track.durationMs?.takeIf { it > 0 }?.times(1000) ?: C.TIME_UNSET).setIsSeekable(true).build()
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
         if (playWhenReady) engine.play() else engine.pause(); return Futures.immediateVoidFuture()
     }
@@ -118,7 +123,7 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
             Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> engine.next()
             Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> engine.previous()
             Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM -> engine.seekTo(position)
-            else -> when (val uid = windowKeys.getOrNull(mediaItemIndex)) {
+            else -> when (val uid = window.getOrNull(mediaItemIndex)?.uid) {
                 is Long -> { if (uid != engine.queue.value.current?.uid || engine.player.value.activeBreak != null) engine.playEntry(uid); engine.seekTo(position) }
                 is String -> engine.seekTo(position)
             }
