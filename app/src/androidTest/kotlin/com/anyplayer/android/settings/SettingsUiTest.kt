@@ -449,7 +449,10 @@ class SettingsUiTest {
         compose.onNodeWithText("Clear logs").assertIsNotEnabled()
     }
 
-    @Test fun remoteDjBreakPlaysBetweenCustomSongsAndPostsPassageReceipt() = runBlocking {
+    @Test fun selectedServerDjVoicePlaysBetweenCustomSongsAndPostsPassageReceipt() = runBlocking {
+        server.server.json("GET", "/v1/dj-voice-models") {
+            """{"default_id":"standard","voices":[{"id":"standard","name":"Standard"},{"id":"studio","name":"Studio"}]}"""
+        }
         server.server.json("GET", "/v1/dj-passages") {
             """{"status":"ok","passages":[{"chunk_id":42,"text":"This song was recorded in a studio.","source":"Test archive"}]}"""
         }
@@ -459,14 +462,19 @@ class SettingsUiTest {
         server.server.route("POST", "/v1/dj-passages/played") { MockResponse().setResponseCode(204) }
         val songs = (1..10).map { server.track(it, "DJ song $it", 3_000) }
         engine.get().awaitRestored()
-        onMain { engine.get().setQueue(songs, autoPlay = false) }
         openSettings()
         compose.onNodeWithTag("settings_tab_AI_DJ").performClick()
         click("Enable AI DJ")
         click("Show DJ entries in queue")
+        status("Selected voice: Standard")
+        click("Studio")
+        status("Selected voice: Studio")
+        onMain { engine.get().setQueue(songs, autoPlay = false) }
         awaitUntil(30_000, "remote WAV normalized and ready; logs=${dj.get().logs.value}") { dj.get().preparationStatus.value == PreparationStatus.READY }
         val request = server.server.requestsTo("/v1/dj-breaks", "POST").single()
-        val targetTitle = AppJson.parseToJsonElement(request.body).jsonObject.getValue("title").jsonPrimitive.content
+        val breakRequest = AppJson.parseToJsonElement(request.body).jsonObject
+        assertEquals("studio", breakRequest.getValue("voice_id").jsonPrimitive.content)
+        val targetTitle = breakRequest.getValue("title").jsonPrimitive.content
         assertTrue(targetTitle in songs.map { it.title })
         assertEquals("Bearer settings-token", request.headers["Authorization"])
         compose.onNodeWithTag("tab_NOW_PLAYING").performClick()

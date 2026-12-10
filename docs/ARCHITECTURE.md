@@ -160,7 +160,7 @@ destructive migration fallback.
 | `ConnectionStore` / `SecureConnectionStore` | `provider_connections`, uppercase source keys, `StoredConnection` JSON; mutex-protected writes and in-memory connections |
 | `SpotifyAuthSessionStore` | `spotify_auth_session`: state, codeVerifier, clientId, redirectUri |
 | `SyncSettingsStore` | Encrypted `sync_preferences`: `sync_preferences_json`, `sync_client_id`; in-memory `preferences` flow |
-| `DjSettingsStore` | Same encrypted file: selected server voice id, voice level (default 1.0); the next write drops legacy model-id/remote-generation keys |
+| `DjSettingsStore` | Same encrypted file: selected server voice id and voice level (default 1.0). Legacy on-device flags and model selection are ignored but preserved for rollback. |
 | `PlayerSettingsStore` | Plain `player_settings`: shuffle/repeat/volume/position, normalization enabled/strict, DJ enabled/queue-display flags; no cursor |
 | `LegacyPlaybackStateMigrator` (`:playback`) | Reads encrypted `playback_state`/`status` once, maps occurrence-aware legacy ordered queue and insertion-space cursor, commits Room and flags before removing legacy key; a plain `player_settings` flag then skips opening the encrypted file on later starts |
 
@@ -225,9 +225,11 @@ commit together. Observing UI data never initiates a provider fetch.
   stored (same entries, account and document version), later pushes `PATCH` only transport
   fields and the current track with that version as `expected_version`. A `409` (another write
   landed) falls back to a full `PUT`; a server without `PATCH` (`405`) gets full pushes only.
+  Explicit Connect and WebSocket disconnect discard the cached queue agreement; the next write
+  sends the full queue so a restored server cannot reuse a version for different content.
 - Startup pull applies playback only if local playback did not change during fetch.
   Snapshot versions advance; if the server's version goes backwards (reset/restore), the
-  merge bases and realtime version cursor are cleared.
+  merge bases, the realtime version cursor, and the cached queue agreement are cleared.
 - Sync is confirmed (realtime and automatic pushes enabled) only after a successful snapshot
   from start/Connect; an unreachable server or unreadable snapshot confirms nothing. A failed
   startup snapshot keeps the target pending and retries with backoff when the network is
@@ -310,7 +312,7 @@ stop the old backend before loading the new one. Player-originated pauses become
 
 Every load/event has a generation `loadId`; `ItemKey.Song(uid)`/`Break(breakId)` identify
 items independently of old indices. Stale events are ignored. Each ItemStarted reconciles
-again, sliding EXO runs forward and retaining at most three history items.
+again. EXO keeps the current item and at most one upcoming item in its native timeline.
 
 Auth gating is inside the engine for UI/session/notification/sync alike; it exposes
 `disabledReason` and still allows Next/Previous. Restore reads local stores and stays
@@ -350,9 +352,9 @@ position discontinuities, player-originated play changes, run end and errors.
 `com.anyplayer.android.feature.playback.service.AnyPlayerMediaLibraryService` keeps
 legacy intent filters and mediaPlayback foreground type. `SessionPlayer` projects queue/
 player flows into SimpleBasePlayer; no decoder or position poll lives in the session.
-The cached uid window spans roughly cursor−100 to cursor+400 and refreshes when content
-changes or the cursor leaves its middle band. Active DJ audio is its own media item
-`dj-filler:<id>` with separate duration. Engine play intent across loading/boundaries
+The session window includes the current track, up to 10 previous tracks and up to 50
+upcoming tracks, and slides with the playback cursor. Active DJ audio is its own media
+item (`dj-filler:<id>`) with a separate duration. Engine play intent across loading/boundaries
 maps to BUFFERING, errors to IDLE + playerError.
 
 Transport, item seeking, shuffle/repeat and set/change-media-items route to the engine;

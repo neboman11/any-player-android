@@ -55,7 +55,11 @@ internal class FakeSyncSettings(initial: SyncPreferences) : SyncSettingsStore {
     override val preferences = MutableStateFlow(initial)
     override suspend fun awaitLoaded() = preferences.value
     override suspend fun update(transform: (SyncPreferences) -> SyncPreferences) { preferences.value = transform(preferences.value) }
-    override suspend fun clientId() = "this-client"
+    var beforeClientId: suspend () -> Unit = {}
+    override suspend fun clientId(): String {
+        beforeClientId()
+        return "this-client"
+    }
 }
 
 internal class FakeSyncBase : SyncBaseStore {

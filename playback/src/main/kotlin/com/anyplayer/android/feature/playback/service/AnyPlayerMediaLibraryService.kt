@@ -115,7 +115,11 @@ class AnyPlayerMediaLibraryService : MediaLibraryService() {
         }
         override fun onGetItem(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, mediaId: String): ListenableFuture<LibraryResult<MediaItem>> {
             val q = engine.queue.value
-            val entry = QueueMediaIds(q).resolve(mediaId)
+            val uid = mediaId.toLongOrNull()?.takeIf { it.toString() == mediaId }
+            val entry = uid?.let { id -> q.entries.firstOrNull { it.uid == id } } ?: run {
+                val trackId = normalizeSpotifyTrackId(mediaId)
+                q.entries.firstOrNull { normalizeSpotifyTrackId(it.track.id) == trackId }
+            }
             return Futures.immediateFuture(entry?.let { LibraryResult.ofItem(it.toMediaItem(), null) } ?: LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
         }
     }

@@ -13,14 +13,14 @@ class DjSettingsStoreTest {
         assertEquals("voice-1", SecureDjSettingsStore { prefs }.awaitLoaded().selectedVoiceId)
     }
 
-    @Test fun blankOrNullIdsRemoveTheKeyAndLegacyOnDeviceKeysAreDropped() = runTest {
+    @Test fun blankOrNullIdsRemoveTheVoiceKeyWithoutErasingRollbackSettings() = runTest {
         val prefs = MemoryPreferences(mutableMapOf("selected_dj_voice_id" to "voice", "selected_dj_model_id" to "model",
             "dj_remote_generation" to false))
         val store = SecureDjSettingsStore { prefs }
         store.update { it.copy(selectedVoiceId = " voice-2 ") }
         assertEquals("voice-2", prefs.getString("selected_dj_voice_id", null))
-        assertFalse(prefs.contains("selected_dj_model_id"))
-        assertFalse(prefs.contains("dj_remote_generation"))
+        assertEquals("model", prefs.getString("selected_dj_model_id", null))
+        assertFalse(prefs.getBoolean("dj_remote_generation", true))
         store.update { it.copy(selectedVoiceId = " ") }
         assertFalse(prefs.contains("selected_dj_voice_id"))
         assertNull(store.settings.value.selectedVoiceId)

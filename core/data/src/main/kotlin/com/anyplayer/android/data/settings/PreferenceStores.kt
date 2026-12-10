@@ -69,8 +69,8 @@ class SecureDjSettingsStore internal constructor(private val open: suspend () ->
         loaded.await()
         withContext(Dispatchers.IO) { mutex.withLock {
             val next = transform(state.value).let { it.copy(selectedVoiceId = normalizeDjId(it.selectedVoiceId)) }
-            // Keys of the removed on-device generator are dropped on the next write.
-            val editor = open().edit().remove(LEGACY_MODEL_KEY).remove(LEGACY_REMOTE_KEY)
+            // Leave unused on-device settings intact so older versions can still read them.
+            val editor = open().edit()
             // Legacy removed the key rather than storing null/blank.
             next.selectedVoiceId?.let { editor.putString(VOICE_KEY, it) } ?: editor.remove(VOICE_KEY)
             check(editor.putFloat(LEVEL_KEY, next.voiceLevel).commit())
@@ -80,8 +80,6 @@ class SecureDjSettingsStore internal constructor(private val open: suspend () ->
     private companion object {
         const val VOICE_KEY = "selected_dj_voice_id"
         const val LEVEL_KEY = "dj_voice_level"
-        const val LEGACY_MODEL_KEY = "selected_dj_model_id"
-        const val LEGACY_REMOTE_KEY = "dj_remote_generation"
     }
 }
 
