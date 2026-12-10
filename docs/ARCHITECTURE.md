@@ -10,7 +10,7 @@ its accepted decisions are incorporated below. Code is authoritative for exact s
 
 - Spotify Connect remote control and local Media3 streaming for Jellyfin/Plex share
   mixed queues, shuffle/repeat, STANDARD/UNION custom playlists, distinct playback and search.
-- State/config import/export, sync snapshot/push/WebSocket, remote/on-device AI DJ,
+- State/config import/export, sync snapshot/push/WebSocket, sync-server AI DJ,
   MediaSession, Android Auto browsing and notification controls remain supported.
 - Existing installs upgrade in place: application id `com.anyplayer.android`, versionCode
   2, Room `any_player.db` v3 with migrations from v1/v2, encrypted preference files/keys,
@@ -61,7 +61,7 @@ graph TD
 | `:core:model` — `com.anyplayer.android.core.model` | `Track`, `Playlist`, `QueueState`, `QueueOps`, `Run`, `PendingBreak`, `BreakSchedule`, `Dedupe`, `VolumeNormalization`, `AppJson`; `planRun`/`reduce` pure functions |
 | `:core:data` — `com.anyplayer.android.data` | `AppDatabase`, `CustomPlaylistDao`, `QueueDao`, `CatalogCacheDao`, `LegacyCacheImporter`; `SecureConnectionStore`, `SecurePrefs`; `DefaultAuthRepository`, `DefaultSpotifyTokenProvider`; `JellyfinClient`, `PlexClient`, `SpotifyClient`, `ProviderRegistry`; `RoomCatalogRepository`, `RoomPlaylistRepository`, `PlaylistImporter`, `LegacyStateTransfer`, `LegacyConfigFiles`; settings/store, `SyncEngine` and `AppStartup` contracts |
 | `:playback` — `com.anyplayer.android.playback` | `PlaybackEngine`, `DefaultPlaybackEngine`, `PlaybackBackend`, `ExoBackend`, `SpotifyBackend`, `SpotifyPlayerApi`, `SpotifyDeviceResolver`, `AudioCache`, `RoomPlaybackPersistence`, `LegacyPlaybackStateMigrator`, `SessionPlayer`; `AnyPlayerMediaLibraryService` retains `com.anyplayer.android.feature.playback.service` |
-| `:dj` — `com.anyplayer.android.dj` | `DjController`, `DefaultDjController`, `DjCoordinator`, `DjAudioFiles`, `PassageRepository`, `RemoteBreakGenerator`, `OnDeviceBreakGenerator`, `ScriptGenerator`, `VoiceSynthesizer`, `VoiceProcessor`, `ArtifactStore`, `DjDiagnostics` |
+| `:dj` — `com.anyplayer.android.dj` | `DjController`, `DefaultDjController`, `DjCoordinator`, `DjAudioFiles`, `PassageRepository`, `RemoteBreakGenerator`, `VoiceCatalog`, `Wav`, `VoiceProcessor`, `DjDiagnostics` |
 | `:app` — `com.anyplayer.android` | `AnyPlayerApplication`, `MainActivity`, `DefaultAppStartup`, `ProcessStartupGate`, `DefaultSyncEngine`, `SyncClient`, `SyncImports`, `AppModule`; `ShellViewModel` and screen ViewModels under `ui` |
 
 `:core:model` is pure Kotlin/JVM with no Android imports. The other four modules use
@@ -160,9 +160,9 @@ destructive migration fallback.
 | `ConnectionStore` / `SecureConnectionStore` | `provider_connections`, uppercase source keys, `StoredConnection` JSON; mutex-protected writes and in-memory connections |
 | `SpotifyAuthSessionStore` | `spotify_auth_session`: state, codeVerifier, clientId, redirectUri |
 | `SyncSettingsStore` | Encrypted `sync_preferences`: `sync_preferences_json`, `sync_client_id`; in-memory `preferences` flow |
-| `DjSettingsStore` | Same encrypted file: selected voice/model ids, remote-generation flag (default true), voice level (default 1.0) |
+| `DjSettingsStore` | Same encrypted file: selected server voice id and voice level (default 1.0). Legacy on-device flags and model selection are ignored but preserved for rollback. |
 | `PlayerSettingsStore` | Plain `player_settings`: shuffle/repeat/volume/position, normalization enabled/strict, DJ enabled/queue-display flags; no cursor |
-| `LegacyPlaybackStateMigrator` (`:playback`) | Reads encrypted `playback_state`/`status` once, maps occurrence-aware legacy ordered queue and insertion-space cursor, commits Room and flags before removing legacy key |
+| `LegacyPlaybackStateMigrator` (`:playback`) | Reads encrypted `playback_state`/`status` once, maps occurrence-aware legacy ordered queue and insertion-space cursor, commits Room and flags before removing legacy key; a plain `player_settings` flag then skips opening the encrypted file on later starts |
 
 Secure stores load on IO and expose in-memory flows plus `awaitLoaded`; an initial empty
 connection snapshot is not proof of disconnection. New `jellyfinUserId` is resolved lazily
@@ -221,9 +221,15 @@ commit together. Observing UI data never initiates a provider fetch.
 - App-state pushes require a non-empty post-restore queue, ignore SYNC/RESTORE-origin changes
   and retain a 3.5 s post-apply echo guard. Discrete changes (including exact seek/pause
   position) coalesce with a 2 s minimum interval. There are **no periodic position pushes**.
+  A full `PUT` carries the queue; while the server still holds the exact queue this client last
+  stored (same entries, account and document version), later pushes `PATCH` only transport
+  fields and the current track with that version as `expected_version`. A `409` (another write
+  landed) falls back to a full `PUT`; a server without `PATCH` (`405`) gets full pushes only.
+  Explicit Connect and WebSocket disconnect discard the cached queue agreement; the next write
+  sends the full queue so a restored server cannot reuse a version for different content.
 - Startup pull applies playback only if local playback did not change during fetch.
   Snapshot versions advance; if the server's version goes backwards (reset/restore), the
-  merge bases and realtime version cursor are cleared.
+  merge bases, the realtime version cursor, and the cached queue agreement are cleared.
 - Sync is confirmed (realtime and automatic pushes enabled) only after a successful snapshot
   from start/Connect; an unreachable server or unreadable snapshot confirms nothing. A failed
   startup snapshot keeps the target pending and retries with backoff when the network is
@@ -306,12 +312,13 @@ stop the old backend before loading the new one. Player-originated pauses become
 
 Every load/event has a generation `loadId`; `ItemKey.Song(uid)`/`Break(breakId)` identify
 items independently of old indices. Stale events are ignored. Each ItemStarted reconciles
-again, sliding EXO runs forward and retaining at most three history items.
+again. EXO keeps the current item and at most one upcoming item in its native timeline.
 
 Auth gating is inside the engine for UI/session/notification/sync alike; it exposes
 `disabledReason` and still allows Next/Previous. Restore reads local stores and stays
 paused without loading a backend; first Play carries the saved position. Queue content
-writes debounce 500 ms by `contentVersion`, cursor writes are version-qualified Room
+writes debounce 500 ms by `contentVersion` (an order-only change such as a shuffle toggle
+rewrites just `queue_meta`), cursor writes are version-qualified Room
 updates, flags/position use player settings (15 s playing checkpoint).
 
 ### 6.2 Backends
@@ -345,9 +352,9 @@ position discontinuities, player-originated play changes, run end and errors.
 `com.anyplayer.android.feature.playback.service.AnyPlayerMediaLibraryService` keeps
 legacy intent filters and mediaPlayback foreground type. `SessionPlayer` projects queue/
 player flows into SimpleBasePlayer; no decoder or position poll lives in the session.
-The cached uid window spans roughly cursor−100 to cursor+400 and refreshes when content
-changes or the cursor leaves its middle band. Active DJ audio is its own media item
-`dj-filler:<id>` with separate duration. Engine play intent across loading/boundaries
+The session window includes the current track, up to 10 previous tracks and up to 50
+upcoming tracks, and slides with the playback cursor. Active DJ audio is its own media
+item (`dj-filler:<id>`) with a separate duration. Engine play intent across loading/boundaries
 maps to BUFFERING, errors to IDLE + playerError.
 
 Transport, item seeking, shuffle/repeat and set/change-media-items route to the engine;
@@ -412,26 +419,20 @@ audio. Active files live until BreakEnded (also skip/previous/replacement); only
 never-started files may be deleted on BreakDropped. `DjAudioFiles` enforces ownership
 even if a spurious drop follows start. Startup sweeps orphan/legacy ready/staging files.
 
-### 8.3 Generation, artifacts and passages
+### 8.3 Generation, voices and passages
 
 - `PassageRepository` uses `/v1/dj-passages` and `/v1/dj-passages/played`, a 30-day
   exclusion and 2500-token budget. Preference state in `dj_passage_repository` uses
   `state_<sha256(base\0token)>` (NUL-separated). Pending receipts cap at **512**, dropping oldest at
   overflow; asynchronous `apply()` on IO can lose the latest receipts on process kill
   (accepted durability tradeoff). Receipt flush never delays lookup.
-- `RemoteBreakGenerator` accepts WAV/204 responses from `/v1/dj-breaks`, then processes
-  voice audio. `OnDeviceBreakGenerator` combines grounded draft/check script generation
-  using MediaPipe `.task` or LiteRT-LM `.litertlm` models with sherpa Kokoro/Piper TTS.
-- Native inference/synthesis/DSP/release share low-priority `NativeDjThread`; file work
-  switches to IO. Espeak data extraction is versionCode-keyed; TTS uses at most four
-  native threads. Models release on disable, background-or-higher trim/low memory or
-  ten minutes without playback, not UI-hidden trims or after each break.
-- `ArtifactStore<Descriptor>` handles model/voice catalogs, bounded progress, validated
-  `.part` downloads, SHA-256/size checks, atomic markers and legacy layout migration.
-  Voice migration moves in place and resumes partial moves. Initialized reads/catalog
-  refresh do not wait on a long download lock.
-- `DjDiagnostics` exposes a 200-entry in-memory ring for AI DJ Logs (enable, clear, copy);
-  native linkage/initialization failures are diagnosed without crashing DJ scopes.
+- `RemoteBreakGenerator` accepts WAV/204 responses from `/v1/dj-breaks` (sending the selected
+  `voice_id`), decodes the WAV in memory (integer or float PCM, downmixed to mono), levels it
+  with `VoiceProcessor` on Default and writes 16-bit PCM once. There is no on-device generation.
+- `VoiceCatalog` lists `/v1/dj-voice-models` ids/names for voice selection; voices are never
+  downloaded. Startup deletes `files/dj_models` and `files/dj_tts` left by the removed
+  on-device generator.
+- `DjDiagnostics` exposes a 200-entry in-memory ring for AI DJ Logs (enable, clear, copy).
 
 ## 9. Threading summary
 
@@ -443,7 +444,7 @@ even if a spurious drop follows start. Startup sweeps orphan/legacy ready/stagin
 | Dedupe and large UI list transforms | Default / injected compute dispatcher |
 | Spotify commands/polls | Default.limitedParallelism(1), serialized by command mutex |
 | DJ scheduling | Dedicated single-thread scheduling dispatcher |
-| LLM, TTS, DSP and native release | Dedicated low-priority NativeDjThread; file work switches to IO |
+| DJ voice DSP | Default; file work switches to IO |
 
 ## 10. Legacy problems addressed (traceability)
 
@@ -458,14 +459,14 @@ even if a spurious drop follows start. Startup sweeps orphan/legacy ready/stagin
 | Spotify restore takeover | Local paused restore (§6.1) |
 | Sync restart per keystroke and periodic queue pushes | Commit/Connect separation and origin-tagged discrete pushes (§5.5) |
 | Import child loss and collapsed duplicates | Shared transactional occurrence-aware importer (§5.6) |
-| DJ polling/single-slot file race/model leaks | Reducer, explicit delivery ownership and native lifecycle (§8) |
+| DJ polling/single-slot file race | Reducer and explicit delivery ownership (§8) |
 
 ## 11. Verification
 
 All module JVM suites: `:core:model:test`, `:core:data:testDebugUnitTest`,
 `:playback:testDebugUnitTest`, `:dj:testDebugUnitTest`, `:app:testDebugUnitTest`.
 They cover queue/planning/schedule/wire parity, provider paging/auth/transfer, backend and
-engine reconciliation, DJ lifecycle/artifacts/passages, sync/startup and ViewModel state.
+engine reconciliation, DJ lifecycle/voices/passages, sync/startup and ViewModel state.
 Instrumented `:core:data:connectedDebugAndroidTest` covers migration 1→2→3, legacy DB
 opening, normalized caches and repository/transfer transactions. Instrumented
 `:app:connectedDebugAndroidTest` runs on a Hilt test app with the orchestrator (fresh
@@ -646,17 +647,11 @@ DjController lazily through DefaultAppStartup after the visibility/playback gate
   in-flight generation is cancelled only on disable or queue replace.
 - A one-song backward bounce retains the furthest scheduling anchor and ready target. Finished-audio
   cache keeps at most three entries and evicts the matching source copy on `BreakStarted`.
-- LLM released on disable, `onTrimMemory`, or after N minutes without playback (not per break).
-- UI-hidden memory trims do not unload models; background-or-higher trims and low-memory callbacks do.
-  Native linkage/initialization failures are diagnosed without crashing DJ scopes.
+- Breaks are generated only by the sync server; nothing native is loaded or released on device.
 - `DjDiagnostics` in-memory ring buffer (200) backs the "AI DJ Logs" panel ("Enable debug
   logging", Clear, Copy).
-- Named legacy migrations: root `dj_models/*.task` without marker; `dj_tts/voice/active-version`
-  + `default/` → `default/default`; delete `dj_fact_repository` prefs; sweep `ready.wav`,
-  `ready-track-id`, `ready-passages.json`, `ready-fact.json`, `dj_models/**/*.part`, voice
-  staging `.tmp`/`.zip.part`.
-- Legacy voice migration moves files in place without duplicating large bundles and resumes partially
-  moved layouts. Initialized artifact reads/catalog refresh bypass an in-progress download's mutex.
+- Named legacy cleanup: delete `dj_fact_repository` prefs and the on-device `dj_models`/`dj_tts`
+  trees; sweep `ready.wav`, `ready-track-id`, `ready-passages.json`, `ready-fact.json`.
 
 ### 12.8 Misc
 - Normalization uses `Float` math exactly as Rust; parity test over 0..100 for each source.

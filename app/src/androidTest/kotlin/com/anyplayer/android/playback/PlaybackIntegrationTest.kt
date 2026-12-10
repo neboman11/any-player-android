@@ -126,6 +126,42 @@ class PlaybackIntegrationTest {
         assertEquals(listOf(0, 1, 2), engine.queue.value.order)
     }
 
+    @Test fun controllerCanReturnToEvictedTracksAndFollowQueueReplacement() = runBlocking {
+        val url = server.audio("/audio/window.wav", 30_000)
+        val tracks = List(105) { i -> Track("window-$i", "Window $i", "Integration Artist",
+            source = SourceType.CUSTOM, durationMs = 30_000, url = url) }
+        queue(tracks)
+        val car = connect()
+        awaitUntil { onMain { car.mediaMetadata.title.toString() == "Window 0" } }
+        assertEquals(51, onMain { car.mediaItemCount })
+        assertEquals(0, onMain { car.currentMediaItemIndex })
+        assertEquals("Window 50", onMain { car.getMediaItemAt(50).mediaMetadata.title.toString() })
+        engine.playEntry(engine.queue.value.entries[53].uid)
+        awaitUntil {
+            onMain { car.mediaMetadata.title.toString() == "Window 53" && car.mediaItemCount == 61 &&
+                car.currentMediaItemIndex == 10 &&
+                car.getMediaItemAt(0).mediaMetadata.title.toString() == "Window 43" &&
+                car.getMediaItemAt(60).mediaMetadata.title.toString() == "Window 103" }
+        }
+        onMain { car.seekTo(11, 2_000) }
+        awaitUntil(message = "indexed seek moves the engine to Window 54 at two seconds") {
+            engine.queue.value.cursor == 54 && engine.positionMs() in 2_000..3_000 &&
+                onMain { car.mediaMetadata.title.toString() == "Window 54" &&
+                    car.currentMediaItemIndex == 10 &&
+                    car.getMediaItemAt(0).mediaMetadata.title.toString() == "Window 44" &&
+                    car.getMediaItemAt(60).mediaMetadata.title.toString() == "Window 104" }
+        }
+        engine.playEntry(engine.queue.value.entries.last().uid)
+        awaitUntil { onMain { car.mediaMetadata.title.toString() == "Window 104" && car.mediaItemCount == 11 &&
+            car.getMediaItemAt(0).mediaMetadata.title.toString() == "Window 94" } }
+        engine.playEntry(engine.queue.value.entries.first().uid)
+        awaitUntil { onMain { car.mediaMetadata.title.toString() == "Window 0" } }
+        engine.setQueue(emptyList(), autoPlay = false)
+        awaitUntil { onMain { car.mediaItemCount == 0 } }
+        queue(listOf(tracks.last()))
+        awaitUntil { onMain { car.mediaItemCount == 1 && car.mediaMetadata.title.toString() == "Window 104" } }
+    }
+
     @Test fun setMediaItemsPreservesMatchingQueueButReplacesWithResolvedSubset() = runBlocking {
         val songs = songs(3)
         queue(songs, 1)
@@ -181,6 +217,28 @@ class PlaybackIntegrationTest {
         assertEquals(songs[1], engine.queue.value.current!!.track)
         assertTrue(engine.positionMs() >= 1_800)
         awaitUntil { onMain { !car.isPlaying && !car.playWhenReady } }
+    }
+
+    @Test fun exoDoesNotReadAudioBeyondTheNextSong() = runBlocking {
+        val songs = songs(4, 3_000)
+        queue(songs)
+        val car = connect()
+        onMain { car.play() }
+        playing(songs[0])
+        awaitUntil(message = "first song still playing with second song prefetched") {
+            engine.queue.value.cursor == 0 && engine.positionMs() >= 1_000 &&
+                server.requestsTo("/audio/playback-2.wav").isNotEmpty()
+        }
+        assertTrue("Third song fetched before playback advanced", server.requestsTo("/audio/playback-3.wav").isEmpty())
+        assertTrue("Fourth song fetched before playback advanced", server.requestsTo("/audio/playback-4.wav").isEmpty())
+        playing(songs[1])
+        awaitUntil(message = "third song prefetched while second plays") {
+            engine.queue.value.cursor == 1 && engine.positionMs() >= 1_000 &&
+                server.requestsTo("/audio/playback-3.wav").isNotEmpty()
+        }
+        assertTrue("Fourth song fetched while second song played", server.requestsTo("/audio/playback-4.wav").isEmpty())
+        playing(songs[2])
+        playing(songs[3])
     }
 
     @Test fun repeatOneReplaysRealAudioWithoutAdvancingQueue() = runBlocking {

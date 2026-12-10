@@ -1,20 +1,33 @@
 package com.anyplayer.android
 
+import android.app.ActivityManager
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import coil.ImageLoader
+import coil.ImageLoaderFactory
+import coil.memory.MemoryCache
 import com.anyplayer.android.playback.PlaybackNotifications
 import dagger.hilt.android.HiltAndroidApp
 import com.anyplayer.android.data.sync.AppStartup
 import javax.inject.Inject
 
 @HiltAndroidApp
-class AnyPlayerApplication : Application() {
+class AnyPlayerApplication : Application(), ImageLoaderFactory {
     @Inject lateinit var startup: AppStartup
     override fun onCreate() {
         super.onCreate()
         createPlaybackNotificationChannel()
         startup.start()
+    }
+
+    override fun newImageLoader(): ImageLoader {
+        val memoryClassMiB = getSystemService(ActivityManager::class.java).memoryClass
+        // Never raise Coil's budget on low-RAM devices (its default there is 15%).
+        val cacheBytes = (minOf(16.0, memoryClassMiB * 0.15) * 1024 * 1024).toInt()
+        return ImageLoader.Builder(this)
+            .memoryCache { MemoryCache.Builder(this).maxSizeBytes(cacheBytes).build() }
+            .build()
     }
 
     private fun createPlaybackNotificationChannel() {

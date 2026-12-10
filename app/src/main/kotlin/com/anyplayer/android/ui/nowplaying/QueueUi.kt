@@ -36,17 +36,20 @@ internal const val DJ_TITLE = "AnyPlayer DJ"
 internal const val DJ_ROW_KEY = "dj_break"
 
 object QueueUiBuilder {
+    /** One row per play-order position; reusable across cursor moves while the content is unchanged. */
+    fun rows(queue: QueueState): List<QueueRowUi> = queue.order.map { row(queue.entries[it]) }
+
     /** Play-order rows after the cursor (with the DJ entry inserted) and before it. */
-    fun build(queue: QueueState, hint: DjQueueHint): QueueUi {
-        val upcomingStart = (queue.cursor + 1).coerceAtLeast(0)
-        val upcoming = ArrayList<QueueRowUi>((queue.order.size - upcomingStart).coerceAtLeast(0) + 1)
-        for (position in upcomingStart until queue.order.size) upcoming += row(queue.entryAt(position))
-        val history = ArrayList<QueueRowUi>(queue.cursor.coerceAtLeast(0))
-        for (position in 0 until queue.cursor) history += row(queue.entryAt(position))
+    fun build(queue: QueueState, hint: DjQueueHint, rows: List<QueueRowUi> = rows(queue)): QueueUi {
+        val upcomingStart = (queue.cursor + 1).coerceIn(0, rows.size)
+        val history = rows.subList(0, queue.cursor.coerceIn(0, rows.size))
         val songsAway = hint.songsAway
-        if (queue.entries.isNotEmpty() && hint.showEntries && songsAway != null) {
-            upcoming.add(songsAway.coerceIn(0, upcoming.size), djRow(hint.preparationStatus))
-        }
+        val upcoming = if (queue.entries.isNotEmpty() && hint.showEntries && songsAway != null) {
+            ArrayList<QueueRowUi>(rows.size - upcomingStart + 1).apply {
+                addAll(rows.subList(upcomingStart, rows.size))
+                add(songsAway.coerceIn(0, size), djRow(hint.preparationStatus))
+            }
+        } else rows.subList(upcomingStart, rows.size)
         return QueueUi(upcoming = upcoming, history = history, loaded = queue.entries.isNotEmpty())
     }
 

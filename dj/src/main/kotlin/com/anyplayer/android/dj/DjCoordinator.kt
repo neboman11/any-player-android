@@ -1,10 +1,7 @@
 package com.anyplayer.android.dj
 
-import android.content.ComponentCallbacks2
 import android.content.Context
-import android.content.res.Configuration
 import com.anyplayer.android.core.model.*
-import com.anyplayer.android.data.settings.DjSettingsStore
 import com.anyplayer.android.data.settings.PlayerSettingsStore
 import com.anyplayer.android.playback.EngineEvent
 import com.anyplayer.android.playback.PlaybackEngine
@@ -18,25 +15,22 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import dagger.hilt.android.qualifiers.ApplicationContext
 
-/** One actor owns scheduling, generation jobs and file ownership. Native and disk work are
+/** One actor owns scheduling, generation jobs and file ownership. Network and disk work are
  * dispatched away from the actor; queue observations never depend on a playback polling loop. */
 @Singleton
 class DjCoordinator internal constructor(
     private val context: Context,
     private val engine: PlaybackEngine,
     private val playerSettings: PlayerSettingsStore,
-    private val djSettings: DjSettingsStore,
     private val passages: PassageRepository,
     private val remote: RemoteBreakGenerator,
-    private val local: OnDeviceBreakGenerator,
     private val diagnostics: DjDiagnostics,
     private val scope: CoroutineScope,
-) : ComponentCallbacks2 {
+) {
     @Inject constructor(
         @ApplicationContext context: Context, engine: PlaybackEngine, playerSettings: PlayerSettingsStore,
-        djSettings: DjSettingsStore, passages: PassageRepository, remote: RemoteBreakGenerator,
-        local: OnDeviceBreakGenerator, diagnostics: DjDiagnostics,
-    ) : this(context, engine, playerSettings, djSettings, passages, remote, local, diagnostics,
+        passages: PassageRepository, remote: RemoteBreakGenerator, diagnostics: DjDiagnostics,
+    ) : this(context, engine, playerSettings, passages, remote, diagnostics,
         CoroutineScope(SupervisorJob() +
             Executors.newSingleThreadExecutor { Thread(it, "AnyPlayer-DJ-schedule") }.asCoroutineDispatcher() +
             CoroutineExceptionHandler { _, error -> diagnostics.log("DjCoordinator", "DJ operation failed", error) }))
@@ -53,10 +47,12 @@ class DjCoordinator internal constructor(
     private val audio = DjAudioFiles()
     private val root get() = File(context.filesDir, "dj_filler")
     init {
-        context.registerComponentCallbacks(this)
         scope.launch {
             withContext(Dispatchers.IO) {
                 context.deleteSharedPreferences("dj_fact_repository")
+                // On-device generation was removed: reclaim its downloaded models, voices and espeak data.
+                File(context.filesDir, "dj_models").deleteRecursively()
+                File(context.filesDir, "dj_tts").deleteRecursively()
                 root.mkdirs()
                 root.walkBottomUp().filter { it.isFile && (it.extension in setOf("wav", "part") || it.name in setOf(
                     "ready-track-id", "ready-passages.json", "ready-fact.json")) }.forEach(File::delete)
@@ -65,7 +61,7 @@ class DjCoordinator internal constructor(
             launch {
                 playerSettings.settings.map { it.aiDjEnabled }.distinctUntilChanged().collect { enabled ->
                     transition(ScheduleEvent.Enabled(enabled))
-                    if (!enabled) { cancelGeneration(); engine.setPendingBreak(null); pending = null; clearFinished(); local.release() }
+                    if (!enabled) { cancelGeneration(); engine.setPendingBreak(null); pending = null; clearFinished() }
                     else prepare()
                 }
             }
@@ -75,14 +71,6 @@ class DjCoordinator internal constructor(
                 }
             }
             launch { engine.events.collect(::onEvent) }
-            launch {
-                engine.player.map { it.playRequested }.distinctUntilChanged().collectLatest { playing ->
-                    if (!playing) { delay(10 * 60_000L); local.release() }
-                }
-            }
-            launch {
-                djSettings.settings.map { it.remoteGeneration }.distinctUntilChanged().collect { if (it) local.release() }
-            }
         }
     }
     private fun transition(event: ScheduleEvent) {
@@ -138,9 +126,7 @@ class DjCoordinator internal constructor(
                 var cached = audio.cached(key)
                 if (cached == null) {
                     output = withContext(Dispatchers.IO) { File(root, "cache/${UUID.randomUUID()}.wav").also { it.parentFile?.mkdirs() } }
-                    val success = if (djSettings.awaitLoaded().remoteGeneration) remote.generate(target.track, sourced, output!!)
-                        else local.generate(target.track, sourced, output!!)
-                    if (!success) { failIfCurrent(target.uid); return@launch }
+                    if (!remote.generate(target.track, sourced, output!!)) { failIfCurrent(target.uid); return@launch }
                     cached = CachedAudio(output!!)
                     if (startedEpoch != epoch) return@launch
                     withContext(Dispatchers.IO) { audio.remember(key, cached) }
@@ -170,7 +156,7 @@ class DjCoordinator internal constructor(
                 withContext(NonCancellable + Dispatchers.IO) { output?.delete(); undelivered?.delete() }
                 if (startedEpoch == epoch) {
                     generation = null
-                    // Let a changed target use the completed work without cancelling native/server inference.
+                    // Let a changed target use the completed work without cancelling server generation.
                     if (schedule.targetUid != target.uid) scope.launch { prepare() }
                 }
             }
@@ -192,9 +178,4 @@ class DjCoordinator internal constructor(
         withContext(Dispatchers.IO) { audio.clearFinished() }
         // Started delivery files belong to the engine until BreakEnded.
     }
-    override fun onTrimMemory(level: Int) {
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) scope.launch { local.release() }
-    }
-    override fun onLowMemory() { scope.launch { local.release() } }
-    override fun onConfigurationChanged(newConfig: Configuration) = Unit
 }

@@ -50,7 +50,7 @@ class SecureSyncSettingsStore @Inject constructor(private val secure: SecurePref
     }
 }
 
-/** Legacy `SyncPreferencesStore`: stored DJ voice/model ids are trimmed and blank means "use the catalog default". */
+/** Legacy `SyncPreferencesStore`: stored DJ voice ids are trimmed and blank means "use the catalog default". */
 internal fun normalizeDjId(id: String?): String? = id?.trim()?.takeIf(String::isNotBlank)
 
 @Singleton
@@ -62,27 +62,24 @@ class SecureDjSettingsStore internal constructor(private val open: suspend () ->
     override val settings = state.asStateFlow()
     private val loaded = scope.async {
         val prefs = open()
-        state.value = DjSettings(normalizeDjId(prefs.getString(VOICE_KEY, null)),
-            normalizeDjId(prefs.getString(MODEL_KEY, null)), prefs.getBoolean("dj_remote_generation", true),
-            prefs.getFloat("dj_voice_level", 1f))
+        state.value = DjSettings(normalizeDjId(prefs.getString(VOICE_KEY, null)), prefs.getFloat(LEVEL_KEY, 1f))
     }
     override suspend fun awaitLoaded(): DjSettings { loaded.await(); return state.value }
     override suspend fun update(transform: (DjSettings) -> DjSettings) {
         loaded.await()
         withContext(Dispatchers.IO) { mutex.withLock {
-            val next = transform(state.value).let { it.copy(selectedVoiceId = normalizeDjId(it.selectedVoiceId), selectedModelId = normalizeDjId(it.selectedModelId)) }
+            val next = transform(state.value).let { it.copy(selectedVoiceId = normalizeDjId(it.selectedVoiceId)) }
+            // Leave unused on-device settings intact so older versions can still read them.
             val editor = open().edit()
             // Legacy removed the key rather than storing null/blank.
             next.selectedVoiceId?.let { editor.putString(VOICE_KEY, it) } ?: editor.remove(VOICE_KEY)
-            next.selectedModelId?.let { editor.putString(MODEL_KEY, it) } ?: editor.remove(MODEL_KEY)
-            check(editor.putBoolean("dj_remote_generation", next.remoteGeneration)
-                .putFloat("dj_voice_level", next.voiceLevel).commit())
+            check(editor.putFloat(LEVEL_KEY, next.voiceLevel).commit())
             state.value = next
         } }
     }
     private companion object {
         const val VOICE_KEY = "selected_dj_voice_id"
-        const val MODEL_KEY = "selected_dj_model_id"
+        const val LEVEL_KEY = "dj_voice_level"
     }
 }
 

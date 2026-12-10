@@ -50,8 +50,8 @@ Validate Android Auto/session/notification changes with DHU or compatible hardwa
   `backend.PlaybackBackend` contracts, engine/backends, persistence and session.
   The service alone retains the legacy `com.anyplayer.android.feature.playback.service`
   package for Android clients.
-- `:dj` (`com.anyplayer.android.dj`): `DjController`, coordinator, generators and
-  artifact/passages lifecycle; depends on model, data and playback.
+- `:dj` (`com.anyplayer.android.dj`): `DjController`, coordinator, remote break generator,
+  voice catalog and passages lifecycle; depends on model, data and playback.
 - `:app` (`com.anyplayer.android`): Compose UI, startup/sync orchestration and Hilt
   cross-module wiring. `AppModule` supplies named `spotifyClientId`, `appVersionCode`
   and `appVersionName` values from BuildConfig.
@@ -86,8 +86,8 @@ Keep mutable flows private; expose `StateFlow`/`SharedFlow` or repository `Flow`
 - Dedupe, track-table/queue UI transformations use `Dispatchers.Default`/the injected
   compute dispatcher. Spotify serializes work on `Default.limitedParallelism(1)` with
   a command mutex; DJ scheduling uses its own single-thread dispatcher.
-- LLM/TTS/DSP use the dedicated low-priority native DJ thread, including native release;
-  artifact/file I/O switches to IO. Do not move inference onto Main or Default workers.
+- DJ voice DSP (decode, level, re-encode of server audio) runs on `Dispatchers.Default`;
+  file I/O switches to IO. Breaks are generated only by the sync server.
 - Playback uses a level-triggered reconcile loop: never cancel an in-flight backend
   command. Preserve loadId/item-identity stale-event checks and USER/SYNC/RESTORE origins.
 - Do not replace event-driven sync with periodic position pushes. Restored queues stay
@@ -101,8 +101,8 @@ Keep mutable flows private; expose `StateFlow`/`SharedFlow` or repository `Flow`
   import/export crypto and legacy service/deep-link contracts compatible.
 - Queue content and cursor belong in Room (`queue_entries`/`queue_meta`); non-secret
   flags/position belong in `player_settings`. Do not re-encrypt the whole queue per tick.
-- Keep tokens out of logs, commits and screenshots. Do not commit `local.properties`,
-  downloaded models/voices or generated AAR/APKs. Preserve secure-store handling.
+- Keep tokens out of logs, commits and screenshots. Do not commit `local.properties`
+  or generated APKs. Preserve secure-store handling.
 - Validate imported payloads, keep dry runs write-free and test duplicate occurrences,
   merge remaps and retained local playlist children.
 

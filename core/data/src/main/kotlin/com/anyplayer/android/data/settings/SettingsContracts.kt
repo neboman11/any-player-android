@@ -30,12 +30,10 @@ interface SyncSettingsStore {
 
 data class DjSettings(
     val selectedVoiceId: String? = null,
-    val selectedModelId: String? = null,
-    val remoteGeneration: Boolean = true,
     val voiceLevel: Float = 1.0f,
 )
 
-/** Legacy DJ keys in `sync_preferences`: selected_dj_voice_id, selected_dj_model_id, dj_remote_generation, dj_voice_level. */
+/** DJ keys in `sync_preferences`: selected_dj_voice_id, dj_voice_level. */
 interface DjSettingsStore {
     val settings: StateFlow<DjSettings>
     suspend fun awaitLoaded(): DjSettings

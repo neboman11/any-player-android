@@ -5,6 +5,7 @@ import com.anyplayer.android.core.model.*
 import com.anyplayer.android.data.catalog.CatalogRepository
 import com.anyplayer.android.data.db.AppDatabase
 import com.anyplayer.android.data.db.entity.*
+import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -31,17 +32,36 @@ class RoomPlaylistRepository @Inject constructor(
     private val fetches = Semaphore(4)
     private suspend fun <T> locked(id: String, block: suspend () -> T): T = locks.getOrPut(id) { Mutex() }.withLock { block() }
 
-    override val customPlaylists = dao.observeAll().map { rows -> rows.map { it.toModel() } }
-    override fun observePlaylist(id: String) = dao.observe(id).map { it?.toModel() }
+    // Room re-queries on any write to an observed table; drop identical playlist rows before mapping.
+    override val customPlaylists = dao.observeAll().distinctUntilChanged().map { rows -> rows.map { it.toModel() } }
+    override fun observePlaylist(id: String) = dao.observe(id).distinctUntilChanged().map { it?.toModel() }
     @OptIn(ExperimentalCoroutinesApi::class)
-    override fun observeTracks(id: String): Flow<List<Track>> = dao.observe(id).flatMapLatest { playlist ->
-        when (playlist?.playlistType) {
-            PlaylistType.STANDARD -> dao.observeTracks(id).map { rows -> rows.map { it.toTrack() } }
-            PlaylistType.UNION -> cache.observe("u:$id").map { rows -> rows.map { AppJson.decodeFromString<Track>(it.trackJson) } }
+    override fun observeTracks(id: String): Flow<List<Track>> = dao.observe(id).map { it?.playlistType }.distinctUntilChanged().flatMapLatest { type ->
+        when (type) {
+            PlaylistType.STANDARD -> dao.observeTracks(id).distinctUntilChanged().map { rows -> rows.map { it.toTrack() } }
+            PlaylistType.UNION -> observeUnionTracks(id)
             null -> flowOf(emptyList())
         }
     }.flowOn(Dispatchers.Default)
     override fun observeUnionSources(id: String) = dao.observeSources(id).map { rows -> rows.map { it.toModel() } }
+
+    private fun observeUnionTracks(id: String): Flow<List<Track>> = flow {
+        // Room invalidates the shared table on unrelated writes. Keep only a digest of
+        // the ordered JSON so unchanged emissions neither reparse nor retain the rows.
+        val digest = MessageDigest.getInstance("SHA-256")
+        var previous: ByteArray? = null
+        cache.observe("u:$id").collect { rows ->
+            for (row in rows) {
+                digest.update(row.trackJson.toByteArray())
+                digest.update(0) // Literal NUL cannot occur in the encoded JSON.
+            }
+            val current = digest.digest()
+            if (previous?.contentEquals(current) != true) {
+                previous = current
+                emit(rows.map { AppJson.decodeFromString<Track>(it.trackJson) })
+            }
+        }
+    }
 
     override suspend fun create(name: String, type: PlaylistType): CustomPlaylist {
         val now = Instant.now().toString()

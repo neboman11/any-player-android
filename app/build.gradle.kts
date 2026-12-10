@@ -5,6 +5,7 @@ plugins {
     alias(libs.plugins.ksp)
     alias(libs.plugins.hilt)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.kotlin.serialization)
 }
 
 val localProperties = Properties().apply {
@@ -42,13 +43,12 @@ android {
     }
 
     buildTypes {
-        debug {
-            // Phones (arm64) and emulators (x86_64) only: halves the debug APK, which bundles the
-            // native LLM/TTS runtimes. Release builds keep every ABI.
-            ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
-        }
         release {
-            isMinifyEnabled = false
+            // R8: shrinks, optimizes and inlines (Compose especially benefits). Libraries ship their own
+            // keep rules; app-specific ones go in proguard-rules.pro.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 

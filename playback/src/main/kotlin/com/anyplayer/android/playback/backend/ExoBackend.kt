@@ -108,7 +108,10 @@ class ExoBackend @Inject constructor(
             if (existing != null) {
                 p.seekTo(existing, positionMs)
                 updateTimeline(run, target)
-            } else p.setMediaItems(run.items.map(::toMediaItem), startIndex, positionMs)
+            } else {
+                val end = minOf(startIndex + 2, run.items.size)
+                p.setMediaItems(run.items.subList(startIndex, end).map(::toMediaItem), 0, positionMs)
+            }
             p.playWhenReady = playWhenReady
             p.prepare()
         } finally { changing = false }
@@ -124,14 +127,15 @@ class ExoBackend @Inject constructor(
         val p = player ?: return
         val index = run.items.indexOfFirst { it.key() == currentKey }
         if (index < 0) return
-        val desired = run.items.drop(index + 1)
-        val start = p.currentMediaItemIndex + 1
-        var same = 0
-        while (same < desired.size && start + same < p.mediaItemCount && key(p.getMediaItemAt(start + same).mediaId) == desired[same].key()) same++
-        if (start + same < p.mediaItemCount) p.removeMediaItems(start + same, p.mediaItemCount)
-        if (same < desired.size) p.addMediaItems(desired.drop(same).map(::toMediaItem))
-        val trim = (p.currentMediaItemIndex - 3).coerceAtLeast(0)
-        if (trim > 0) p.removeMediaItems(0, trim)
+        // Media3 can load every source on its timeline. Drop the played item before adding another.
+        val currentIndex = p.currentMediaItemIndex
+        if (currentIndex > 0) p.removeMediaItems(0, currentIndex)
+        val next = run.items.getOrNull(index + 1)
+        if (p.mediaItemCount > 1) {
+            if (next != null && key(p.getMediaItemAt(1).mediaId) == next.key()) return
+            p.removeMediaItems(1, p.mediaItemCount)
+        }
+        if (next != null) p.addMediaItem(toMediaItem(next))
     }
     private fun prefetch() {
         val p = player ?: return

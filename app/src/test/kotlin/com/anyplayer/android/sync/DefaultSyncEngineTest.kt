@@ -17,6 +17,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -366,6 +367,278 @@ class DefaultSyncEngineTest {
     private fun remote(state: JsonObject, version: Long = 9) = MockResponse().setBody(buildJsonObject { put("version", version); put("app_state", state) }.toString())
     private fun pushedCurrentId(push: okhttp3.mockwebserver.RecordedRequest) =
         json(push.body.readUtf8())["data"]!!.jsonObject["current_track"]!!.jsonObject.string("id")
+
+    @Test fun `transport changes merge without the queue until another write or a queue edit intervenes`() = runTest {
+        val f = Fixture(this)
+        f.start(); request(); runCurrent()
+        fun stored(version: Long) = MockResponse().setBody("{\"version\":$version,\"namespace\":\"app_state\"}")
+        suspend fun push(): Pair<String, JsonObject> = request().let { it.method!! to json(it.body.readUtf8()) }
+
+        // Real PUT acknowledgements echo the state; version lookup must ignore nested fields.
+        server.enqueue(MockResponse().setBody("""{"data":{"queue":[{"version":999}]},"version":5,"namespace":"app_state"}"""))
+        f.engine.setQueue(listOf(song, secondSong)); runCurrent()
+        val (firstMethod, first) = push()
+        assertEquals("PUT", firstMethod)
+        assertEquals(2, first.getValue("data").jsonObject.getValue("queue").jsonArray.size)
+
+        server.enqueue(stored(6))
+        f.engine.pause(); runCurrent()
+        val (mergeMethod, merge) = push()
+        assertEquals("PATCH", mergeMethod)
+        assertEquals(5L, merge.number("expected_version"))
+        val mergeData = merge.getValue("data").jsonObject
+        assertFalse("queue" in mergeData)
+        assertEquals("paused", mergeData.string("state"))
+        assertEquals("one", mergeData.getValue("current_track").jsonObject.string("id"))
+        assertEquals(appStateSignature(song, listOf(song, secondSong), false, "off"), f.base.values.value[SyncBase.APP_STATE to f.target])
+
+        // Another client wrote in between: the merge conflicts and the full state replaces it.
+        server.enqueue(MockResponse().setResponseCode(409))
+        server.enqueue(stored(9))
+        f.engine.seekTo(1_000); runCurrent()
+        assertEquals("PATCH", push().first)
+        val (retryMethod, retry) = push()
+        assertEquals("PUT", retryMethod)
+        assertEquals(2, retry.getValue("data").jsonObject.getValue("queue").jsonArray.size)
+
+        // A merged document may exceed the server's size cap even when the full replacement fits.
+        server.enqueue(MockResponse().setResponseCode(413))
+        server.enqueue(stored(10))
+        f.engine.seekTo(1_500); runCurrent()
+        assertEquals("PATCH", push().first)
+        assertEquals("PUT", push().first)
+
+        // A queue edit always sends the queue.
+        server.enqueue(stored(11))
+        f.engine.playNext(secondSong); runCurrent()
+        val (editMethod, edit) = push()
+        assertEquals("PUT", editMethod)
+        assertEquals(3, edit.getValue("data").jsonObject.getValue("queue").jsonArray.size)
+
+        // A server without PATCH gets one probe, then only full pushes.
+        server.enqueue(MockResponse().setResponseCode(405))
+        server.enqueue(stored(12))
+        f.engine.play(); runCurrent()
+        assertEquals("PATCH", push().first)
+        assertEquals("PUT", push().first)
+        server.enqueue(stored(13))
+        f.engine.setVolume(40); runCurrent()
+        assertEquals("PUT", push().first)
+    }
+
+    @Test fun `transport after detected server rollback sends the whole queue`() = runTest {
+        val f = Fixture(this)
+        f.start(); request()
+        server.enqueue(MockResponse().setBody("""{"version":5}"""))
+        f.engine.setQueue(listOf(song, secondSong))
+        assertEquals("PUT", request().method)
+        f.base.values.first { (SyncBase.APP_STATE to f.target) in it }
+
+        // The snapshot rolls back from 6 to 5, reusing the exact PUT acknowledgement version.
+        // An app-state update is absent from this response, so local entries stay unchanged.
+        f.base.recordVersion(f.target, 6)
+        server.enqueue(MockResponse().setBody("""{"version":5}"""))
+        f.sync.pull(confirmPlaylistOverwrite = false)
+        assertEquals("/v1/snapshot", request().path)
+        f.sync.state.first { !it.inProgress }
+        assertEquals(5L, f.sync.lastSyncVersion)
+
+        server.enqueue(MockResponse().setBody("""{"version":6}"""))
+        f.engine.seekTo(2_000); runCurrent(); advanceTimeBy(2_001)
+        val write = request()
+        assertEquals("PUT", write.method)
+        assertEquals(2, json(write.body.readUtf8()).getValue("data").jsonObject.getValue("queue").jsonArray.size)
+    }
+
+    @Test fun `explicit keep local replaces a different queue at a reused server version`() = runTest {
+        val f = Fixture(this)
+        f.start(); request()
+        server.enqueue(MockResponse().setBody("""{"version":5}"""))
+        f.engine.setQueue(listOf(song, secondSong), startIndex = 1)
+        assertEquals("PUT", request().method)
+        f.base.values.first { (SyncBase.APP_STATE to f.target) in it }
+
+        server.enqueue(remote(appState(queue = listOf(song)), version = 5))
+        f.sync.connect()
+        assertEquals("/v1/snapshot", request().path)
+        f.sync.state.first { it.conflictPending && !it.inProgress }
+        server.enqueue(MockResponse().setBody("""{"version":6}"""))
+        f.sync.resolveConflict(useLocal = true); runCurrent(); advanceTimeBy(2_001)
+        val write = request()
+        assertEquals("PUT", write.method)
+        assertEquals("two", pushedCurrentId(write))
+        assertEquals("Pushed local data to server.", f.sync.state.first { !it.inProgress }.status)
+    }
+
+    @Test fun `blank Connect invalidates the previous targets queue proof`() = runTest {
+        val f = Fixture(this)
+        f.start(); request()
+        server.enqueue(MockResponse().setBody("""{"version":5}"""))
+        f.engine.setQueue(listOf(song, secondSong))
+        assertEquals("PUT", request().method)
+        f.base.values.first { (SyncBase.APP_STATE to f.target) in it }
+
+        f.settings.update { it.copy(serverTarget = "") }
+        f.sync.connect(); runCurrent()
+        f.sync.state.first { it.status == "Sync server target is not set." && !it.inProgress }
+        server.enqueue(MockResponse().setBody("""{"version":6}"""))
+        f.engine.seekTo(2_000); runCurrent(); advanceTimeBy(2_001)
+        assertEquals("PUT", request().method)
+    }
+
+    @Test fun `failed Connect retries an interrupted patch against the restored account`() = runTest {
+        val f = Fixture(this)
+        f.start(); request()
+        server.enqueue(MockResponse().setBody("""{"version":5}"""))
+        f.engine.setQueue(listOf(song, secondSong))
+        assertEquals("PUT", request().method)
+        f.base.values.first { (SyncBase.APP_STATE to f.target) in it }
+        advanceTimeBy(2_001)
+
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        server.enqueue(MockResponse().setBody("""{"version":6}"""))
+        f.engine.seekTo(2_000)
+        assertEquals("PATCH", request().method)
+        f.settings.update { it.copy(serverTarget = "") }
+        f.sync.connect()
+
+        val replacement = request()
+        assertEquals("PUT", replacement.method)
+        val data = json(replacement.body.readUtf8()).getValue("data").jsonObject
+        assertEquals(2_000L, data.number("position"))
+        assertEquals(2, data.getValue("queue").jsonArray.size)
+    }
+
+    @Test fun `failed Connect also retries a write interrupted before choosing its HTTP method`() = runTest {
+        val f = Fixture(this)
+        f.start(); request()
+        server.enqueue(MockResponse().setBody("""{"version":5}"""))
+        f.engine.setQueue(listOf(song, secondSong))
+        assertEquals("PUT", request().method)
+        f.base.values.first { (SyncBase.APP_STATE to f.target) in it }
+        advanceTimeBy(2_001)
+
+        f.settings.update { it.copy(serverTarget = "") }
+        f.settings.beforeClientId = {
+            f.settings.beforeClientId = {}
+            f.sync.connect()
+        }
+        server.enqueue(MockResponse().setBody("""{"version":6}"""))
+        f.engine.seekTo(2_000)
+        val replacement = request()
+        assertEquals("PUT", replacement.method)
+        assertEquals(2_000L, json(replacement.body.readUtf8()).getValue("data").jsonObject.number("position"))
+    }
+
+    @Test fun `socket loss during an unanswered patch retries with the whole queue`() = runTest {
+        val f = Fixture(this, online = true)
+        val connected = CompletableDeferred<WebSocket>()
+        server.enqueue(MockResponse().setBody("""{"version":1}"""))
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) { connected.complete(webSocket) }
+        }))
+        server.enqueue(MockResponse().setBody("""{"version":1}"""))
+        f.sync.start()
+        f.sync.state.first { it.realtimeConnected }
+        repeat(3) { request() }
+
+        server.enqueue(MockResponse().setBody("""{"version":5}"""))
+        f.engine.setQueue(listOf(song, secondSong))
+        assertEquals("PUT", request().method)
+        f.base.values.first { (SyncBase.APP_STATE to f.target) in it }
+        advanceTimeBy(2_001)
+
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        server.enqueue(MockResponse().setBody("""{"version":6}"""))
+        f.engine.seekTo(2_000)
+        assertEquals("PATCH", request().method)
+        connected.await().close(1000, "restart")
+        f.sync.state.first { !it.realtimeConnected }
+        // Keep this case in the disconnected window, independent of virtual backoff timing.
+        f.network.value = false
+        runCurrent()
+        // The old request has no response; the socket callback must cancel it rather than
+        // wait for its HTTP timeout before replacing the server state.
+        val write = request()
+        assertEquals("PUT", write.method)
+        assertEquals(2, json(write.body.readUtf8()).getValue("data").jsonObject.getValue("queue").jsonArray.size)
+    }
+
+    @Test fun `socket close invalidates queue proof during a realtime read`() = runTest {
+        val release = java.util.concurrent.CountDownLatch(1)
+        http = http.newBuilder().addInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            if (chain.request().method == "GET" && chain.request().url.encodedPath == "/v1/state/app-state") {
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+            response
+        }.build()
+        val f = Fixture(this, online = true)
+        val connected = CompletableDeferred<WebSocket>()
+        server.enqueue(MockResponse().setBody("""{"version":1}"""))
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) { connected.complete(webSocket) }
+        }))
+        server.enqueue(MockResponse().setBody("""{"version":1}"""))
+        f.sync.start()
+        f.sync.state.first { it.realtimeConnected }
+        repeat(3) { request() }
+
+        server.enqueue(MockResponse().setBody("""{"version":5}"""))
+        f.engine.setQueue(listOf(song, secondSong))
+        val sharedState = json(request().body.readUtf8()).getValue("data")
+        f.base.values.first { (SyncBase.APP_STATE to f.target) in it }
+        f.engine.queue.value = f.engine.queue.value.copy(cursor = 1)
+        advanceTimeBy(2_001)
+
+        // Reconciliation will push the changed local cursor as soon as the HTTP read completes.
+        server.enqueue(MockResponse().setBody("""{"version":5,"data":$sharedState}"""))
+        server.enqueue(MockResponse().setBody("""{"version":6}"""))
+        val socket = connected.await()
+        try {
+            socket.send("""{"event_type":"state_updated","namespace":"app_state","version":5,"source_client_id":"other"}""")
+            assertEquals("GET", request().method)
+            socket.close(1000, "restarting")
+            val disconnected = withContext(Dispatchers.Default) {
+                withTimeoutOrNull(3_000) { f.sync.state.first { !it.realtimeConnected } }
+            }
+            assertNotNull("Socket loss must be observed before the pending HTTP read completes", disconnected)
+        } finally {
+            release.countDown()
+        }
+        val write = request()
+        assertEquals("PUT", write.method)
+        assertEquals("two", pushedCurrentId(write))
+    }
+
+    @Test fun `failed fallback does not reuse a rejected patch base`() = runTest {
+        val f = Fixture(this)
+        f.start(); request()
+        server.enqueue(MockResponse().setBody("""{"version":5}"""))
+        f.engine.setQueue(listOf(song, secondSong))
+        assertEquals("PUT", request().method)
+        f.base.values.first { (SyncBase.APP_STATE to f.target) in it }
+
+        server.enqueue(MockResponse().setResponseCode(409))
+        server.enqueue(MockResponse().setResponseCode(503))
+        f.engine.seekTo(1_000); runCurrent(); advanceTimeBy(2_001)
+        assertEquals("PATCH", request().method)
+        assertEquals("PUT", request().method)
+
+        server.enqueue(MockResponse().setBody("""{"version":8}"""))
+        f.engine.seekTo(2_000); runCurrent()
+        awaitRequestCount(5)
+        assertEquals("PUT", request().method)
+    }
+
+    @Test fun `successful write with truncated acknowledgement cannot seed a patch`() = runTest {
+        server.enqueue(MockResponse().setBody("""{"version":5,"data":"${"x".repeat(4_096)}"}""")
+            .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY))
+        val result = withContext(Dispatchers.IO) {
+            SyncClient(http).pushVersioned(preferences(), "app-state", "this-client", appState())
+        }
+        assertEquals(WriteResult.Stored(null), result)
+    }
 
     @Test fun `startup pushes playback changed since the last sync instead of rewinding to the unchanged server copy`() = runTest {
         val f = Fixture(this)

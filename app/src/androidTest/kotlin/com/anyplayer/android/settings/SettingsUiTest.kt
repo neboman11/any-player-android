@@ -418,23 +418,16 @@ class SettingsUiTest {
         absent("Old phone playlist")
     }
 
-    @Test fun aiDjTogglesPersistAcrossRecreationAndGenerationModes() = runBlocking {
+    @Test fun aiDjTogglesPersistAcrossRecreation() = runBlocking {
         openSettings()
         compose.onNodeWithTag("settings_tab_AI_DJ").performClick()
         click("Enable AI DJ")
         click("Show DJ entries in queue")
-        click("This device")
-        awaitUntil { playerSettings.settings.value.aiDjEnabled && playerSettings.settings.value.showDjEntriesInQueue && !djSettings.settings.value.remoteGeneration }
-        val persisted = secure.open(SecurePrefs.SYNC_PREFERENCES)
-        awaitUntil { !persisted.getBoolean("dj_remote_generation", true) }
+        awaitUntil { playerSettings.settings.value.aiDjEnabled && playerSettings.settings.value.showDjEntriesInQueue }
         awaitUntil { playerPrefs().getBoolean("aiDjEnabled", false) && playerPrefs().getBoolean("showDjEntriesInQueue", false) }
         activity!!.recreate()
         selected("Enable AI DJ")
         selected("Show DJ entries in queue")
-        selected("This device")
-        click("Sync server")
-        awaitUntil { djSettings.settings.value.remoteGeneration }
-        awaitUntil { persisted.getBoolean("dj_remote_generation", false) }
         click("Enable AI DJ")
         click("Show DJ entries in queue")
         awaitUntil { !playerSettings.settings.value.aiDjEnabled && !playerSettings.settings.value.showDjEntriesInQueue }
@@ -442,7 +435,6 @@ class SettingsUiTest {
     }
 
     @Test fun aiDjUnauthorizedCatalogExplainsTokenAndLogsCanBeCleared(): Unit = runBlocking {
-        server.server.json("GET", "/v1/dj-models", 401) { "{}" }
         server.server.json("GET", "/v1/dj-voice-models", 401) { "{}" }
         openSettings()
         compose.onNodeWithTag("settings_tab_AI_DJ").performClick()
@@ -450,14 +442,17 @@ class SettingsUiTest {
         status("Sync server rejected the auth token. Check the Sync Auth Token setting.")
         assertTrue(server.server.requestsTo("/v1/dj-voice-models").isNotEmpty())
         awaitUntil { dj.get().logs.value.isNotEmpty() }
-        click("Enable AI DJ") // Collapse artifact controls, keeping logs visible.
+        click("Enable AI DJ") // Collapse voice controls, keeping logs visible.
         click("Clear logs")
         status("No AI DJ logs yet.")
         assertTrue(dj.get().logs.value.isEmpty())
         compose.onNodeWithText("Clear logs").assertIsNotEnabled()
     }
 
-    @Test fun remoteDjBreakPlaysBetweenCustomSongsAndPostsPassageReceipt() = runBlocking {
+    @Test fun selectedServerDjVoicePlaysBetweenCustomSongsAndPostsPassageReceipt() = runBlocking {
+        server.server.json("GET", "/v1/dj-voice-models") {
+            """{"default_id":"standard","voices":[{"id":"standard","name":"Standard"},{"id":"studio","name":"Studio"}]}"""
+        }
         server.server.json("GET", "/v1/dj-passages") {
             """{"status":"ok","passages":[{"chunk_id":42,"text":"This song was recorded in a studio.","source":"Test archive"}]}"""
         }
@@ -467,14 +462,19 @@ class SettingsUiTest {
         server.server.route("POST", "/v1/dj-passages/played") { MockResponse().setResponseCode(204) }
         val songs = (1..10).map { server.track(it, "DJ song $it", 3_000) }
         engine.get().awaitRestored()
-        onMain { engine.get().setQueue(songs, autoPlay = false) }
         openSettings()
         compose.onNodeWithTag("settings_tab_AI_DJ").performClick()
         click("Enable AI DJ")
         click("Show DJ entries in queue")
+        status("Selected voice: Standard")
+        click("Studio")
+        status("Selected voice: Studio")
+        onMain { engine.get().setQueue(songs, autoPlay = false) }
         awaitUntil(30_000, "remote WAV normalized and ready; logs=${dj.get().logs.value}") { dj.get().preparationStatus.value == PreparationStatus.READY }
         val request = server.server.requestsTo("/v1/dj-breaks", "POST").single()
-        val targetTitle = AppJson.parseToJsonElement(request.body).jsonObject.getValue("title").jsonPrimitive.content
+        val breakRequest = AppJson.parseToJsonElement(request.body).jsonObject
+        assertEquals("studio", breakRequest.getValue("voice_id").jsonPrimitive.content)
+        val targetTitle = breakRequest.getValue("title").jsonPrimitive.content
         assertTrue(targetTitle in songs.map { it.title })
         assertEquals("Bearer settings-token", request.headers["Authorization"])
         compose.onNodeWithTag("tab_NOW_PLAYING").performClick()

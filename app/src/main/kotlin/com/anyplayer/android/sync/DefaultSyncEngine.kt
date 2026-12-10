@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
+import okhttp3.Call
 
 /** Process-owned, event-driven sync. Only start/Connect confirms a realtime target. */
 @Singleton
@@ -78,6 +79,16 @@ class DefaultSyncEngine internal constructor(
     @Volatile private var observedQueue = false
     @Volatile private var suppressUntil = Long.MIN_VALUE
     private var lastAppPushAt = Long.MIN_VALUE
+    // Socket callbacks must invalidate proof without waiting for operation (which may
+    // be waiting for HTTP). Register PATCH calls under the same lock before enqueue.
+    private val transportLock = Any()
+    private var connectionEpoch = 0L
+    private var inFlightPatch: Call? = null
+    /** The queue this client last stored on [ServerQueue.target], valid while the document stays at [ServerQueue.version]. */
+    private var serverQueue: ServerQueue? = null
+    private var deferredAppPushTarget: String? = null
+    /** Sync targets whose server rejected `PATCH` (predates merge writes); they always get full pushes. */
+    private val mergeUnsupported = HashSet<String>()
     @Volatile internal var lastSyncVersion = 0L
         private set
     private var versionTarget: Pair<String, String>? = null
@@ -112,6 +123,8 @@ class DefaultSyncEngine internal constructor(
         val previous = confirmedPreferences
         pendingStartup = null
         confirmedPreferences = null
+        // Even a failed explicit Connect ends continuity with the previous server.
+        invalidateTransport()
         observeLocalChanges()
         scope.launch {
             engine.awaitRestored()
@@ -135,7 +148,17 @@ class DefaultSyncEngine internal constructor(
                     }
                 }
             }
-            if (confirmedPreferences == null) confirmedPreferences = previous
+            operation.withLock {
+                val deferred = deferredAppPushTarget
+                deferredAppPushTarget = null
+                if (confirmedPreferences == null) {
+                    confirmedPreferences = previous
+                    val restored = realtimePreferences()
+                    if (deferred != null && restored?.syncAppState == true && syncBaseTarget(restored) == deferred) {
+                        pushAppState(restored)
+                    }
+                }
+            }
             beginRealtime()
         }
     }
@@ -300,7 +323,9 @@ class DefaultSyncEngine internal constructor(
             legacyBasesChecked = true
         }
         snapshot.number("version")?.let { version ->
+            if (serverQueue?.let { it.target == target && version < it.version } == true) serverQueue = null
             if (base.version(target)?.let { version < it } == true) {
+                if (serverQueue?.target == target) serverQueue = null
                 base.clear(target)
                 lastSyncVersion = 0
             }
@@ -460,20 +485,64 @@ class DefaultSyncEngine internal constructor(
 
     private fun canPush() = confirmedPreferences != null && observedQueue && now() >= suppressUntil && !state.value.conflictPending
 
+    private fun canWriteAppState(preferences: SyncPreferences): Boolean {
+        if (canPush()) return true
+        // Connect temporarily unconfirms this account. Retry only if it restores that account.
+        if (confirmedPreferences == null) deferredAppPushTarget = syncBaseTarget(preferences)
+        return false
+    }
+
     private fun realtimePreferences(): SyncPreferences? = confirmedPreferences?.let { confirmed ->
         settings.preferences.value.copy(serverTarget = confirmed.serverTarget, authToken = confirmed.authToken)
     }
 
     private suspend fun pushAppState(preferences: SyncPreferences): Boolean {
-        if (!canPush()) return true
+        if (!canWriteAppState(preferences)) return true
         if (lastAppPushAt != Long.MIN_VALUE) delay((MIN_PUSH_INTERVAL_MS - (now() - lastAppPushAt)).coerceAtLeast(0))
-        if (!canPush()) return true
-        val payload = withContext(applyDispatcher) { AppStateSyncPayload.capture(engine) }
-        val success = client.push(preferences, "app-state", settings.clientId(), payload.toJson())
+        if (!canWriteAppState(preferences)) return true
+        val (payload, entries) = withContext(applyDispatcher) { AppStateSyncPayload.capture(engine) to engine.queue.value.entries }
+        val target = syncBaseTarget(preferences)
+        val clientId = settings.clientId()
+        val epoch = synchronized(transportLock) { connectionEpoch }
+        // Transport-only changes (play/pause/seek/next) merge without the queue while the server still
+        // holds the exact queue this client stored; any other write to the document makes the merge conflict.
+        val known = serverQueue?.takeIf {
+            it.epoch == epoch && it.target == target && it.entries === entries &&
+                payload.currentTrack != null && target !in mergeUnsupported
+        }
+        // A failed or interrupted write cannot establish what the server now holds.
+        serverQueue = null
+        var result = known?.let { previous ->
+            try {
+                client.merge(preferences, "app-state", clientId, payload.toJson(includeQueue = false), previous.version) { call ->
+                    synchronized(transportLock) {
+                        if (connectionEpoch != epoch) false
+                        else { inFlightPatch = call; true }
+                    }
+                }
+            } finally {
+                synchronized(transportLock) { inFlightPatch = null }
+            }
+        }
+        if (result == WriteResult.Unsupported) mergeUnsupported += target
+        if (result == null || result == WriteResult.RetryFull || result == WriteResult.Unsupported) {
+            if (!canWriteAppState(preferences)) return true
+            result = client.pushVersioned(preferences, "app-state", clientId, payload.toJson(), readVersion = target !in mergeUnsupported)
+        }
         // Even failed attempts are throttled: never burst on a failing server.
         lastAppPushAt = now()
-        if (success) base.set(SyncBase.APP_STATE, syncBaseTarget(preferences), payload.signature())
-        return success
+        if (result !is WriteResult.Stored) return false
+        serverQueue = result.version?.let { ServerQueue(target, entries, it, epoch) }
+        base.set(SyncBase.APP_STATE, target, payload.signature())
+        return true
+    }
+
+    private class ServerQueue(val target: String, val entries: List<QueueEntry>, val version: Long, val epoch: Long)
+
+    private fun invalidateTransport(): Long = synchronized(transportLock) {
+        inFlightPatch?.cancel()
+        mutableState.update { it.copy(realtimeConnected = false) }
+        ++connectionEpoch
     }
 
     private suspend fun pushLocal(preferences: SyncPreferences): Boolean = supervisorScope {
@@ -619,9 +688,9 @@ class DefaultSyncEngine internal constructor(
         while (currentCoroutineContext().isActive) {
             var openedAt: Long? = null
             try {
-                client.updates(preferences).collect { message ->
+                client.updates(preferences, onOpening = ::invalidateTransport, onDisconnected = { invalidateTransport() }).collect { message ->
                     when (message) {
-                        SocketMessage.Open -> {
+                        is SocketMessage.Open -> {
                             openedAt = now()
                             operation.withLock {
                                 if (!state.value.conflictPending) {
@@ -629,7 +698,9 @@ class DefaultSyncEngine internal constructor(
                                     applySnapshot(snapshot, realtimePreferences() ?: preferences, confirm = false, merge = true)
                                 }
                             }
-                            mutableState.update { it.copy(realtimeConnected = true) }
+                            synchronized(transportLock) {
+                                if (connectionEpoch == message.epoch) mutableState.update { it.copy(realtimeConnected = true) }
+                            }
                             playlistPush.request()
                             settingsPush.request()
                         }
@@ -638,7 +709,9 @@ class DefaultSyncEngine internal constructor(
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-            } finally { mutableState.update { it.copy(realtimeConnected = false) } }
+            } finally {
+                mutableState.update { it.copy(realtimeConnected = false) }
+            }
             if (openedAt?.let { now() - it >= 30_000 } == true) backoff = 1_000L
             delay(jitter(backoff))
             backoff = (backoff * 2).coerceAtMost(60_000)
@@ -708,11 +781,11 @@ internal data class AppStateSyncPayload(
     val currentTrack: Track? = null,
     val queue: List<Track> = emptyList(),
 ) {
-    fun toJson(): JsonObject = buildJsonObject {
+    fun toJson(includeQueue: Boolean = true): JsonObject = buildJsonObject {
         put("state", state); put("shuffle", shuffle); put("repeat_mode", repeatMode)
         put("volume", volume); put("position", position); put("duration", duration)
         currentTrack?.let { put("current_track", AppJson.encodeToJsonElement(Track.serializer(), it)) }
-        if (queue.isNotEmpty()) put("queue", JsonArray(queue.map { AppJson.encodeToJsonElement(Track.serializer(), it) }))
+        if (includeQueue && queue.isNotEmpty()) put("queue", JsonArray(queue.map { AppJson.encodeToJsonElement(Track.serializer(), it) }))
     }
     fun signature() = appStateSignature(currentTrack, queue, shuffle, repeatMode)
     companion object {

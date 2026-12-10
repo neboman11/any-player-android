@@ -6,12 +6,16 @@ import com.anyplayer.android.data.net.normalizeSyncServerAuthToken
 import com.anyplayer.android.data.net.normalizeSyncServerBaseUrl
 import com.anyplayer.android.data.settings.SyncPreferences
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.channels.onFailure
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.*
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -19,8 +23,17 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 internal data class SyncUpdate(val namespace: String, val version: Long?, val sourceClientId: String?)
 internal sealed interface SocketMessage {
-    data object Open : SocketMessage
+    data class Open(val epoch: Long) : SocketMessage
     data class Update(val event: SyncUpdate) : SocketMessage
+}
+internal sealed interface WriteResult {
+    /** Accepted; [version] is the document version after the write, when the server reports it. */
+    data class Stored(val version: Long?) : WriteResult
+    /** PATCH could not apply against the expected version or within the merged-state size limit. */
+    data object RetryFull : WriteResult
+    /** The server does not support merge (`PATCH`) writes. */
+    data object Unsupported : WriteResult
+    data object Failed : WriteResult
 }
 
 /** HTTP bodies are consumed on the caller's IO dispatcher; cancellation also cancels the call. */
@@ -56,29 +69,83 @@ class SyncClient @Inject constructor(private val http: OkHttpClient) {
         }
     }
 
-    internal suspend fun push(preferences: SyncPreferences, namespace: String, clientId: String, data: JsonElement): Boolean = safely {
-        val body = buildJsonObject { put("client_id", clientId); put("data", data) }
-        val request = request(preferences, "/v1/state/$namespace")
-            .put(body.toString().toRequestBody("application/json".toMediaType())).build()
-        http.newCall(request).await().use { it.isSuccessful }
-    } ?: false
+    internal suspend fun push(preferences: SyncPreferences, namespace: String, clientId: String, data: JsonElement): Boolean =
+        write(preferences, namespace, clientId, data, merge = false, expectedVersion = null, readVersion = false) is WriteResult.Stored
 
-    internal fun updates(preferences: SyncPreferences): Flow<SocketMessage> = callbackFlow {
+    /** Full `PUT` that also reports the document version the server stored it at (null if the server didn't say). */
+    internal suspend fun pushVersioned(preferences: SyncPreferences, namespace: String, clientId: String, data: JsonElement,
+        readVersion: Boolean = true): WriteResult =
+        write(preferences, namespace, clientId, data, merge = false, expectedVersion = null, readVersion = readVersion)
+
+    /** `PATCH`: [data]'s top-level keys overwrite the stored object's, only while the document is still at [expectedVersion]. */
+    internal suspend fun merge(preferences: SyncPreferences, namespace: String, clientId: String, data: JsonObject,
+        expectedVersion: Long, register: (Call) -> Boolean): WriteResult =
+        write(preferences, namespace, clientId, data, merge = true, expectedVersion = expectedVersion, readVersion = true, register = register)
+
+    private suspend fun write(preferences: SyncPreferences, namespace: String, clientId: String, data: JsonElement,
+        merge: Boolean, expectedVersion: Long?, readVersion: Boolean, register: ((Call) -> Boolean)? = null): WriteResult = safely {
+        val body = buildJsonObject {
+            expectedVersion?.let { put("expected_version", it) }
+            put("client_id", clientId); put("data", data)
+        }.toString().toRequestBody("application/json".toMediaType())
+        val request = request(preferences, "/v1/state/$namespace").method(if (merge) "PATCH" else "PUT", body).build()
+        val call = http.newCall(request)
+        if (register != null && !register(call)) return@safely WriteResult.RetryFull
+        val response = try {
+            call.await()
+        } catch (e: IOException) {
+            if (merge && call.isCanceled()) return@safely WriteResult.RetryFull
+            throw e
+        }
+        response.use {
+            when {
+                response.isSuccessful -> WriteResult.Stored(if (readVersion) response.body?.let(::responseVersion) else null)
+                merge && (response.code == 409 || response.code == 413) -> WriteResult.RetryFull
+                // Servers predating PATCH answer 405 (or 404/501 behind some proxies).
+                merge && response.code in setOf(404, 405, 501) -> WriteResult.Unsupported
+                else -> WriteResult.Failed
+            }
+        }
+    } ?: WriteResult.Failed
+
+    // PUT still echoes the queue. Decode only the acknowledgement fields without a JSON tree.
+    @OptIn(ExperimentalSerializationApi::class)
+    private fun responseVersion(body: ResponseBody): Long? = try {
+        AppJson.decodeFromStream<WriteAck>(body.byteStream()).version
+    } catch (_: SerializationException) {
+        null
+    } catch (_: IOException) {
+        // The server accepted the write; an unreadable acknowledgement only disables PATCH.
+        null
+    }
+
+    @Serializable
+    private data class WriteAck(val version: Long? = null)
+
+    internal fun updates(preferences: SyncPreferences, onOpening: () -> Long, onDisconnected: () -> Unit): Flow<SocketMessage> = callbackFlow {
+        val disconnected = AtomicBoolean()
+        fun invalidate() {
+            if (disconnected.compareAndSet(false, true)) onDisconnected()
+        }
         val socket = http.newWebSocket(request(preferences, "/v1/ws").build(), object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) { trySend(SocketMessage.Open) }
+            override fun onOpen(webSocket: WebSocket, response: Response) { trySend(SocketMessage.Open(onOpening())) }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val json = try { AppJson.parseToJsonElement(text) as? JsonObject } catch (_: Exception) { null } ?: return
                 if (json.string("event_type") != "state_updated") return
                 val namespace = json.string("namespace") ?: return
                 trySend(SocketMessage.Update(SyncUpdate(namespace, json.number("version"), json.string("source_client_id"))))
-                    .onFailure { webSocket.cancel(); close(IOException("Sync event buffer overflow")) }
+                    .onFailure { invalidate(); webSocket.cancel(); close(IOException("Sync event buffer overflow")) }
             }
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, reason); close() }
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { close() }
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { close(t) }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                invalidate()
+                webSocket.close(code, reason)
+                close()
+            }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { invalidate(); close() }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { invalidate(); close(t) }
         })
         // Cancellation must not enqueue a close watchdog on an already abandoned socket.
-        awaitClose { socket.cancel() }
+        awaitClose { invalidate(); socket.cancel() }
     }
 
     private suspend fun <T> safely(block: suspend () -> T): T? = try { block() } catch (e: Exception) {
