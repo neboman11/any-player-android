@@ -27,6 +27,19 @@ class DjAudioFilesTest {
         assertFalse(delivery.exists())
     }
 
+    @Test fun `cached break expires after an hour because it may mention the time`() {
+        var now = 0L
+        val files = DjAudioFiles { now }
+        val key = AudioKey("song", listOf(1))
+        val cache = file("cached.wav")
+        files.remember(key, CachedAudio(cache, createdAtMs = 0))
+        now = CACHED_BREAK_MAX_AGE_MS
+        assertEquals(cache, files.cached(key)?.file)
+        now += 1
+        assertNull(files.cached(key))
+        assertFalse(cache.exists())
+    }
+
     @Test fun `never started delivery is removed on drop without losing reusable cache`() {
         val files = DjAudioFiles()
         val key = AudioKey("song", listOf(1))

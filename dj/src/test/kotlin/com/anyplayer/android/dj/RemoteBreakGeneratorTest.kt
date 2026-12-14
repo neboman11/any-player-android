@@ -17,6 +17,8 @@ import okhttp3.mockwebserver.MockWebServer
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.*
+import java.time.ZoneId
+import java.time.ZonedDateTime
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -36,7 +38,9 @@ class RemoteBreakGeneratorTest {
     private val passages = Passages(listOf(Passage(7, "Recorded in 1990.", "wikipedia-en")))
     @Before fun setup() {
         server.start()
-        generator = RemoteBreakGenerator(OkHttpClient(), FakeSync(server.url("/").toString()), Prefs(), logs)
+        generator = RemoteBreakGenerator(OkHttpClient(), FakeSync(server.url("/").toString()), Prefs(), logs) {
+            ZonedDateTime.of(2026, 12, 13, 19, 42, 0, 0, ZoneId.of("America/Chicago"))
+        }
     }
     @After fun close() { server.shutdown() }
 
@@ -65,6 +69,8 @@ class RemoteBreakGeneratorTest {
         assertEquals("/v1/dj-breaks", request.path)
         val body = request.body.readUtf8()
         assertTrue(body.contains("\"voice_id\":\"amy\""))
+        // Seconds are always present (RFC 3339), with the phone's offset.
+        assertTrue(body.contains("\"local_time\":\"2026-12-13T19:42:00-06:00\""))
         assertFalse(body.contains("max_seconds"))
         server.enqueue(MockResponse().setBody(Buffer().write(stereoFloatWave(24_000, 1.0))))
         assertTrue(generator.generate(track, passages, temporary.newFile("short.wav"), 8.5f))
