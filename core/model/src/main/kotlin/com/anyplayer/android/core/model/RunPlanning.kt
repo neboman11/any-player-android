@@ -19,12 +19,29 @@ fun backendFor(track: Track): BackendKind {
     return if (scheme != null && scheme in EXO_SCHEMES) BackendKind.EXO else BackendKind.UNPLAYABLE
 }
 
+/**
+ * DJ voice blended over the instrumental opening of the entry [targetUid].
+ *
+ * The break item itself is [leadMs] of silence; the voice ([voiceUri], [voiceMs] long) plays on
+ * a separate player from the start of the break item at the user's volume, so the song starts
+ * [leadMs] into the voice. The main player stays at [duckPercent] of the user's volume from the
+ * break start until the voice ends, then ramps back up. The planner guarantees the voice ends
+ * before the song's vocals.
+ */
+data class BreakOverlay(
+    val targetUid: Long,
+    val voiceUri: String,
+    val voiceMs: Long,
+    val leadMs: Long,
+    val duckPercent: Int,
+)
+
 /** A DJ break that must play immediately before the entry [beforeUid]. */
-data class PendingBreak(val beforeUid: Long, val breakId: String, val audioUri: String)
+data class PendingBreak(val beforeUid: Long, val breakId: String, val audioUri: String, val overlay: BreakOverlay? = null)
 
 sealed interface PlanItem {
     data class Song(val entry: QueueEntry, val orderPos: Int) : PlanItem
-    data class Break(val breakId: String, val audioUri: String) : PlanItem
+    data class Break(val breakId: String, val audioUri: String, val overlay: BreakOverlay? = null) : PlanItem
 }
 
 /**
@@ -35,7 +52,7 @@ data class Run(val kind: BackendKind, val items: List<PlanItem>)
 
 /** The single-item EXO run that plays [pendingBreak] at a SPOTIFY run boundary. */
 fun breakRun(pendingBreak: PendingBreak): Run =
-    Run(BackendKind.EXO, listOf(PlanItem.Break(pendingBreak.breakId, pendingBreak.audioUri)))
+    Run(BackendKind.EXO, listOf(PlanItem.Break(pendingBreak.breakId, pendingBreak.audioUri, pendingBreak.overlay)))
 
 /**
  * Plans the run starting at [fromOrderPos], without wrapping, at most [maxItems] items.
@@ -68,7 +85,7 @@ fun planRun(
         if (kind == null) kind = entryKind else if (entryKind != kind) break
         if (pendingBreak != null && entry.uid == pendingBreak.beforeUid) {
             if (kind == BackendKind.EXO) {
-                items.add(PlanItem.Break(pendingBreak.breakId, pendingBreak.audioUri))
+                items.add(PlanItem.Break(pendingBreak.breakId, pendingBreak.audioUri, pendingBreak.overlay))
                 if (items.size >= maxItems) break
             } else if (items.isNotEmpty()) {
                 break

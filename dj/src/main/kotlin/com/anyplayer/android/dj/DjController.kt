@@ -1,11 +1,15 @@
 package com.anyplayer.android.dj
 
+import com.anyplayer.android.core.model.Track
 import com.anyplayer.android.data.settings.DjSettingsStore
 import com.anyplayer.android.data.settings.PlayerSettingsStore
+import com.anyplayer.android.data.settings.TALK_OVER_SONG_VOLUME_RANGE
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 enum class PreparationStatus { NOT_STARTED, PROCESSING, READY }
 
@@ -13,6 +17,9 @@ enum class PreparationStatus { NOT_STARTED, PROCESSING, READY }
 interface DjController {
     val enabled: StateFlow<Boolean>
     val showEntriesInQueue: StateFlow<Boolean>
+    val blendIntros: StateFlow<Boolean>
+    val talkOverSongVolume: StateFlow<Int>
+    val exclusions: StateFlow<List<IntroExclusion>>
     val songsAway: StateFlow<Int?>
     val preparationStatus: StateFlow<PreparationStatus>
     val voiceCatalog: StateFlow<VoiceCatalogState>
@@ -22,6 +29,11 @@ interface DjController {
     val debugLogging: StateFlow<Boolean>
     fun setEnabled(enabled: Boolean)
     fun setShowEntriesInQueue(show: Boolean)
+    fun setBlendIntros(enabled: Boolean)
+    fun setTalkOverSongVolume(percent: Int)
+    fun refreshExclusions()
+    fun setIntroExcluded(track: Track, excluded: Boolean)
+    fun removeExclusion(trackKey: String)
     fun refreshVoices()
     fun selectVoice(id: String)
     fun setVoiceLevel(level: Float)
@@ -35,15 +47,22 @@ class DefaultDjController internal constructor(
     private val settings: DjSettingsStore,
     coordinator: DjCoordinator,
     private val voices: VoiceCatalog,
+    private val intros: IntroRepository,
     private val diagnostics: DjDiagnostics,
     private val scope: CoroutineScope,
 ) : DjController {
     @Inject constructor(
         player: PlayerSettingsStore, settings: DjSettingsStore, coordinator: DjCoordinator,
-        voices: VoiceCatalog, diagnostics: DjDiagnostics,
-    ) : this(player, settings, coordinator, voices, diagnostics, CoroutineScope(SupervisorJob() + Dispatchers.IO))
+        voices: VoiceCatalog, intros: IntroRepository, diagnostics: DjDiagnostics,
+    ) : this(player, settings, coordinator, voices, intros, diagnostics, CoroutineScope(SupervisorJob() + Dispatchers.IO))
     override val enabled = player.settings.map { it.aiDjEnabled }.stateIn(scope, SharingStarted.Eagerly, false)
     override val showEntriesInQueue = player.settings.map { it.showDjEntriesInQueue }.stateIn(scope, SharingStarted.Eagerly, false)
+    override val blendIntros = player.settings.map { it.djBlendIntros }.stateIn(scope, SharingStarted.Eagerly, player.settings.value.djBlendIntros)
+    override val talkOverSongVolume = player.settings.map { it.djTalkOverSongVolume }
+        .stateIn(scope, SharingStarted.Eagerly, player.settings.value.djTalkOverSongVolume)
+    private val exclusionMutex = Mutex()
+    private val mutableExclusions = MutableStateFlow<List<IntroExclusion>>(emptyList())
+    override val exclusions = mutableExclusions.asStateFlow()
     override val voiceLevel = settings.settings.map { it.voiceLevel.coerceIn(0.5f, 2f) }.stateIn(scope, SharingStarted.Eagerly, 1f)
     override val voiceLevelRange = 0.5f..2f
     override val songsAway = coordinator.songsAway
@@ -52,6 +71,7 @@ class DefaultDjController internal constructor(
     override val logs = diagnostics.entries
     override val debugLogging = diagnostics.debugLogging
     init {
+        refreshExclusions()
         action {
             settings.awaitLoaded()
             settings.settings.map { it.selectedVoiceId }.distinctUntilChanged().collect(voices::select)
@@ -67,6 +87,36 @@ class DefaultDjController internal constructor(
     }
     override fun setEnabled(enabled: Boolean) { player.update { it.copy(aiDjEnabled = enabled) } }
     override fun setShowEntriesInQueue(show: Boolean) { player.update { it.copy(showDjEntriesInQueue = show) } }
+    override fun setBlendIntros(enabled: Boolean) { player.update { it.copy(djBlendIntros = enabled) } }
+    override fun setTalkOverSongVolume(percent: Int) {
+        player.update { it.copy(djTalkOverSongVolume = percent.coerceIn(TALK_OVER_SONG_VOLUME_RANGE)) }
+    }
+    override fun refreshExclusions() = action { exclusionMutex.withLock { loadExclusions() } }
+    override fun setIntroExcluded(track: Track, excluded: Boolean) {
+        val key = introTrackKey(track)
+        if (!excluded) { removeExclusion(key); return }
+        action {
+            exclusionMutex.withLock {
+                if (intros.exclude(track)) {
+                    mutableExclusions.update { list ->
+                        listOf(IntroExclusion(key, track.title, track.artist)) + list.filterNot { it.trackKey == key }
+                    }
+                    loadExclusions()
+                }
+            }
+        }
+    }
+    override fun removeExclusion(trackKey: String) = action {
+        exclusionMutex.withLock {
+            if (intros.include(trackKey)) {
+                mutableExclusions.update { list -> list.filterNot { it.trackKey == trackKey } }
+                loadExclusions()
+            }
+        }
+    }
+    private suspend fun loadExclusions() {
+        intros.exclusions()?.let { mutableExclusions.value = it }
+    }
     override fun refreshVoices() = action { voices.refresh() }
     override fun selectVoice(id: String) = action {
         if (voices.catalog.value.items.any { it.id == id }) settings.update { it.copy(selectedVoiceId = id) }

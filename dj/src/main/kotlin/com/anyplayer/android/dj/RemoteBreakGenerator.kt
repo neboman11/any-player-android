@@ -24,21 +24,23 @@ class RemoteBreakGenerator internal constructor(
     private val client = http.newBuilder().readTimeout(5, TimeUnit.MINUTES).callTimeout(6, TimeUnit.MINUTES).build()
     @Serializable private data class BodyPassage(@SerialName("chunk_id") val chunkId: Long, val text: String, val source: String)
     @Serializable private data class Body(val title: String, val artist: String, val passages: List<BodyPassage>,
-        @SerialName("voice_id") val voiceId: String? = null)
+        @SerialName("voice_id") val voiceId: String? = null,
+        @SerialName("max_seconds") val maxSeconds: Float? = null)
 
-    suspend fun generate(track: Track, passages: Passages, file: File): Boolean = try {
-        val wave = fetch(track, passages)
+    /** [maxSeconds] asks for a short break that fits a song's instrumental opening; callers check the result's length. */
+    suspend fun generate(track: Track, passages: Passages, file: File, maxSeconds: Float? = null): Boolean = try {
+        val wave = fetch(track, passages, maxSeconds)
         wave != null && finish(wave, file)
     } catch (e: Throwable) {
         if (e is CancellationException) throw e
         diagnostics.log("DjRemote", "Remote break generation failed", e); false
     }
 
-    private suspend fun fetch(track: Track, passages: Passages): ByteArray? = withContext(Dispatchers.IO) {
+    private suspend fun fetch(track: Track, passages: Passages, maxSeconds: Float?): ByteArray? = withContext(Dispatchers.IO) {
         val account = sync.djAccount()
         if (account.base.isBlank()) return@withContext null
         val body = Json.encodeToString(Body(track.title, track.artist,
-            passages.passages.map { BodyPassage(it.chunkId, it.text, it.source) }, settings.awaitLoaded().selectedVoiceId))
+            passages.passages.map { BodyPassage(it.chunkId, it.text, it.source) }, settings.awaitLoaded().selectedVoiceId, maxSeconds))
         client.newCall(account.request("v1/dj-breaks").post(body.toRequestBody(JSON)).build()).await().use { response ->
             when (response.code) {
                 200 -> response.body?.bytes()

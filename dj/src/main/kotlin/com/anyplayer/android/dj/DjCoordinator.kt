@@ -3,9 +3,11 @@ package com.anyplayer.android.dj
 import android.content.Context
 import com.anyplayer.android.core.model.*
 import com.anyplayer.android.data.settings.PlayerSettingsStore
+import com.anyplayer.android.data.settings.TALK_OVER_SONG_VOLUME_RANGE
 import com.anyplayer.android.playback.EngineEvent
 import com.anyplayer.android.playback.PlaybackEngine
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Executors
 import javax.inject.Inject
@@ -24,13 +26,14 @@ class DjCoordinator internal constructor(
     private val playerSettings: PlayerSettingsStore,
     private val passages: PassageRepository,
     private val remote: RemoteBreakGenerator,
+    private val intros: IntroRepository,
     private val diagnostics: DjDiagnostics,
     private val scope: CoroutineScope,
 ) {
     @Inject constructor(
         @ApplicationContext context: Context, engine: PlaybackEngine, playerSettings: PlayerSettingsStore,
-        passages: PassageRepository, remote: RemoteBreakGenerator, diagnostics: DjDiagnostics,
-    ) : this(context, engine, playerSettings, passages, remote, diagnostics,
+        passages: PassageRepository, remote: RemoteBreakGenerator, intros: IntroRepository, diagnostics: DjDiagnostics,
+    ) : this(context, engine, playerSettings, passages, remote, intros, diagnostics,
         CoroutineScope(SupervisorJob() +
             Executors.newSingleThreadExecutor { Thread(it, "AnyPlayer-DJ-schedule") }.asCoroutineDispatcher() +
             CoroutineExceptionHandler { _, error -> diagnostics.log("DjCoordinator", "DJ operation failed", error) }))
@@ -116,18 +119,28 @@ class DjCoordinator internal constructor(
         generation = scope.launch {
             var output: File? = null
             var undelivered: File? = null
+            var undeliveredLead: File? = null
+            val intro = if (playerSettings.settings.value.djBlendIntros && backendFor(target.track) == BackendKind.EXO) {
+                async { intros.lookup(target.track) }
+            } else null
             try {
                 val sourced = passages.findPassages(target.track)
                 if (sourced == null) {
                     withContext(Dispatchers.IO) { audio.forgetTrack(target.track.id) }
                     failIfCurrent(target.uid); return@launch
                 }
-                val key = AudioKey(target.track.id, sourced.chunkIds)
+                // The intro decides the break's length, so wait for it (it ran alongside the passage lookup).
+                val info = intro?.let { withTimeoutOrNull(INTRO_WAIT_MS) { it.await() } }
+                val onset = info?.takeIf { !it.excluded }?.vocalOnsetMs
+                val windowMs = onset?.let(::talkOverWindowMs)
+                val key = AudioKey(target.track.id, sourced.chunkIds, windowMs)
                 var cached = audio.cached(key)
                 if (cached == null) {
                     output = withContext(Dispatchers.IO) { File(root, "cache/${UUID.randomUUID()}.wav").also { it.parentFile?.mkdirs() } }
-                    if (!remote.generate(target.track, sourced, output!!)) { failIfCurrent(target.uid); return@launch }
-                    cached = CachedAudio(output!!)
+                    if (!remote.generate(target.track, sourced, output, windowMs?.let { it / 1000f })) {
+                        failIfCurrent(target.uid); return@launch
+                    }
+                    cached = CachedAudio(output)
                     if (startedEpoch != epoch) return@launch
                     withContext(Dispatchers.IO) { audio.remember(key, cached) }
                     output = null
@@ -136,24 +149,31 @@ class DjCoordinator internal constructor(
                     val breakId = UUID.randomUUID().toString()
                     val deliveryFile = File(root, "$breakId.wav")
                     undelivered = deliveryFile
-                    withContext(Dispatchers.IO) { cached.file.copyTo(deliveryFile) }
-                    if (startedEpoch != epoch || !schedule.enabled || schedule.targetUid != target.uid) {
-                        withContext(Dispatchers.IO) { deliveryFile.delete() }
-                        undelivered = null
-                        return@launch
+                    val leadFile = if (windowMs != null && playerSettings.settings.value.djBlendIntros) {
+                        File(root, "$breakId-lead.wav").also { undeliveredLead = it }
+                    } else null
+                    // A short break that still runs long simply plays as a normal break.
+                    val overlay = withContext(Dispatchers.IO) {
+                        cached.file.copyTo(deliveryFile)
+                        if (leadFile != null && onset != null) writeOverlay(target.uid, deliveryFile, leadFile, onset) else null
                     }
+                    if (startedEpoch != epoch || !schedule.enabled || schedule.targetUid != target.uid) return@launch
+                    val blend = overlay?.takeIf { playerSettings.settings.value.djBlendIntros }
                     val delivery = Delivery(breakId, target.uid, sourced)
                     deliveries[breakId] = delivery; pending = delivery
-                    audio.deliver(breakId, key, deliveryFile)
+                    audio.deliver(breakId, key, deliveryFile, leadFile.takeIf { blend != null }, blend?.voiceMs ?: 0)
                     undelivered = null
-                    engine.setPendingBreak(PendingBreak(target.uid, breakId, deliveryFile.toURI().toString()))
+                    if (blend != null) undeliveredLead = null
+                    engine.setPendingBreak(PendingBreak(target.uid, breakId,
+                        (if (blend != null) leadFile!! else deliveryFile).toURI().toString(), blend))
                     mutablePreparation.value = PreparationStatus.READY
                 }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 diagnostics.log("DjCoordinator", "Break generation failed", e); failIfCurrent(target.uid)
             } finally {
-                withContext(NonCancellable + Dispatchers.IO) { output?.delete(); undelivered?.delete() }
+                intro?.cancel()
+                withContext(NonCancellable + Dispatchers.IO) { output?.delete(); undelivered?.delete(); undeliveredLead?.delete() }
                 if (startedEpoch == epoch) {
                     generation = null
                     // Let a changed target use the completed work without cancelling server generation.
@@ -161,6 +181,20 @@ class DjCoordinator internal constructor(
                 }
             }
         }
+    }
+    private fun writeOverlay(targetUid: Long, voice: File, lead: File, vocalOnsetMs: Long): BreakOverlay? = try {
+        val duration = Wav.durationMs(voice)
+        planOverlay(duration, vocalOnsetMs)?.let { leadMs ->
+            lead.writeBytes(Wav.encodePcm16(FloatArray((leadMs * 8_000 / 1_000).toInt()), 8_000))
+            BreakOverlay(targetUid, voice.toURI().toString(), duration, leadMs,
+                playerSettings.settings.value.djTalkOverSongVolume.coerceIn(TALK_OVER_SONG_VOLUME_RANGE))
+        }
+    } catch (e: IOException) {
+        diagnostics.log("DjCoordinator", "Could not prepare talk-over audio", e)
+        null
+    } catch (e: IllegalArgumentException) {
+        diagnostics.log("DjCoordinator", "Invalid talk-over audio", e)
+        null
     }
     private fun failIfCurrent(uid: Long) {
         if (schedule.targetUid == uid) {
@@ -172,10 +206,32 @@ class DjCoordinator internal constructor(
     private suspend fun deleteDelivery(id: String) {
         if (deliveries.remove(id) == null) return
         if (pending?.breakId == id) pending = null
-        withContext(Dispatchers.IO) { audio.ended(id) }
+        val voice = withContext(Dispatchers.IO) { audio.ended(id) }
+        if (voice != null) scope.launch(Dispatchers.IO) {
+            delay(voice.voiceMs + 30_000)
+            voice.file.delete()
+        }
     }
     private suspend fun clearFinished() {
         withContext(Dispatchers.IO) { audio.clearFinished() }
-        // Started delivery files belong to the engine until BreakEnded.
+        // Started and lingering delivery files still belong to playback.
     }
 }
+
+/** Silence between the songs: the voice starts here and the next song starts [LEAD_MS] later. */
+private const val LEAD_MS = 50L
+/** The voice (and the volume ramp back up) must end this long before the vocals. */
+private const val MARGIN_MS = 1500L
+/** Shorter windows get a normal break; the server's minimum length is 3 s. */
+private const val MIN_WINDOW_MS = 5_000L
+private const val MAX_WINDOW_MS = 60_000L
+/** First-time analysis on a slow server CPU can take a while; breaks are prepared songs ahead. */
+private const val INTRO_WAIT_MS = 90_000L
+
+/** How long a talk-over break may be for a song whose vocals start at [vocalOnsetMs]; null if too short. */
+internal fun talkOverWindowMs(vocalOnsetMs: Long): Long? =
+    (vocalOnsetMs - MARGIN_MS).takeIf { it >= MIN_WINDOW_MS }?.coerceAtMost(MAX_WINDOW_MS)
+
+/** The lead for talking over the intro, or null when the voice would not end [MARGIN_MS] before the vocals. */
+internal fun planOverlay(voiceMs: Long, vocalOnsetMs: Long): Long? =
+    LEAD_MS.takeIf { voiceMs - LEAD_MS + MARGIN_MS <= vocalOnsetMs && talkOverWindowMs(vocalOnsetMs) != null }

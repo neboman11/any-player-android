@@ -50,7 +50,15 @@ data class PlayerSettings(
     val normalizationStrict: Boolean = false,
     val aiDjEnabled: Boolean = false,
     val showDjEntriesInQueue: Boolean = false,
+    /** Shuffle avoids playing the same artist twice in a row where the queue allows it. */
+    val spreadArtistsInShuffle: Boolean = false,
+    val djBlendIntros: Boolean = true,
+    /** Song volume, as a percent of the player volume, while the DJ talks over its intro. */
+    val djTalkOverSongVolume: Int = DEFAULT_TALK_OVER_SONG_VOLUME,
 )
+
+const val DEFAULT_TALK_OVER_SONG_VOLUME = 30
+val TALK_OVER_SONG_VOLUME_RANGE = 0..90
 
 interface PlayerSettingsStore {
     val settings: StateFlow<PlayerSettings>

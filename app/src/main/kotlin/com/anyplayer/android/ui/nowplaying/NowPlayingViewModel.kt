@@ -3,11 +3,14 @@ package com.anyplayer.android.ui.nowplaying
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.anyplayer.android.core.model.BackendKind
 import com.anyplayer.android.core.model.PlaybackStateType
 import com.anyplayer.android.core.model.QueueState
 import com.anyplayer.android.core.model.RepeatMode
 import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.core.model.backendFor
 import com.anyplayer.android.dj.DjController
+import com.anyplayer.android.dj.introTrackKey
 import com.anyplayer.android.playback.PlaybackEngine
 import com.anyplayer.android.playback.PlayerState
 import com.anyplayer.android.ui.components.ComputeDispatcher
@@ -41,16 +44,20 @@ data class NowPlayingUi(
     val shuffle: Boolean = false,
     val repeat: RepeatMode = RepeatMode.OFF,
     val queue: QueueUi = QueueUi(),
+    val cleanIntro: CleanIntroUi? = null,
 ) {
     val isPlaying: Boolean get() = status == PlaybackStateType.PLAYING
 }
+
+@Immutable
+data class CleanIntroUi(val track: Track, val excluded: Boolean)
 
 private data class QueueHeader(val track: Track?, val shuffle: Boolean, val repeat: RepeatMode)
 
 @HiltViewModel
 class NowPlayingViewModel @Inject constructor(
     private val engine: PlaybackEngine,
-    dj: DjController,
+    private val dj: DjController,
     @ComputeDispatcher computeDispatcher: CoroutineDispatcher,
 ) : ViewModel() {
 
@@ -78,11 +85,19 @@ class NowPlayingViewModel @Inject constructor(
         .map { QueueHeader(it.current?.track, it.shuffle, it.repeat) }
         .distinctUntilChanged()
 
-    val state: StateFlow<NowPlayingUi> = combine(queueHeader, engine.player, queueUi) { header, player, queue ->
-        buildUi(header, player, queue)
+    private val headerWithIntro = combine(queueHeader, dj.enabled, dj.blendIntros, dj.exclusions) { header, enabled, blend, exclusions ->
+        val intro = header.track?.takeIf { enabled && blend && backendFor(it) == BackendKind.EXO }?.let { track ->
+            val key = introTrackKey(track)
+            CleanIntroUi(track, exclusions.any { it.trackKey == key })
+        }
+        header to intro
+    }
+
+    val state: StateFlow<NowPlayingUi> = combine(headerWithIntro, engine.player, queueUi) { (header, intro), player, queue ->
+        buildUi(header, player, queue, intro)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), NowPlayingUi())
 
-    private fun buildUi(header: QueueHeader, player: PlayerState, queue: QueueUi): NowPlayingUi {
+    private fun buildUi(header: QueueHeader, player: PlayerState, queue: QueueUi, intro: CleanIntroUi?): NowPlayingUi {
         val dj = player.activeBreak
         val track = header.track
         return NowPlayingUi(
@@ -101,11 +116,14 @@ class NowPlayingViewModel @Inject constructor(
             shuffle = header.shuffle,
             repeat = header.repeat,
             queue = queue,
+            cleanIntro = intro.takeIf { dj == null },
         )
     }
 
     /** Extrapolated position; read by the position ticker, never stored in state. */
     fun positionMs(): Long = engine.positionMs()
+
+    fun toggleCleanIntro(intro: CleanIntroUi) = dj.setIntroExcluded(intro.track, !intro.excluded)
 
     fun togglePlayPause() = engine.togglePlayPause()
 

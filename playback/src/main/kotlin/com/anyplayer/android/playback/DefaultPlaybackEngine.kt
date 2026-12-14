@@ -115,6 +115,15 @@ class DefaultPlaybackEngine internal constructor(
             restored.await()
             for (snapshot in cursors) persistence.writeCursor(snapshot)
         }
+        scope.launch {
+            restored.await()
+            settings.awaitLoaded()
+            // Turning artist spreading on re-orders what is still to come in the current shuffle.
+            settings.settings.map { it.spreadArtistsInShuffle }.distinctUntilChanged().drop(1).filter { it }.collect {
+                val next = QueueOps.spreadUpcoming(queue.value, Random.Default)
+                if (next != queue.value) { mutableQueue.value = next; validateBreak(); requestReconcile(); changed(ChangeOrigin.USER, true) }
+            }
+        }
         scope.launch { for (event in eventMessages) mutableEvents.emit(event) }
         scope.launch { for (change in changeMessages) mutableChanges.emit(change) }
     }
@@ -227,7 +236,8 @@ class DefaultPlaybackEngine internal constructor(
     }
     override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin) = command {
         dropBreak()
-        mutableQueue.value = QueueOps.replace(queue.value, tracks, startIndex, Random.Default, autoPlay && origin == ChangeOrigin.USER)
+        mutableQueue.value = QueueOps.replace(queue.value, tracks, startIndex, Random.Default,
+            autoPlay && origin == ChangeOrigin.USER, settings.settings.value.spreadArtistsInShuffle)
         eventMessages.trySend(EngineEvent.QueueReplaced)
         selectCurrent(0); invalidateLoad(); transport(autoPlay, origin); changed(origin, true)
     }
@@ -311,7 +321,7 @@ class DefaultPlaybackEngine internal constructor(
         mutablePlayer.value = player.value.copy(volume = percent.coerceIn(0, 100)); requestReconcile(); changed(origin)
     }
     override fun setShuffle(on: Boolean, origin: ChangeOrigin) = command {
-        val next = QueueOps.setShuffle(queue.value, on, Random.Default)
+        val next = QueueOps.setShuffle(queue.value, on, Random.Default, settings.settings.value.spreadArtistsInShuffle)
         if (next != queue.value) { mutableQueue.value = next; validateBreak(); requestReconcile(); changed(origin, true) }
     }
     override fun setRepeat(mode: RepeatMode, origin: ChangeOrigin) = command {

@@ -120,6 +120,9 @@ internal class FakeCatalog : CatalogRepository {
 internal class FakeDj : DjController {
     override val enabled = MutableStateFlow(false)
     override val showEntriesInQueue = MutableStateFlow(false)
+    override val blendIntros = MutableStateFlow(true)
+    override val talkOverSongVolume = MutableStateFlow(30)
+    override val exclusions = MutableStateFlow<List<IntroExclusion>>(emptyList())
     override val songsAway = MutableStateFlow<Int?>(null)
     override val preparationStatus = MutableStateFlow(PreparationStatus.NOT_STARTED)
     override val voiceCatalog = MutableStateFlow(VoiceCatalogState())
@@ -131,6 +134,15 @@ internal class FakeDj : DjController {
     var refreshes = 0
     override fun setEnabled(enabled: Boolean) { this.enabled.value = enabled }
     override fun setShowEntriesInQueue(show: Boolean) { showEntriesInQueue.value = show }
+    override fun setBlendIntros(enabled: Boolean) { blendIntros.value = enabled }
+    override fun setTalkOverSongVolume(percent: Int) { talkOverSongVolume.value = percent }
+    override fun refreshExclusions() = Unit
+    override fun setIntroExcluded(track: Track, excluded: Boolean) {
+        val key = introTrackKey(track)
+        removeExclusion(key)
+        if (excluded) exclusions.value = listOf(IntroExclusion(key, track.title, track.artist)) + exclusions.value
+    }
+    override fun removeExclusion(trackKey: String) { exclusions.value = exclusions.value.filterNot { it.trackKey == trackKey } }
     override fun refreshVoices() { refreshes++ }
     override fun selectVoice(id: String) = Unit
     override fun setVoiceLevel(level: Float) { levelWrites += level; voiceLevel.value = level }

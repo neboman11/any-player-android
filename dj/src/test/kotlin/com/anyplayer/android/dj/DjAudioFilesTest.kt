@@ -41,6 +41,30 @@ class DjAudioFilesTest {
         files.ended("break") // late/duplicate events are harmless
     }
 
+    @Test fun `ended overlay removes the lead but keeps the voice outside the reusable cache`() {
+        val files = DjAudioFiles()
+        val voice = file("voice.wav")
+        val lead = file("lead.wav")
+        files.deliver("break", AudioKey("song", listOf(1)), voice, lead, 8000)
+        files.started("break")
+
+        assertEquals(DjAudioFiles.LingeringVoice(voice, 8000), files.ended("break"))
+        assertFalse(lead.exists())
+        files.clearFinished()
+        assertFalse(files.dropped("break"))
+        assertTrue(voice.exists())
+    }
+
+    @Test fun `dropping an unplayed overlay removes both delivery files`() {
+        val files = DjAudioFiles()
+        val voice = file("voice.wav")
+        val lead = file("lead.wav")
+        files.deliver("break", AudioKey("song", listOf(1)), voice, lead, 8000)
+        assertTrue(files.dropped("break"))
+        assertFalse(lead.exists())
+        assertFalse(voice.exists())
+    }
+
     @Test fun `finished audio stays bounded while a target flip can reuse recent output`() {
         val files = DjAudioFiles()
         val outputs = (1..4).map { file("$it.wav") }
