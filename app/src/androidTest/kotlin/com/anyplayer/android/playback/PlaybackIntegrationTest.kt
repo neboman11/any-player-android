@@ -9,6 +9,8 @@ import androidx.media3.session.MediaBrowser
 import androidx.media3.session.SessionError
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.anyplayer.android.core.model.AppJson
+import com.anyplayer.android.core.model.BreakOverlay
+import com.anyplayer.android.core.model.PendingBreak
 import com.anyplayer.android.core.model.PlaybackStateType
 import com.anyplayer.android.core.model.RepeatMode
 import com.anyplayer.android.core.model.SourceType
@@ -18,6 +20,7 @@ import com.anyplayer.android.data.db.entity.QueueEntryEntity
 import com.anyplayer.android.data.db.entity.QueueMetaEntity
 import com.anyplayer.android.data.store.SecurePrefs
 import com.anyplayer.android.playback.persistence.LegacyPlaybackState
+import com.anyplayer.android.testing.Audio
 import com.anyplayer.android.testing.Device
 import com.anyplayer.android.testing.Device.awaitUntil
 import com.anyplayer.android.testing.Device.onMain
@@ -50,6 +53,7 @@ class PlaybackIntegrationTest {
 
     @Inject lateinit var engineProvider: Provider<PlaybackEngine>
     @Inject lateinit var database: AppDatabase
+    @Inject lateinit var exo: com.anyplayer.android.playback.backend.ExoBackend
     @Inject lateinit var secure: SecurePrefs
 
     private lateinit var server: TestServer
@@ -239,6 +243,36 @@ class PlaybackIntegrationTest {
         assertTrue("Fourth song fetched while second song played", server.requestsTo("/audio/playback-4.wav").isEmpty())
         playing(songs[2])
         playing(songs[3])
+    }
+
+    @Test fun skippingIntoTalkOverBreakKeepsVoiceOnTheSongClockWhileTheSongLoadsSlowly() = runBlocking {
+        val songs = songs(3)
+        // The skip lands before the target's prefetch finishes, so the target is still loading.
+        server.route("GET", "/audio/playback-2.wav") { MockResponse().setHeadersDelay(3, TimeUnit.SECONDS)
+            .setHeader("Content-Type", "audio/wav").setBody(okio.Buffer().write(Audio.silentWav(30_000))) }
+        queue(songs)
+        val target = engine.queue.value.entries[1].uid
+        fun local(name: String, ms: Long) = java.io.File(Device.context.filesDir, name)
+            .apply { writeBytes(Audio.silentWav(ms)) }.toURI().toString()
+        val overlay = BreakOverlay(target, local("talkover-voice.wav", 8_000), 8_000, 50, 30)
+        engine.setPendingBreak(PendingBreak(target, "talkover", local("talkover-lead.wav", 50), overlay))
+        val car = connect()
+        onMain { car.play() }
+        playing(songs[0])
+        awaitUntil { engine.positionMs() >= 500 }
+        engine.next()
+        playing(songs[1])
+        var samples = 0
+        while (true) {
+            val (song, voice) = onMain { engine.positionMs() to exo.overlayVoicePositionMs }
+            if (voice == null || song >= 6_000) break
+            if (song >= 500) {
+                samples++
+                assertTrue("voice $voice ms drifted from song $song ms + lead", kotlin.math.abs(voice - (song + 50)) <= 400)
+            }
+            Thread.sleep(100)
+        }
+        assertTrue("voice stopped before the song reached 6 s", samples >= 40)
     }
 
     @Test fun repeatOneReplaysRealAudioWithoutAdvancingQueue() = runBlocking {

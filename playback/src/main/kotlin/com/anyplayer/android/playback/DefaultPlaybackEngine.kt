@@ -67,6 +67,8 @@ class DefaultPlaybackEngine internal constructor(
     private var pending: PendingBreak? = null
     private var breakTarget: Long? = null
     private var breakItem: PendingBreak? = null
+    /** BreakStarted is sent once per break, even when a reload reports the break item again. */
+    private var startedBreakId: String? = null
     private var seekSerial = 0L
     private var seekPosition = 0L
     private var strict = false
@@ -354,7 +356,11 @@ class DefaultPlaybackEngine internal constructor(
         finishBreak()
     }
     private fun desiredRun(): Run? {
-        breakItem?.let { return breakRun(it) }
+        breakItem?.let { b ->
+            // Keep the target queued behind the break so EXO loads it during the break, not after it.
+            val spliced = planRun(queue.value, orderPosition(b.beforeUid), b)
+            return spliced?.takeIf { (it.items.firstOrNull() as? PlanItem.Break)?.breakId == b.breakId } ?: breakRun(b)
+        }
         return planRun(queue.value, queue.value.cursor, pending)
     }
     private suspend fun reconcile() {
@@ -439,11 +445,13 @@ class DefaultPlaybackEngine internal constructor(
                             breakItem = pending; breakTarget = pending?.beforeUid; pending = null
                         }
                         if (breakItem?.breakId != key.breakId) return
-                        val first = player.value.activeBreak == null
                         applied.key = key
                         mutablePlayer.value = player.value.copy(activeBreak = ActiveBreak(key.breakId, backend.durationMs()))
                         anchor(backend.positionMs(), backend.durationMs())
-                        if (first || applied.run.items.size == 1) eventMessages.trySend(EngineEvent.BreakStarted(key.breakId))
+                        if (startedBreakId != key.breakId) {
+                            startedBreakId = key.breakId
+                            eventMessages.trySend(EngineEvent.BreakStarted(key.breakId))
+                        }
                     }
                 }
                 requestReconcile()

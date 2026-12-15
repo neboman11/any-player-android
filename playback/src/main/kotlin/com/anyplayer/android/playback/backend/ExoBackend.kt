@@ -2,6 +2,7 @@ package com.anyplayer.android.playback.backend
 
 import android.content.Context
 import android.os.SystemClock
+import androidx.annotation.VisibleForTesting
 import androidx.media3.common.*
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -41,9 +42,13 @@ class ExoBackend @Inject constructor(
     private var voicePlayer: ExoPlayer? = null
     private var activeOverlay: PlanItem.Break? = null
     private var voiceFinished = false
-    private var voiceDeadlineJob: Job? = null
+    private var voiceClockJob: Job? = null
     private var rampStartedAt: Long? = null
     private var rampJob: Job? = null
+
+    /** Position of the talk-over voice while it speaks; read on the main thread. */
+    @VisibleForTesting val overlayVoicePositionMs: Long?
+        get() = voicePlayer?.takeIf { activeOverlay != null && !voiceFinished && it.mediaItemCount > 0 }?.currentPosition
 
     private fun emitPlaying() {
         val p = player ?: return
@@ -184,8 +189,8 @@ class ExoBackend @Inject constructor(
     }
 
     private fun stopVoice() {
-        voiceDeadlineJob?.cancel()
-        voiceDeadlineJob = null
+        voiceClockJob?.cancel()
+        voiceClockJob = null
         voicePlayer?.takeIf { it.mediaItemCount > 0 }?.let {
             it.playWhenReady = false
             it.stop()
@@ -222,31 +227,41 @@ class ExoBackend @Inject constructor(
                 finishOverlay()
                 return
             }
-            if (shouldSeekOverlayVoice(position, voice.currentPosition, allowRewind)) voice.seekTo(position)
-            val shouldPlay = main.playWhenReady && main.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
-            voice.playWhenReady = shouldPlay
-            if (!shouldPlay) {
-                voiceDeadlineJob?.cancel()
-                voiceDeadlineJob = null
-            } else if (voiceDeadlineJob == null) {
-                // Enforce the cutoff on the song clock even if the voice stalls.
-                voiceDeadlineJob = scope.launch {
-                    while (isActive) {
-                        delay(50)
-                        val currentKey = main.currentMediaItem?.mediaId?.let(::key)
-                        val target = overlayVoicePositionMs(active.breakId, overlay, currentKey, main.currentPosition) ?: break
-                        if (target >= overlay.voiceMs) {
-                            finishOverlay()
-                            break
-                        }
-                        if (voice.isPlaying && shouldSeekOverlayVoice(target, voice.currentPosition, allowRewind = false)) {
-                            voice.seekTo(target)
-                        }
-                    }
-                }
+            if (allowRewind && shouldSeekOverlayVoice(position, voice.currentPosition, allowRewind = true)) voice.seekTo(position)
+            if (!main.playWhenReady) {
+                voice.playWhenReady = false
+                voiceClockJob?.cancel()
+                voiceClockJob = null
+            } else if (voiceClockJob == null) {
+                voiceClockJob = scope.launch { followSongClock(main, voice, active.breakId, overlay) }
             }
         } else {
             prepareNextVoice(main)
+        }
+    }
+
+    /**
+     * Keeps the voice on the target song's clock. The voice talks only while that song is playing and
+     * its position moves: EXO stays READY with a frozen clock at the end of the short lead while a slow
+     * song loads, and a voice running through that wait would talk over silence and then run ahead of
+     * the intro it was timed to. Also enforces the cutoff if the voice itself stalls.
+     */
+    private suspend fun followSongClock(main: ExoPlayer, voice: ExoPlayer, breakId: String, overlay: BreakOverlay) {
+        var last = -1L
+        while (currentCoroutineContext().isActive) {
+            val currentKey = main.currentMediaItem?.mediaId?.let(::key)
+            val target = overlayVoicePositionMs(breakId, overlay, currentKey, main.currentPosition) ?: return
+            if (target >= overlay.voiceMs) {
+                finishOverlay()
+                return
+            }
+            val running = currentKey == ItemKey.Song(overlay.targetUid) && main.isPlaying && target > last
+            last = target
+            if (running && shouldSeekOverlayVoice(target, voice.currentPosition, allowRewind = !voice.isPlaying)) {
+                voice.seekTo(target)
+            }
+            voice.playWhenReady = running
+            delay(50)
         }
     }
 
