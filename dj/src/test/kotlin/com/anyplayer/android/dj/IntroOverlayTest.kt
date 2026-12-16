@@ -7,10 +7,28 @@ import org.junit.Test
 class IntroOverlayTest {
     @Test fun `voice starts with the song and must end before the vocal safety gap`() {
         // Song starts 50 ms into the voice; the voice must end 1.5 s before vocals at 12 s.
-        assertEquals(50L, planOverlay(10_550, 12_000))
-        assertNull(planOverlay(10_551, 12_000))
-        assertEquals(50L, planOverlay(2_000, 12_000))
-        assertNull(planOverlay(2_000, 6_499))
+        assertEquals(OverlayPlan(50, 0, talkOver = true), planOverlay(10_550, 12_000, 0))
+        assertNull(planOverlay(10_551, 12_000, 0))
+        assertEquals(OverlayPlan(50, 0, talkOver = true), planOverlay(2_000, 12_000, 0))
+        assertNull(planOverlay(2_000, 6_499, 0))
+    }
+
+    @Test fun `a fade-out head start lengthens the talk-over by the same amount`() {
+        // Voice starts 4 s before the previous song ends, so the song starts 4.05 s into it.
+        assertEquals(OverlayPlan(4_050, 4_000, talkOver = true), planOverlay(14_550, 12_000, 4_000))
+        // Too long for the intro: still starts in the fade-out, as a full break that the song follows.
+        assertEquals(OverlayPlan(14_551, 4_000, talkOver = false), planOverlay(14_551, 12_000, 4_000))
+        assertEquals(OverlayPlan(20_000, 4_000, talkOver = false), planOverlay(20_000, null, 4_000))
+        // A head start longer than the voice is cut to the voice.
+        assertEquals(OverlayPlan(3_050, 3_000, talkOver = true), planOverlay(3_000, 12_000, 8_000))
+        assertNull(planOverlay(20_000, null, 0))
+    }
+
+    @Test fun `the head start counts toward the talk-over window`() {
+        // Vocals at 8 s leave 6.5 s; a 4 s head start makes that 10.5 s, enough for an informational talk-over.
+        assertEquals(10_500L, talkOverWindowMs(8_000, 10_000, fullBreakPercent = 100, roll = 0, preRollMs = 4_000))
+        // Vocals at 2 s leave no intro room, but a 6 s head start alone fits a short fill.
+        assertEquals(6_500L, talkOverWindowMs(2_000, 10_000, fullBreakPercent = 0, roll = 0, preRollMs = 6_000))
     }
 
     @Test fun `intros with enough room always get an informational talk-over`() {

@@ -121,6 +121,7 @@ internal class FakeDj : DjController {
     override val enabled = MutableStateFlow(false)
     override val showEntriesInQueue = MutableStateFlow(false)
     override val blendIntros = MutableStateFlow(true)
+    override val talkOverFades = MutableStateFlow(true)
     override val talkOverSongVolume = MutableStateFlow(30)
     override val talkOverMinSeconds = MutableStateFlow(10)
     override val fullBreakPercent = MutableStateFlow(75)
@@ -139,6 +140,7 @@ internal class FakeDj : DjController {
     override fun setEnabled(enabled: Boolean) { this.enabled.value = enabled }
     override fun setShowEntriesInQueue(show: Boolean) { showEntriesInQueue.value = show }
     override fun setBlendIntros(enabled: Boolean) { blendIntros.value = enabled }
+    override fun setTalkOverFades(enabled: Boolean) { talkOverFades.value = enabled }
     override fun setTalkOverSongVolume(percent: Int) { talkOverSongVolume.value = percent }
     override fun setTalkOverMinSeconds(seconds: Int) { talkOverMinSeconds.value = seconds }
     override fun setFullBreakPercent(percent: Int) { fullBreakPercent.value = percent }

@@ -20,13 +20,18 @@ fun backendFor(track: Track): BackendKind {
 }
 
 /**
- * DJ voice blended over the instrumental opening of the entry [targetUid].
+ * DJ voice played on a separate player, at the user's volume, around the break before [targetUid].
  *
- * The break item itself is [leadMs] of silence; the voice ([voiceUri], [voiceMs] long) plays on
- * a separate player from the start of the break item at the user's volume, so the song starts
- * [leadMs] into the voice. The main player stays at [duckPercent] of the user's volume from the
- * break start until the voice ends, then ramps back up. The planner guarantees the voice ends
- * before the song's vocals.
+ * The break item itself is [leadMs] of silence and the voice ([voiceUri], [voiceMs] long) follows
+ * its clock, so the target song starts [leadMs] into the voice. With a [preRollMs] head start the
+ * voice begins that long before the end of the song [previousUid] (halfway through its fade-out),
+ * and the break item then picks up where the voice already is. When that song was skipped, the
+ * break item plays from its start instead, so the voice still lines up with the target.
+ *
+ * The main player stays at [duckPercent] of the user's volume from the break item until the voice
+ * ends, then ramps back up; the pre-rolled fade-out is never ducked. A talk-over voice continues
+ * over the target's intro and the planner guarantees it ends before the song's vocals; a full
+ * break has [leadMs] = [voiceMs] and [duckPercent] 100.
  */
 data class BreakOverlay(
     val targetUid: Long,
@@ -34,6 +39,8 @@ data class BreakOverlay(
     val voiceMs: Long,
     val leadMs: Long,
     val duckPercent: Int,
+    val previousUid: Long? = null,
+    val preRollMs: Long = 0,
 )
 
 /** A DJ break that must play immediately before the entry [beforeUid]. */

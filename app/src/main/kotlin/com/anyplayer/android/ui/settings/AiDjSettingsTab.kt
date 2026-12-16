@@ -30,6 +30,8 @@ internal fun AiDjSettingsTab(viewModel: AiDjSettingsViewModel) {
     Text("Every few songs, an AI DJ introduces what's coming up next. Your sync server writes and voices each introduction from background passages about the song.")
     FilterChip(state.enabled, { viewModel.setEnabled(!state.enabled) }, label = { Text("Enable AI DJ") })
     FilterChip(state.showEntries, { viewModel.setShowEntries(!state.showEntries) }, label = { Text("Show DJ entries in queue") })
+    FilterChip(state.talkOverFades, { viewModel.setTalkOverFades(!state.talkOverFades) },
+        label = { Text("Start During Fade-Outs") }, modifier = Modifier.testTag("dj_talk_over_fades"))
     FilterChip(state.blendIntros, { viewModel.setBlendIntros(!state.blendIntros) },
         label = { Text("Talk Over Instrumental Intros") }, modifier = Modifier.testTag("dj_blend_intros"))
     if (state.blendIntros) {

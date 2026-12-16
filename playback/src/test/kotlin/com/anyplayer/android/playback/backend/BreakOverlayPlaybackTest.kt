@@ -10,16 +10,42 @@ import org.junit.Test
 class BreakOverlayPlaybackTest {
     private val overlay = BreakOverlay(targetUid = 42, voiceUri = "file:///voice.wav", voiceMs = 6_000, leadMs = 4_000, duckPercent = 30)
 
+    /** Starts 3 s before the end of song 7, halfway through its fade-out; 50 ms of silence follow. */
+    private val preRolled = overlay.copy(leadMs = 3_050, previousUid = 7, preRollMs = 3_000)
+
     @Test fun voiceUsesBreakPositionAndContinuesFromLeadOnTargetSong() {
-        assertEquals(2_000L, overlayVoicePositionMs("break", overlay, ItemKey.Break("break"), 2_000))
-        assertEquals(4_000L, overlayVoicePositionMs("break", overlay, ItemKey.Song(42), 0))
-        assertEquals(6_000L, overlayVoicePositionMs("break", overlay, ItemKey.Song(42), 2_000))
+        assertEquals(2_000L, overlayVoicePositionMs("break", overlay, ItemKey.Break("break"), 2_000, 0))
+        assertEquals(4_000L, overlayVoicePositionMs("break", overlay, ItemKey.Song(42), 0, 0))
+        assertEquals(6_000L, overlayVoicePositionMs("break", overlay, ItemKey.Song(42), 2_000, 0))
     }
 
     @Test fun unrelatedItemsDoNotContinueTheVoice() {
-        assertNull(overlayVoicePositionMs("break", overlay, ItemKey.Break("other"), 0))
-        assertNull(overlayVoicePositionMs("break", overlay, ItemKey.Song(43), 0))
-        assertNull(overlayVoicePositionMs("break", overlay, null, 0))
+        assertNull(overlayVoicePositionMs("break", overlay, ItemKey.Break("other"), 0, 0))
+        assertNull(overlayVoicePositionMs("break", overlay, ItemKey.Song(43), 0, 0))
+        assertNull(overlayVoicePositionMs("break", overlay, null, 0, 0))
+        // Without a head start the song before the break never carries the voice.
+        assertNull(overlayVoicePositionMs("break", overlay.copy(previousUid = 7), ItemKey.Song(7), 59_000, 60_000))
+    }
+
+    @Test fun preRolledVoiceStartsItsHeadStartBeforeThePreviousSongEnds() {
+        assertNull(overlayVoicePositionMs("break", preRolled, ItemKey.Song(7), 56_999, 60_000))
+        assertEquals(0L, overlayVoicePositionMs("break", preRolled, ItemKey.Song(7), 57_000, 60_000))
+        assertEquals(2_500L, overlayVoicePositionMs("break", preRolled, ItemKey.Song(7), 59_500, 60_000))
+        // An unknown duration can't place the head start.
+        assertNull(overlayVoicePositionMs("break", preRolled, ItemKey.Song(7), 59_500, 0))
+        // The target keeps its timing whether or not the head start played.
+        assertEquals(3_550L, overlayVoicePositionMs("break", preRolled, ItemKey.Song(42), 500, 0))
+    }
+
+    @Test fun breakItemContinuesWhereThePreRolledVoiceIs() {
+        // Natural end of the fade: the break item jumps to the voice's position.
+        assertEquals(2_990L, preRollHandoffMs(preRolled, voicePositionMs = 2_990, breakPositionMs = 0))
+        // A voice that already finished still takes up its whole head start.
+        assertEquals(3_000L, preRollHandoffMs(preRolled, voicePositionMs = null, breakPositionMs = 0))
+        // Already in step (e.g. after the jump itself): no further seek.
+        assertNull(preRollHandoffMs(preRolled, voicePositionMs = 3_000, breakPositionMs = 2_900))
+        // Never past the end of the silent item.
+        assertEquals(3_049L, preRollHandoffMs(preRolled, voicePositionMs = 3_400, breakPositionMs = 0))
     }
 
     @Test fun onlyExplicitSeeksCanRewindVoicePastTheDriftTolerance() {

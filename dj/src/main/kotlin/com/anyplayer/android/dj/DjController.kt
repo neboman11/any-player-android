@@ -20,6 +20,7 @@ interface DjController {
     val enabled: StateFlow<Boolean>
     val showEntriesInQueue: StateFlow<Boolean>
     val blendIntros: StateFlow<Boolean>
+    val talkOverFades: StateFlow<Boolean>
     val talkOverSongVolume: StateFlow<Int>
     val talkOverMinSeconds: StateFlow<Int>
     val fullBreakPercent: StateFlow<Int>
@@ -35,6 +36,7 @@ interface DjController {
     fun setEnabled(enabled: Boolean)
     fun setShowEntriesInQueue(show: Boolean)
     fun setBlendIntros(enabled: Boolean)
+    fun setTalkOverFades(enabled: Boolean)
     fun setTalkOverSongVolume(percent: Int)
     fun setTalkOverMinSeconds(seconds: Int)
     fun setFullBreakPercent(percent: Int)
@@ -70,6 +72,8 @@ class DefaultDjController internal constructor(
     override val enabled = player.settings.map { it.aiDjEnabled }.stateIn(scope, SharingStarted.Eagerly, false)
     override val showEntriesInQueue = player.settings.map { it.showDjEntriesInQueue }.stateIn(scope, SharingStarted.Eagerly, false)
     override val blendIntros = player.settings.map { it.djBlendIntros }.stateIn(scope, SharingStarted.Eagerly, player.settings.value.djBlendIntros)
+    override val talkOverFades = player.settings.map { it.djTalkOverFades }
+        .stateIn(scope, SharingStarted.Eagerly, player.settings.value.djTalkOverFades)
     override val talkOverSongVolume = player.settings.map { it.djTalkOverSongVolume }
         .stateIn(scope, SharingStarted.Eagerly, player.settings.value.djTalkOverSongVolume)
     override val talkOverMinSeconds = player.settings.map { it.djTalkOverMinSeconds }
@@ -107,6 +111,7 @@ class DefaultDjController internal constructor(
     override fun setEnabled(enabled: Boolean) { player.update { it.copy(aiDjEnabled = enabled) } }
     override fun setShowEntriesInQueue(show: Boolean) { player.update { it.copy(showDjEntriesInQueue = show) } }
     override fun setBlendIntros(enabled: Boolean) { player.update { it.copy(djBlendIntros = enabled) } }
+    override fun setTalkOverFades(enabled: Boolean) { player.update { it.copy(djTalkOverFades = enabled) } }
     override fun setTalkOverSongVolume(percent: Int) {
         player.update { it.copy(djTalkOverSongVolume = percent.coerceIn(TALK_OVER_SONG_VOLUME_RANGE)) }
     }

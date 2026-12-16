@@ -275,6 +275,52 @@ class PlaybackIntegrationTest {
         assertTrue("voice stopped before the song reached 6 s", samples >= 40)
     }
 
+    @Test fun breakVoiceStartsInThePreviousSongsFadeOutAndTheTargetKeepsItsTiming() = runBlocking {
+        val songs = songs(3, 6_000)
+        queue(songs)
+        val (previous, target) = engine.queue.value.entries.let { it[0].uid to it[1].uid }
+        fun local(name: String, ms: Long) = java.io.File(Device.context.filesDir, name)
+            .apply { writeBytes(Audio.silentWav(ms)) }.toURI().toString()
+        // A 3 s head start over the first song's last 3 s, then 50 ms of silence before the target.
+        val overlay = BreakOverlay(target, local("fade-voice.wav", 8_000), 8_000, 3_050, 30, previous, 3_000)
+        engine.setPendingBreak(PendingBreak(target, "fade", local("fade-lead.wav", 3_050), overlay))
+        val car = connect()
+        onMain { car.play() }
+        playing(songs[0])
+        var early = 0
+        var preRolled = 0
+        var onTarget = 0
+        val deadline = android.os.SystemClock.elapsedRealtime() + 20_000
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+            val (track, inBreak, song) = onMain {
+                Triple(engine.queue.value.current?.track, engine.player.value.activeBreak != null, engine.positionMs())
+            }
+            val (voice, volume) = onMain { exo.overlayVoicePositionMs to exo.mainVolume }
+            when {
+                inBreak -> Unit
+                track == songs[0] && song in 500..2_700 -> {
+                    early++
+                    assertNull("voice started at $voice ms before the head start (song $song ms)", voice)
+                }
+                track == songs[0] && song in 3_400..5_700 -> {
+                    preRolled++
+                    assertTrue("voice $voice ms not 3 s behind the fading song at $song ms",
+                        voice != null && kotlin.math.abs(voice - (song - 3_000)) <= 400)
+                    assertEquals("fade-out was ducked", 1f, volume!!, 0.01f)
+                }
+                track == songs[1] && song >= 300 -> {
+                    if (voice == null || song >= 4_000) break
+                    onTarget++
+                    // Without the hand-off the silent item would replay the head start and put the voice 3 s ahead.
+                    assertTrue("voice $voice ms drifted from target $song ms + 3.05 s", kotlin.math.abs(voice - (song + 3_050)) <= 400)
+                    assertEquals("target not ducked under the voice", 0.3f, volume!!, 0.01f)
+                }
+            }
+            Thread.sleep(100)
+        }
+        assertTrue("samples: early $early, head start $preRolled, target $onTarget", early >= 10 && preRolled >= 10 && onTarget >= 20)
+    }
+
     @Test fun repeatOneReplaysRealAudioWithoutAdvancingQueue() = runBlocking {
         val songs = songs(2, 2_000)
         queue(songs)

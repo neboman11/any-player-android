@@ -53,6 +53,8 @@ data class PlayerSettings(
     /** Shuffle avoids playing the same artist twice in a row where the queue allows it. */
     val spreadArtistsInShuffle: Boolean = false,
     val djBlendIntros: Boolean = true,
+    /** DJ breaks start halfway through the fade-out of the song before them. */
+    val djTalkOverFades: Boolean = true,
     /** Song volume, as a percent of the player volume, while the DJ talks over its intro. */
     val djTalkOverSongVolume: Int = DEFAULT_TALK_OVER_SONG_VOLUME,
     /** Talking room, in seconds, an intro needs for an informational talk-over. */

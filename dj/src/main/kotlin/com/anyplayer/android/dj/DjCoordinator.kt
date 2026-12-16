@@ -50,7 +50,8 @@ class DjCoordinator internal constructor(
     /** One roll per target, so re-preparing the same break makes the same short-fill choice. */
     private var fillRoll: Pair<Long, Int>? = null
     private val deliveries = mutableMapOf<String, Delivery>()
-    private data class Delivery(val breakId: String, val targetUid: Long, val passages: Passages)
+    /** [previousUid] is the song whose fade-out the break may start in, when that was looked up. */
+    private data class Delivery(val breakId: String, val targetUid: Long, val previousUid: Long?, val passages: Passages)
     private val audio = DjAudioFiles()
     private val root get() = File(context.filesDir, "dj_filler")
     init {
@@ -113,7 +114,9 @@ class DjCoordinator internal constructor(
         if (!schedule.enabled) return
         val q = engine.queue.value
         val target = schedule.targetUid?.let { uid -> q.entries.firstOrNull { it.uid == uid } }
-        if (pending?.targetUid != target?.uid) {
+        val previous = target?.let { fadeSource(q, it) }
+        // A head start timed to one song's fade-out is wrong after any other song.
+        if (pending?.targetUid != target?.uid || pending?.previousUid != previous?.uid) {
             engine.setPendingBreak(null); pending = null
             mutablePreparation.value = PreparationStatus.NOT_STARTED
         }
@@ -129,19 +132,23 @@ class DjCoordinator internal constructor(
             val intro = if (playerSettings.settings.value.djBlendIntros && backendFor(target.track) == BackendKind.EXO) {
                 async { intros.lookup(target.track) }
             } else null
+            val fade = previous?.let { async { intros.lookup(it.track) } }
             try {
                 val sourced = passages.findPassages(target.track)
                 if (sourced == null) {
                     withContext(Dispatchers.IO) { audio.forgetTrack(target.track.id) }
                     failIfCurrent(target.uid); return@launch
                 }
-                // The intro decides the break's length, so wait for it (it ran alongside the passage lookup).
+                // The intro and the previous song's fade-out decide the break's length, so wait for them
+                // (they ran alongside the passage lookup).
                 val info = intro?.let { withTimeoutOrNull(INTRO_WAIT_MS) { it.await() } }
+                val preRollMs = fade?.let { withTimeoutOrNull(INTRO_WAIT_MS) { it.await() } }?.outroMs
+                    ?.coerceIn(0, MAX_PRE_ROLL_MS) ?: 0
                 val onset = info?.takeIf { !it.excluded }?.vocalOnsetMs
                 val windowMs = onset?.let {
                     val settings = playerSettings.settings.value
                     talkOverWindowMs(it, settings.djTalkOverMinSeconds.coerceIn(TALK_OVER_MIN_SECONDS_RANGE) * 1000L,
-                        settings.djFullBreakPercent.coerceIn(FULL_BREAK_PERCENT_RANGE), roll)
+                        settings.djFullBreakPercent.coerceIn(FULL_BREAK_PERCENT_RANGE), roll, preRollMs)
                 }
                 val key = AudioKey(target.track.id, sourced.chunkIds, windowMs)
                 var cached = audio.cached(key)
@@ -159,17 +166,21 @@ class DjCoordinator internal constructor(
                     val breakId = UUID.randomUUID().toString()
                     val deliveryFile = File(root, "$breakId.wav")
                     undelivered = deliveryFile
-                    val leadFile = if (windowMs != null && playerSettings.settings.value.djBlendIntros) {
+                    val talkOverOnset = onset?.takeIf { windowMs != null && playerSettings.settings.value.djBlendIntros }
+                    val leadFile = if (talkOverOnset != null || preRollMs > 0) {
                         File(root, "$breakId-lead.wav").also { undeliveredLead = it }
                     } else null
                     // A short break that still runs long simply plays as a normal break.
                     val overlay = withContext(Dispatchers.IO) {
                         cached.file.copyTo(deliveryFile)
-                        if (leadFile != null && onset != null) writeOverlay(target.uid, deliveryFile, leadFile, onset) else null
+                        if (leadFile != null) writeOverlay(target.uid, deliveryFile, leadFile, talkOverOnset, previous?.uid, preRollMs)
+                        else null
                     }
-                    if (startedEpoch != epoch || !schedule.enabled || schedule.targetUid != target.uid) return@launch
-                    val blend = overlay?.takeIf { playerSettings.settings.value.djBlendIntros }
-                    val delivery = Delivery(breakId, target.uid, sourced)
+                    if (startedEpoch != epoch || !schedule.enabled || schedule.targetUid != target.uid ||
+                        fadeSource(engine.queue.value, target)?.uid != previous?.uid) return@launch
+                    // A talk-over turned off while generating plays as a normal break.
+                    val blend = overlay?.takeIf { it.duckPercent == 100 || playerSettings.settings.value.djBlendIntros }
+                    val delivery = Delivery(breakId, target.uid, previous?.uid, sourced)
                     deliveries[breakId] = delivery; pending = delivery
                     audio.deliver(breakId, key, deliveryFile, leadFile.takeIf { blend != null }, blend?.voiceMs ?: 0)
                     undelivered = null
@@ -183,21 +194,41 @@ class DjCoordinator internal constructor(
                 diagnostics.log("DjCoordinator", "Break generation failed", e); failIfCurrent(target.uid)
             } finally {
                 intro?.cancel()
+                fade?.cancel()
                 withContext(NonCancellable + Dispatchers.IO) { output?.delete(); undelivered?.delete(); undeliveredLead?.delete() }
                 if (startedEpoch == epoch) {
                     generation = null
-                    // Let a changed target use the completed work without cancelling server generation.
-                    if (schedule.targetUid != target.uid) scope.launch { prepare() }
+                    // Let a changed target or preceding song use the completed work without cancelling server generation.
+                    if (schedule.targetUid != target.uid || fadeSource(engine.queue.value, target)?.uid != previous?.uid) {
+                        scope.launch { prepare() }
+                    }
                 }
             }
         }
     }
-    private fun writeOverlay(targetUid: Long, voice: File, lead: File, vocalOnsetMs: Long): BreakOverlay? = try {
+    /** The EXO song right before [target] in play order, whose fade-out a break before [target] may start in. */
+    private fun fadeSource(q: QueueState, target: QueueEntry): QueueEntry? {
+        if (!playerSettings.settings.value.djTalkOverFades || backendFor(target.track) != BackendKind.EXO) return null
+        var pos = q.orderPosOfUid(target.uid) - 1
+        while (pos >= 0) {
+            val entry = q.entryAt(pos)
+            when (backendFor(entry.track)) {
+                BackendKind.UNPLAYABLE -> pos--
+                BackendKind.EXO -> return entry
+                BackendKind.SPOTIFY -> return null
+            }
+        }
+        return null
+    }
+    private fun writeOverlay(
+        targetUid: Long, voice: File, lead: File, talkOverOnsetMs: Long?, previousUid: Long?, preRollMs: Long,
+    ): BreakOverlay? = try {
         val duration = Wav.durationMs(voice)
-        planOverlay(duration, vocalOnsetMs)?.let { leadMs ->
-            lead.writeBytes(Wav.encodePcm16(FloatArray((leadMs * 8_000 / 1_000).toInt()), 8_000))
-            BreakOverlay(targetUid, voice.toURI().toString(), duration, leadMs,
-                playerSettings.settings.value.djTalkOverSongVolume.coerceIn(TALK_OVER_SONG_VOLUME_RANGE))
+        planOverlay(duration, talkOverOnsetMs, preRollMs)?.let { plan ->
+            lead.writeBytes(Wav.encodePcm16(FloatArray((plan.leadMs * 8_000 / 1_000).toInt()), 8_000))
+            val duck = if (plan.talkOver) playerSettings.settings.value.djTalkOverSongVolume.coerceIn(TALK_OVER_SONG_VOLUME_RANGE) else 100
+            BreakOverlay(targetUid, voice.toURI().toString(), duration, plan.leadMs, duck,
+                previousUid.takeIf { plan.preRollMs > 0 }, plan.preRollMs)
         }
     } catch (e: IOException) {
         diagnostics.log("DjCoordinator", "Could not prepare talk-over audio", e)
@@ -228,8 +259,10 @@ class DjCoordinator internal constructor(
     }
 }
 
-/** Silence between the songs: the voice starts here and the next song starts [LEAD_MS] later. */
+/** Silence after the voice's head start: the next song starts [LEAD_MS] after the previous one ends. */
 private const val LEAD_MS = 50L
+/** Longest head start over a fade-out, including any trailing silence after it. */
+private const val MAX_PRE_ROLL_MS = 20_000L
 /** The voice (and the volume ramp back up) must end this long before the vocals. */
 private const val MARGIN_MS = 1500L
 /** Shorter windows always get a full break; the server's minimum length is 3 s. */
@@ -240,15 +273,29 @@ private const val INTRO_WAIT_MS = 90_000L
 
 /**
  * How long a talk-over break may be for a song whose vocals start at [vocalOnsetMs], or null for a full break.
- * Room of at least [minTalkMs] always gets an informational talk-over. Shorter room only fits a short
- * title-and-artist fill, used when [roll] (0–99) is at least [fullBreakPercent].
+ * The room also counts a [preRollMs] head start over the previous song's fade-out. Room of at least
+ * [minTalkMs] always gets an informational talk-over. Shorter room only fits a short title-and-artist
+ * fill, used when [roll] (0–99) is at least [fullBreakPercent].
  */
-internal fun talkOverWindowMs(vocalOnsetMs: Long, minTalkMs: Long, fullBreakPercent: Int, roll: Int): Long? {
-    val room = vocalOnsetMs - MARGIN_MS
+internal fun talkOverWindowMs(vocalOnsetMs: Long, minTalkMs: Long, fullBreakPercent: Int, roll: Int, preRollMs: Long = 0): Long? {
+    val room = vocalOnsetMs - MARGIN_MS + preRollMs
     if (room < SHORT_FILL_MIN_MS || (room < minTalkMs && roll < fullBreakPercent)) return null
     return room.coerceAtMost(MAX_WINDOW_MS)
 }
 
-/** The lead for talking over the intro, or null when the voice would not end [MARGIN_MS] before the vocals. */
-internal fun planOverlay(voiceMs: Long, vocalOnsetMs: Long): Long? =
-    LEAD_MS.takeIf { voiceMs - LEAD_MS + MARGIN_MS <= vocalOnsetMs && vocalOnsetMs - MARGIN_MS >= SHORT_FILL_MIN_MS }
+/** A break voice on its own player: [leadMs] of silent break item, after a [preRollMs] head start. */
+internal data class OverlayPlan(val leadMs: Long, val preRollMs: Long, val talkOver: Boolean)
+
+/**
+ * Plays a [voiceMs] voice over the target's intro when [talkOverOnsetMs] is set and the voice ends
+ * [MARGIN_MS] before those vocals, starting [preRollMs] early over the previous song's fade-out.
+ * Otherwise a head start still plays the voice as a full break that begins in the fade-out; without
+ * one the break is a plain item (null).
+ */
+internal fun planOverlay(voiceMs: Long, talkOverOnsetMs: Long?, preRollMs: Long): OverlayPlan? {
+    val preRoll = preRollMs.coerceIn(0, voiceMs)
+    val lead = preRoll + LEAD_MS
+    if (talkOverOnsetMs != null && voiceMs - lead + MARGIN_MS <= talkOverOnsetMs &&
+        talkOverOnsetMs - MARGIN_MS + preRoll >= SHORT_FILL_MIN_MS) return OverlayPlan(lead, preRoll, talkOver = true)
+    return if (preRoll > 0) OverlayPlan(voiceMs, preRoll, talkOver = false) else null
+}

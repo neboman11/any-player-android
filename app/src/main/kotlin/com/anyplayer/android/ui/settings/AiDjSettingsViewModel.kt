@@ -18,6 +18,7 @@ data class AiDjSettingsState(
     val enabled: Boolean = false,
     val showEntries: Boolean = false,
     val blendIntros: Boolean = true,
+    val talkOverFades: Boolean = true,
     val talkOverSongVolume: Int = 30,
     val talkOverMinSeconds: Int = 10,
     val fullBreakPercent: Int = 75,
@@ -49,6 +50,7 @@ class AiDjSettingsViewModel @Inject constructor(private val dj: DjController) : 
         }
         observe(dj.showEntriesInQueue) { old, value -> old.copy(showEntries = value) }
         observe(dj.blendIntros) { old, value -> old.copy(blendIntros = value) }
+        observe(dj.talkOverFades) { old, value -> old.copy(talkOverFades = value) }
         observe(dj.talkOverSongVolume) { old, value -> if (draggingSongVolume) old else old.copy(talkOverSongVolume = value) }
         observe(dj.talkOverMinSeconds) { old, value -> if (draggingMinTalk) old else old.copy(talkOverMinSeconds = value) }
         observe(dj.fullBreakPercent) { old, value -> if (draggingFullBreak) old else old.copy(fullBreakPercent = value) }
@@ -73,6 +75,7 @@ class AiDjSettingsViewModel @Inject constructor(private val dj: DjController) : 
     fun setEnabled(value: Boolean) = dj.setEnabled(value)
     fun setShowEntries(value: Boolean) = dj.setShowEntriesInQueue(value)
     fun setBlendIntros(value: Boolean) = dj.setBlendIntros(value)
+    fun setTalkOverFades(value: Boolean) = dj.setTalkOverFades(value)
     fun editTalkOverSongVolume(value: Float) {
         if (!value.isFinite()) return
         draggingSongVolume = true

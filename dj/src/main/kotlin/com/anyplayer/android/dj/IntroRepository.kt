@@ -32,6 +32,8 @@ data class IntroInfo(
     @SerialName("vocal_onset_ms") val vocalOnsetMs: Long? = null,
     val manual: Boolean = false,
     @SerialName("analyzed_onset_ms") val analyzedOnsetMs: Long? = null,
+    /** How long before the song ends its fade-out is half done; null when it doesn't fade out. */
+    @SerialName("outro_ms") val outroMs: Long? = null,
 )
 
 /** A vocal start the listener set by hand; the server uses it instead of its analysis. */
