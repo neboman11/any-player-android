@@ -84,6 +84,7 @@ class NowPlayingActions(
     val onRepeat: (RepeatMode) -> Unit,
     val onPlayEntry: (Long) -> Unit,
     val onToggleCleanIntro: (CleanIntroUi) -> Unit,
+    val onEditVocalStart: (CleanIntroUi) -> Unit,
 )
 
 @Composable
@@ -101,9 +102,15 @@ fun NowPlayingRoute(viewModel: NowPlayingViewModel = hiltViewModel()) {
             onRepeat = viewModel::setRepeat,
             onPlayEntry = viewModel::playEntry,
             onToggleCleanIntro = viewModel::toggleCleanIntro,
+            onEditVocalStart = viewModel::openVocalStart,
         )
     }
     NowPlayingScreen(state, actions)
+    val vocalStart by viewModel.vocalStart.collectAsStateWithLifecycle()
+    vocalStart?.let { ui ->
+        VocalStartDialog(ui, onSave = viewModel::saveVocalStart, onClear = viewModel::clearVocalStart,
+            onDismiss = viewModel::closeVocalStart)
+    }
 }
 
 @Composable
@@ -330,6 +337,12 @@ private fun ModeChips(state: NowPlayingUi, actions: NowPlayingActions) {
                 onClick = { actions.onToggleCleanIntro(intro) },
                 label = { Text("Clean Intro") },
                 modifier = Modifier.testTag("now_playing_clean_intro"),
+            )
+            FilterChip(
+                selected = intro.manualOnsetMs != null,
+                onClick = { actions.onEditVocalStart(intro) },
+                label = { Text(intro.manualOnsetMs?.let { "Vocals ${formatVocalStart(it)}" } ?: "Vocal Start") },
+                modifier = Modifier.testTag("now_playing_vocal_start"),
             )
         }
     }

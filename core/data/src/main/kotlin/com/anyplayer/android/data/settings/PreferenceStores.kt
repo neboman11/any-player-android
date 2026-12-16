@@ -101,7 +101,11 @@ class PlainPlayerSettingsStore @Inject constructor(@ApplicationContext context: 
             prefs.getBoolean("spreadArtistsInShuffle", false),
             djBlendIntros = prefs.getBoolean("djBlendIntros", true),
             djTalkOverSongVolume = prefs.getInt("djTalkOverSongVolume", DEFAULT_TALK_OVER_SONG_VOLUME)
-                .coerceIn(TALK_OVER_SONG_VOLUME_RANGE))
+                .coerceIn(TALK_OVER_SONG_VOLUME_RANGE),
+            djTalkOverMinSeconds = prefs.getInt("djTalkOverMinSeconds", DEFAULT_TALK_OVER_MIN_SECONDS)
+                .coerceIn(TALK_OVER_MIN_SECONDS_RANGE),
+            djFullBreakPercent = prefs.getInt("djFullBreakPercent", DEFAULT_FULL_BREAK_PERCENT)
+                .coerceIn(FULL_BREAK_PERCENT_RANGE))
         synchronized(lock) {
             state.value = pending.fold(value) { current, transform -> transform(current) }
             pending.clear()
@@ -121,7 +125,9 @@ class PlainPlayerSettingsStore @Inject constructor(@ApplicationContext context: 
                     .putBoolean("showDjEntriesInQueue", value.showDjEntriesInQueue)
                     .putBoolean("spreadArtistsInShuffle", value.spreadArtistsInShuffle)
                     .putBoolean("djBlendIntros", value.djBlendIntros)
-                    .putInt("djTalkOverSongVolume", value.djTalkOverSongVolume).apply()
+                    .putInt("djTalkOverSongVolume", value.djTalkOverSongVolume)
+                    .putInt("djTalkOverMinSeconds", value.djTalkOverMinSeconds)
+                    .putInt("djFullBreakPercent", value.djFullBreakPercent).apply()
             }
         }
     }

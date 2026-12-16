@@ -17,9 +17,14 @@ import com.anyplayer.android.ui.components.ComputeDispatcher
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -50,7 +55,7 @@ data class NowPlayingUi(
 }
 
 @Immutable
-data class CleanIntroUi(val track: Track, val excluded: Boolean)
+data class CleanIntroUi(val track: Track, val excluded: Boolean, val manualOnsetMs: Long? = null)
 
 private data class QueueHeader(val track: Track?, val shuffle: Boolean, val repeat: RepeatMode)
 
@@ -85,13 +90,18 @@ class NowPlayingViewModel @Inject constructor(
         .map { QueueHeader(it.current?.track, it.shuffle, it.repeat) }
         .distinctUntilChanged()
 
-    private val headerWithIntro = combine(queueHeader, dj.enabled, dj.blendIntros, dj.exclusions) { header, enabled, blend, exclusions ->
+    private val headerWithIntro = combine(queueHeader, dj.enabled, dj.blendIntros, dj.exclusions, dj.manualOnsets) {
+            header, enabled, blend, exclusions, onsets ->
         val intro = header.track?.takeIf { enabled && blend && backendFor(it) == BackendKind.EXO }?.let { track ->
             val key = introTrackKey(track)
-            CleanIntroUi(track, exclusions.any { it.trackKey == key })
+            CleanIntroUi(track, exclusions.any { it.trackKey == key }, onsets.firstOrNull { it.trackKey == key }?.vocalOnsetMs)
         }
         header to intro
     }
+
+    private val mutableVocalStart = MutableStateFlow<VocalStartUi?>(null)
+    val vocalStart: StateFlow<VocalStartUi?> = mutableVocalStart.asStateFlow()
+    private var detection: Job? = null
 
     val state: StateFlow<NowPlayingUi> = combine(headerWithIntro, engine.player, queueUi) { (header, intro), player, queue ->
         buildUi(header, player, queue, intro)
@@ -124,6 +134,36 @@ class NowPlayingViewModel @Inject constructor(
     fun positionMs(): Long = engine.positionMs()
 
     fun toggleCleanIntro(intro: CleanIntroUi) = dj.setIntroExcluded(intro.track, !intro.excluded)
+
+    /** Opens the editor prefilled with the manual vocal start, else the current position, and loads the detected one. */
+    fun openVocalStart(intro: CleanIntroUi) {
+        detection?.cancel()
+        val track = intro.track
+        mutableVocalStart.value = VocalStartUi(track, intro.manualOnsetMs ?: engine.positionMs().coerceAtLeast(0),
+            manual = intro.manualOnsetMs != null)
+        detection = viewModelScope.launch {
+            val detected = dj.introTiming(track)?.analyzedOnsetMs
+            mutableVocalStart.update { ui -> if (ui?.track == track) ui.copy(detectedMs = detected, detecting = false) else ui }
+        }
+    }
+
+    fun saveVocalStart(text: String) {
+        val ui = mutableVocalStart.value ?: return
+        val ms = parseVocalStart(text) ?: return
+        dj.setManualOnset(ui.track, ms)
+        closeVocalStart()
+    }
+
+    fun clearVocalStart() {
+        val ui = mutableVocalStart.value ?: return
+        dj.clearManualOnset(introTrackKey(ui.track))
+        closeVocalStart()
+    }
+
+    fun closeVocalStart() {
+        detection?.cancel()
+        mutableVocalStart.value = null
+    }
 
     fun togglePlayPause() = engine.togglePlayPause()
 

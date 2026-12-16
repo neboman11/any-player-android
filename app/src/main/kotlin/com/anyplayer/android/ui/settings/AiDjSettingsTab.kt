@@ -16,8 +16,11 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.anyplayer.android.data.settings.FULL_BREAK_PERCENT_RANGE
+import com.anyplayer.android.data.settings.TALK_OVER_MIN_SECONDS_RANGE
 import com.anyplayer.android.data.settings.TALK_OVER_SONG_VOLUME_RANGE
 import com.anyplayer.android.dj.VoiceCatalogState
+import com.anyplayer.android.ui.nowplaying.formatVocalStart
 
 @Composable
 internal fun AiDjSettingsTab(viewModel: AiDjSettingsViewModel) {
@@ -36,6 +39,20 @@ internal fun AiDjSettingsTab(viewModel: AiDjSettingsViewModel) {
             valueRange = TALK_OVER_SONG_VOLUME_RANGE.first.toFloat()..TALK_OVER_SONG_VOLUME_RANGE.last.toFloat(),
             steps = (TALK_OVER_SONG_VOLUME_RANGE.last - TALK_OVER_SONG_VOLUME_RANGE.first) / 5 - 1,
             modifier = Modifier.testTag("dj_talk_over_song_volume"))
+        Text("Minimum talk-over length: ${state.talkOverMinSeconds} s")
+        Slider(value = state.talkOverMinSeconds.toFloat(), onValueChange = viewModel::editTalkOverMinSeconds,
+            onValueChangeFinished = viewModel::commitTalkOverMinSeconds,
+            valueRange = TALK_OVER_MIN_SECONDS_RANGE.first.toFloat()..TALK_OVER_MIN_SECONDS_RANGE.last.toFloat(),
+            steps = TALK_OVER_MIN_SECONDS_RANGE.last - TALK_OVER_MIN_SECONDS_RANGE.first - 1,
+            modifier = Modifier.testTag("dj_talk_over_min_seconds"))
+        Text("Full breaks instead of short fills: ${state.fullBreakPercent}%")
+        Text("Intros shorter than the minimum only leave time to name the song. This is how often those play a full break instead.",
+            style = MaterialTheme.typography.bodySmall)
+        Slider(value = state.fullBreakPercent.toFloat(), onValueChange = viewModel::editFullBreakPercent,
+            onValueChangeFinished = viewModel::commitFullBreakPercent,
+            valueRange = FULL_BREAK_PERCENT_RANGE.first.toFloat()..FULL_BREAK_PERCENT_RANGE.last.toFloat(),
+            steps = (FULL_BREAK_PERCENT_RANGE.last - FULL_BREAK_PERCENT_RANGE.first) / 5 - 1,
+            modifier = Modifier.testTag("dj_full_break_percent"))
     }
     if (state.enabled) {
         VoicePicker(state.voices, viewModel::refreshVoices, viewModel::selectVoice)
@@ -53,6 +70,20 @@ internal fun AiDjSettingsTab(viewModel: AiDjSettingsViewModel) {
                 TextButton(onClick = { viewModel.removeExclusion(exclusion.trackKey) },
                     modifier = Modifier.testTag("dj_intro_remove_${exclusion.trackKey}")
                         .semantics { contentDescription = "Remove ${exclusion.title} by ${exclusion.artist}" }
+                ) { Text("Remove") }
+            }
+        }
+    }
+    HorizontalDivider()
+    Text("Manual Vocal Starts", style = MaterialTheme.typography.titleMedium)
+    if (state.manualOnsets.isEmpty()) Text("None set. Use Vocal Start in Now Playing to add one.")
+    state.manualOnsets.forEach { onset ->
+        key(onset.trackKey) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("${onset.title} — ${onset.artist} (${formatVocalStart(onset.vocalOnsetMs)})", modifier = Modifier.weight(1f))
+                TextButton(onClick = { viewModel.clearManualOnset(onset.trackKey) },
+                    modifier = Modifier.testTag("dj_onset_remove_${onset.trackKey}")
+                        .semantics { contentDescription = "Remove vocal start for ${onset.title} by ${onset.artist}" }
                 ) { Text("Remove") }
             }
         }

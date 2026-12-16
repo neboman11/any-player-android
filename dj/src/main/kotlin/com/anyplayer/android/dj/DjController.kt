@@ -2,7 +2,9 @@ package com.anyplayer.android.dj
 
 import com.anyplayer.android.core.model.Track
 import com.anyplayer.android.data.settings.DjSettingsStore
+import com.anyplayer.android.data.settings.FULL_BREAK_PERCENT_RANGE
 import com.anyplayer.android.data.settings.PlayerSettingsStore
+import com.anyplayer.android.data.settings.TALK_OVER_MIN_SECONDS_RANGE
 import com.anyplayer.android.data.settings.TALK_OVER_SONG_VOLUME_RANGE
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -19,7 +21,10 @@ interface DjController {
     val showEntriesInQueue: StateFlow<Boolean>
     val blendIntros: StateFlow<Boolean>
     val talkOverSongVolume: StateFlow<Int>
+    val talkOverMinSeconds: StateFlow<Int>
+    val fullBreakPercent: StateFlow<Int>
     val exclusions: StateFlow<List<IntroExclusion>>
+    val manualOnsets: StateFlow<List<ManualOnset>>
     val songsAway: StateFlow<Int?>
     val preparationStatus: StateFlow<PreparationStatus>
     val voiceCatalog: StateFlow<VoiceCatalogState>
@@ -31,9 +36,16 @@ interface DjController {
     fun setShowEntriesInQueue(show: Boolean)
     fun setBlendIntros(enabled: Boolean)
     fun setTalkOverSongVolume(percent: Int)
-    fun refreshExclusions()
+    fun setTalkOverMinSeconds(seconds: Int)
+    fun setFullBreakPercent(percent: Int)
+    /** Reloads the exclusions and manual vocal starts from the sync server. */
+    fun refreshIntroSettings()
     fun setIntroExcluded(track: Track, excluded: Boolean)
     fun removeExclusion(trackKey: String)
+    /** The server's timing for [track]; may analyze it first, so this can take a while. */
+    suspend fun introTiming(track: Track): IntroInfo?
+    fun setManualOnset(track: Track, vocalOnsetMs: Long)
+    fun clearManualOnset(trackKey: String)
     fun refreshVoices()
     fun selectVoice(id: String)
     fun setVoiceLevel(level: Float)
@@ -60,9 +72,16 @@ class DefaultDjController internal constructor(
     override val blendIntros = player.settings.map { it.djBlendIntros }.stateIn(scope, SharingStarted.Eagerly, player.settings.value.djBlendIntros)
     override val talkOverSongVolume = player.settings.map { it.djTalkOverSongVolume }
         .stateIn(scope, SharingStarted.Eagerly, player.settings.value.djTalkOverSongVolume)
+    override val talkOverMinSeconds = player.settings.map { it.djTalkOverMinSeconds }
+        .stateIn(scope, SharingStarted.Eagerly, player.settings.value.djTalkOverMinSeconds)
+    override val fullBreakPercent = player.settings.map { it.djFullBreakPercent }
+        .stateIn(scope, SharingStarted.Eagerly, player.settings.value.djFullBreakPercent)
     private val exclusionMutex = Mutex()
     private val mutableExclusions = MutableStateFlow<List<IntroExclusion>>(emptyList())
     override val exclusions = mutableExclusions.asStateFlow()
+    private val onsetMutex = Mutex()
+    private val mutableOnsets = MutableStateFlow<List<ManualOnset>>(emptyList())
+    override val manualOnsets = mutableOnsets.asStateFlow()
     override val voiceLevel = settings.settings.map { it.voiceLevel.coerceIn(0.5f, 2f) }.stateIn(scope, SharingStarted.Eagerly, 1f)
     override val voiceLevelRange = 0.5f..2f
     override val songsAway = coordinator.songsAway
@@ -71,7 +90,7 @@ class DefaultDjController internal constructor(
     override val logs = diagnostics.entries
     override val debugLogging = diagnostics.debugLogging
     init {
-        refreshExclusions()
+        refreshIntroSettings()
         action {
             settings.awaitLoaded()
             settings.settings.map { it.selectedVoiceId }.distinctUntilChanged().collect(voices::select)
@@ -91,7 +110,16 @@ class DefaultDjController internal constructor(
     override fun setTalkOverSongVolume(percent: Int) {
         player.update { it.copy(djTalkOverSongVolume = percent.coerceIn(TALK_OVER_SONG_VOLUME_RANGE)) }
     }
-    override fun refreshExclusions() = action { exclusionMutex.withLock { loadExclusions() } }
+    override fun setTalkOverMinSeconds(seconds: Int) {
+        player.update { it.copy(djTalkOverMinSeconds = seconds.coerceIn(TALK_OVER_MIN_SECONDS_RANGE)) }
+    }
+    override fun setFullBreakPercent(percent: Int) {
+        player.update { it.copy(djFullBreakPercent = percent.coerceIn(FULL_BREAK_PERCENT_RANGE)) }
+    }
+    override fun refreshIntroSettings() {
+        action { exclusionMutex.withLock { loadExclusions() } }
+        action { onsetMutex.withLock { loadOnsets() } }
+    }
     override fun setIntroExcluded(track: Track, excluded: Boolean) {
         val key = introTrackKey(track)
         if (!excluded) { removeExclusion(key); return }
@@ -117,6 +145,27 @@ class DefaultDjController internal constructor(
     private suspend fun loadExclusions() {
         intros.exclusions()?.let { mutableExclusions.value = it }
     }
+    override suspend fun introTiming(track: Track): IntroInfo? = intros.lookup(track)
+    override fun setManualOnset(track: Track, vocalOnsetMs: Long) = action {
+        val onset = ManualOnset(introTrackKey(track), track.title, track.artist, vocalOnsetMs.coerceIn(0, MAX_MANUAL_ONSET_MS))
+        onsetMutex.withLock {
+            if (intros.setManualOnset(onset)) {
+                mutableOnsets.update { list -> listOf(onset) + list.filterNot { it.trackKey == onset.trackKey } }
+                loadOnsets()
+            }
+        }
+    }
+    override fun clearManualOnset(trackKey: String) = action {
+        onsetMutex.withLock {
+            if (intros.clearManualOnset(trackKey)) {
+                mutableOnsets.update { list -> list.filterNot { it.trackKey == trackKey } }
+                loadOnsets()
+            }
+        }
+    }
+    private suspend fun loadOnsets() {
+        intros.manualOnsets()?.let { mutableOnsets.value = it }
+    }
     override fun refreshVoices() = action { voices.refresh() }
     override fun selectVoice(id: String) = action {
         if (voices.catalog.value.items.any { it.id == id }) settings.update { it.copy(selectedVoiceId = id) }
@@ -125,3 +174,6 @@ class DefaultDjController internal constructor(
     override fun clearLogs() = diagnostics.clear()
     override fun setDebugLogging(enabled: Boolean) = diagnostics.setDebugLogging(enabled)
 }
+
+/** The server accepts vocal starts up to 30 minutes. */
+const val MAX_MANUAL_ONSET_MS = 30L * 60 * 1000

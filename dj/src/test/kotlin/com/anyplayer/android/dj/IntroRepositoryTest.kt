@@ -87,6 +87,27 @@ class IntroRepositoryTest {
         assertEquals("jellyfin:song/a+b", delete.requestUrl?.queryParameter("track_key"))
     }
 
+    @Test fun `manual vocal starts round trip and lookups report the override and the analysis`() = runBlocking {
+        val onset = """{"track_key":"jellyfin:song/a+b","title":"Song","artist":"Artist","vocal_onset_ms":21500}"""
+        server.enqueue(MockResponse().setResponseCode(204))
+        server.enqueue(MockResponse().setBody("[$onset]"))
+        server.enqueue(MockResponse().setResponseCode(204))
+        server.enqueue(MockResponse().setBody(
+            """{"track_key":"jellyfin:song/a+b","excluded":false,"vocal_onset_ms":21500,"manual":true,"analyzed_onset_ms":9000}"""))
+        val manual = ManualOnset("jellyfin:song/a+b", "Song", "Artist", 21_500)
+        assertTrue(repository.setManualOnset(manual))
+        assertEquals(listOf(manual), repository.manualOnsets())
+        assertTrue(repository.clearManualOnset("jellyfin:song/a+b"))
+        assertEquals(IntroInfo("jellyfin:song/a+b", false, 21_500, manual = true, analyzedOnsetMs = 9_000), repository.lookup(track))
+        val put = server.takeRequest(2, TimeUnit.SECONDS)!!
+        val get = server.takeRequest(2, TimeUnit.SECONDS)!!
+        val delete = server.takeRequest(2, TimeUnit.SECONDS)!!
+        assertEquals(listOf("PUT", "GET", "DELETE"), listOf(put.method, get.method, delete.method))
+        for (request in listOf(put, get, delete)) assertEquals("/v1/dj-intros/onsets", request.requestUrl?.encodedPath)
+        assertEquals(AppJson.parseToJsonElement(onset), AppJson.parseToJsonElement(put.body.readUtf8()))
+        assertEquals("jellyfin:song/a+b", delete.requestUrl?.queryParameter("track_key"))
+    }
+
     @Test fun `HTTP failure or unknown onset cannot produce a timing`() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(503))
         server.enqueue(MockResponse().setBody("""{"track_key":"jellyfin:song/a+b","excluded":true,"vocal_onset_ms":null}"""))

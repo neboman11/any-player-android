@@ -122,7 +122,11 @@ internal class FakeDj : DjController {
     override val showEntriesInQueue = MutableStateFlow(false)
     override val blendIntros = MutableStateFlow(true)
     override val talkOverSongVolume = MutableStateFlow(30)
+    override val talkOverMinSeconds = MutableStateFlow(10)
+    override val fullBreakPercent = MutableStateFlow(75)
     override val exclusions = MutableStateFlow<List<IntroExclusion>>(emptyList())
+    override val manualOnsets = MutableStateFlow<List<ManualOnset>>(emptyList())
+    var timing: IntroInfo? = null
     override val songsAway = MutableStateFlow<Int?>(null)
     override val preparationStatus = MutableStateFlow(PreparationStatus.NOT_STARTED)
     override val voiceCatalog = MutableStateFlow(VoiceCatalogState())
@@ -136,7 +140,16 @@ internal class FakeDj : DjController {
     override fun setShowEntriesInQueue(show: Boolean) { showEntriesInQueue.value = show }
     override fun setBlendIntros(enabled: Boolean) { blendIntros.value = enabled }
     override fun setTalkOverSongVolume(percent: Int) { talkOverSongVolume.value = percent }
-    override fun refreshExclusions() = Unit
+    override fun setTalkOverMinSeconds(seconds: Int) { talkOverMinSeconds.value = seconds }
+    override fun setFullBreakPercent(percent: Int) { fullBreakPercent.value = percent }
+    override fun refreshIntroSettings() = Unit
+    override suspend fun introTiming(track: Track) = timing
+    override fun setManualOnset(track: Track, vocalOnsetMs: Long) {
+        val key = introTrackKey(track)
+        manualOnsets.value = listOf(ManualOnset(key, track.title, track.artist, vocalOnsetMs)) +
+            manualOnsets.value.filterNot { it.trackKey == key }
+    }
+    override fun clearManualOnset(trackKey: String) { manualOnsets.value = manualOnsets.value.filterNot { it.trackKey == trackKey } }
     override fun setIntroExcluded(track: Track, excluded: Boolean) {
         val key = introTrackKey(track)
         removeExclusion(key)

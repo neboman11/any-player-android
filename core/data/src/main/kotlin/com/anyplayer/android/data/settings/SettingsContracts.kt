@@ -55,10 +55,18 @@ data class PlayerSettings(
     val djBlendIntros: Boolean = true,
     /** Song volume, as a percent of the player volume, while the DJ talks over its intro. */
     val djTalkOverSongVolume: Int = DEFAULT_TALK_OVER_SONG_VOLUME,
+    /** Talking room, in seconds, an intro needs for an informational talk-over. */
+    val djTalkOverMinSeconds: Int = DEFAULT_TALK_OVER_MIN_SECONDS,
+    /** When an intro is too short for that, the percent of breaks played as full breaks instead of short fills. */
+    val djFullBreakPercent: Int = DEFAULT_FULL_BREAK_PERCENT,
 )
 
 const val DEFAULT_TALK_OVER_SONG_VOLUME = 30
 val TALK_OVER_SONG_VOLUME_RANGE = 0..90
+const val DEFAULT_TALK_OVER_MIN_SECONDS = 10
+val TALK_OVER_MIN_SECONDS_RANGE = 5..30
+const val DEFAULT_FULL_BREAK_PERCENT = 75
+val FULL_BREAK_PERCENT_RANGE = 0..100
 
 interface PlayerSettingsStore {
     val settings: StateFlow<PlayerSettings>

@@ -28,7 +28,19 @@ fun introTrackKey(track: Track): String = "${AppJson.encodeToJsonElement(SourceT
 data class IntroInfo(
     @SerialName("track_key") val trackKey: String,
     val excluded: Boolean,
+    /** The manual vocal start when [manual], otherwise the analyzed one. */
     @SerialName("vocal_onset_ms") val vocalOnsetMs: Long? = null,
+    val manual: Boolean = false,
+    @SerialName("analyzed_onset_ms") val analyzedOnsetMs: Long? = null,
+)
+
+/** A vocal start the listener set by hand; the server uses it instead of its analysis. */
+@Serializable
+data class ManualOnset(
+    @SerialName("track_key") val trackKey: String,
+    val title: String,
+    val artist: String,
+    @SerialName("vocal_onset_ms") val vocalOnsetMs: Long,
 )
 
 @Serializable
@@ -77,9 +89,22 @@ class IntroRepository internal constructor(
         client.newCall(account.request(EXCLUSIONS).put(body.toRequestBody(JSON)).build()).await().use { it.updated() }
     } == true
 
-    suspend fun include(trackKey: String): Boolean = request("include track") { account ->
-        val url = "${account.base}/$EXCLUSIONS".toHttpUrl().newBuilder().addQueryParameter("track_key", trackKey).build()
-        client.newCall(account.request(EXCLUSIONS).url(url).delete().build()).await().use { it.updated() }
+    suspend fun include(trackKey: String): Boolean = delete("include track", EXCLUSIONS, trackKey)
+
+    suspend fun manualOnsets(): List<ManualOnset>? = request("list vocal starts") { account ->
+        client.newCall(account.request(ONSETS).build()).await().use { it.decode<List<ManualOnset>>() }
+    }
+
+    suspend fun setManualOnset(onset: ManualOnset): Boolean = request("set vocal start") { account ->
+        client.newCall(account.request(ONSETS).put(AppJson.encodeToString(onset).toRequestBody(JSON)).build())
+            .await().use { it.updated() }
+    } == true
+
+    suspend fun clearManualOnset(trackKey: String): Boolean = delete("clear vocal start", ONSETS, trackKey)
+
+    private suspend fun delete(operation: String, path: String, trackKey: String): Boolean = request(operation) { account ->
+        val url = "${account.base}/$path".toHttpUrl().newBuilder().addQueryParameter("track_key", trackKey).build()
+        client.newCall(account.request(path).url(url).delete().build()).await().use { it.updated() }
     } == true
 
     private suspend fun <T> request(operation: String, block: suspend (DjAccount) -> T?): T? = withContext(Dispatchers.IO) {
@@ -104,6 +129,7 @@ class IntroRepository internal constructor(
 
     private companion object {
         const val EXCLUSIONS = "v1/dj-intros/exclusions"
+        const val ONSETS = "v1/dj-intros/onsets"
         val JSON = "application/json".toMediaType()
         fun parseUri(value: String): URI? = runCatching { URI(value) }.getOrNull()
     }

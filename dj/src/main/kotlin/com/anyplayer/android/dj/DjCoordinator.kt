@@ -2,7 +2,9 @@ package com.anyplayer.android.dj
 
 import android.content.Context
 import com.anyplayer.android.core.model.*
+import com.anyplayer.android.data.settings.FULL_BREAK_PERCENT_RANGE
 import com.anyplayer.android.data.settings.PlayerSettingsStore
+import com.anyplayer.android.data.settings.TALK_OVER_MIN_SECONDS_RANGE
 import com.anyplayer.android.data.settings.TALK_OVER_SONG_VOLUME_RANGE
 import com.anyplayer.android.playback.EngineEvent
 import com.anyplayer.android.playback.PlaybackEngine
@@ -45,6 +47,8 @@ class DjCoordinator internal constructor(
     private var generation: Job? = null
     private var epoch = 0L
     private var pending: Delivery? = null
+    /** One roll per target, so re-preparing the same break makes the same short-fill choice. */
+    private var fillRoll: Pair<Long, Int>? = null
     private val deliveries = mutableMapOf<String, Delivery>()
     private data class Delivery(val breakId: String, val targetUid: Long, val passages: Passages)
     private val audio = DjAudioFiles()
@@ -115,6 +119,8 @@ class DjCoordinator internal constructor(
         }
         if (target == null || schedule.failedOnCurrent || pending?.targetUid == target.uid || generation?.isActive == true) return
         val startedEpoch = epoch
+        val roll = fillRoll?.takeIf { it.first == target.uid }?.second
+            ?: Random.nextInt(100).also { fillRoll = target.uid to it }
         mutablePreparation.value = PreparationStatus.PROCESSING
         generation = scope.launch {
             var output: File? = null
@@ -132,7 +138,11 @@ class DjCoordinator internal constructor(
                 // The intro decides the break's length, so wait for it (it ran alongside the passage lookup).
                 val info = intro?.let { withTimeoutOrNull(INTRO_WAIT_MS) { it.await() } }
                 val onset = info?.takeIf { !it.excluded }?.vocalOnsetMs
-                val windowMs = onset?.let(::talkOverWindowMs)
+                val windowMs = onset?.let {
+                    val settings = playerSettings.settings.value
+                    talkOverWindowMs(it, settings.djTalkOverMinSeconds.coerceIn(TALK_OVER_MIN_SECONDS_RANGE) * 1000L,
+                        settings.djFullBreakPercent.coerceIn(FULL_BREAK_PERCENT_RANGE), roll)
+                }
                 val key = AudioKey(target.track.id, sourced.chunkIds, windowMs)
                 var cached = audio.cached(key)
                 if (cached == null) {
@@ -222,16 +232,23 @@ class DjCoordinator internal constructor(
 private const val LEAD_MS = 50L
 /** The voice (and the volume ramp back up) must end this long before the vocals. */
 private const val MARGIN_MS = 1500L
-/** Shorter windows get a normal break; the server's minimum length is 3 s. */
-private const val MIN_WINDOW_MS = 5_000L
+/** Shorter windows always get a full break; the server's minimum length is 3 s. */
+private const val SHORT_FILL_MIN_MS = 5_000L
 private const val MAX_WINDOW_MS = 60_000L
 /** First-time analysis on a slow server CPU can take a while; breaks are prepared songs ahead. */
 private const val INTRO_WAIT_MS = 90_000L
 
-/** How long a talk-over break may be for a song whose vocals start at [vocalOnsetMs]; null if too short. */
-internal fun talkOverWindowMs(vocalOnsetMs: Long): Long? =
-    (vocalOnsetMs - MARGIN_MS).takeIf { it >= MIN_WINDOW_MS }?.coerceAtMost(MAX_WINDOW_MS)
+/**
+ * How long a talk-over break may be for a song whose vocals start at [vocalOnsetMs], or null for a full break.
+ * Room of at least [minTalkMs] always gets an informational talk-over. Shorter room only fits a short
+ * title-and-artist fill, used when [roll] (0–99) is at least [fullBreakPercent].
+ */
+internal fun talkOverWindowMs(vocalOnsetMs: Long, minTalkMs: Long, fullBreakPercent: Int, roll: Int): Long? {
+    val room = vocalOnsetMs - MARGIN_MS
+    if (room < SHORT_FILL_MIN_MS || (room < minTalkMs && roll < fullBreakPercent)) return null
+    return room.coerceAtMost(MAX_WINDOW_MS)
+}
 
 /** The lead for talking over the intro, or null when the voice would not end [MARGIN_MS] before the vocals. */
 internal fun planOverlay(voiceMs: Long, vocalOnsetMs: Long): Long? =
-    LEAD_MS.takeIf { voiceMs - LEAD_MS + MARGIN_MS <= vocalOnsetMs && talkOverWindowMs(vocalOnsetMs) != null }
+    LEAD_MS.takeIf { voiceMs - LEAD_MS + MARGIN_MS <= vocalOnsetMs && vocalOnsetMs - MARGIN_MS >= SHORT_FILL_MIN_MS }

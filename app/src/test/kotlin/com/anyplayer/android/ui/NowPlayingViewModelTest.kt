@@ -72,6 +72,58 @@ class NowPlayingViewModelTest {
         assertFalse(vm.state.value.queue.isEmpty) // A single current song is still a loaded queue.
     }
 
+    @Test fun vocalStartEditorPrefillsLoadsDetectedTimingAndSavesOverride() = runTest(dispatcher) {
+        val song = track("song", title = "Song").copy(url = "https://media.example/song.flac")
+        val engine = RecordingEngine().apply { queue.value = QueueState(listOf(QueueEntry(1, song)), listOf(0), 0) }
+        val dj = FakeDj().apply {
+            enabled.value = true
+            timing = com.anyplayer.android.dj.IntroInfo("plex:song", false, 9_000, analyzedOnsetMs = 9_000)
+        }
+        val vm = NowPlayingViewModel(engine, dj, dispatcher).also { viewModel = it }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect() }
+        runCurrent()
+        val intro = vm.state.value.cleanIntro!!
+        assertNull(intro.manualOnsetMs)
+
+        vm.openVocalStart(intro)
+        // No override yet: start from the playback position (the fake engine reports 123 ms).
+        assertEquals(VocalStartUi(song, 123, manual = false), vm.vocalStart.value)
+        runCurrent()
+        assertEquals(9_000L, vm.vocalStart.value!!.detectedMs)
+        assertFalse(vm.vocalStart.value!!.detecting)
+
+        vm.saveVocalStart("1:75")
+        assertNotNull("an invalid time keeps the editor open", vm.vocalStart.value)
+        vm.saveVocalStart("0:21.5")
+        assertNull(vm.vocalStart.value)
+        runCurrent()
+        assertEquals(21_500L, vm.state.value.cleanIntro!!.manualOnsetMs)
+
+        vm.openVocalStart(vm.state.value.cleanIntro!!)
+        assertEquals(21_500L, vm.vocalStart.value!!.initialMs)
+        assertTrue(vm.vocalStart.value!!.manual)
+        vm.clearVocalStart()
+        runCurrent()
+        assertNull(vm.vocalStart.value)
+        assertNull(vm.state.value.cleanIntro!!.manualOnsetMs)
+    }
+
+    @Test fun vocalStartParsesMinutesSecondsAndFractions() {
+        assertEquals(21_500L, parseVocalStart("0:21.5"))
+        assertEquals(21_500L, parseVocalStart(" 21.5 "))
+        assertEquals(95_000L, parseVocalStart("95"))
+        assertEquals(62_050L, parseVocalStart("1:02.05"))
+        assertEquals(1_800_000L, parseVocalStart("30:00"))
+        assertNull(parseVocalStart("30:00.1"))
+        assertNull(parseVocalStart("1:60"))
+        assertNull(parseVocalStart("1:5:00"))
+        assertNull(parseVocalStart("-3"))
+        assertNull(parseVocalStart(""))
+        assertEquals("0:21.5", formatVocalStart(21_500))
+        assertEquals("1:02.1", formatVocalStart(62_050))
+        assertEquals("1:00.0", formatVocalStart(59_960))
+    }
+
     @Test fun emptyQueueNeverShowsSyntheticDjOnlyQueue() {
         assertTrue(QueueUiBuilder.build(QueueState(), DjQueueHint(true, 0, PreparationStatus.READY)).isEmpty)
     }

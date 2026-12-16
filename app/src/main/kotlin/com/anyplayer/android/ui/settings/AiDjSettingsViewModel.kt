@@ -10,6 +10,8 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.log10
 import kotlin.math.roundToInt
+import com.anyplayer.android.data.settings.FULL_BREAK_PERCENT_RANGE
+import com.anyplayer.android.data.settings.TALK_OVER_MIN_SECONDS_RANGE
 import com.anyplayer.android.data.settings.TALK_OVER_SONG_VOLUME_RANGE
 
 data class AiDjSettingsState(
@@ -17,7 +19,10 @@ data class AiDjSettingsState(
     val showEntries: Boolean = false,
     val blendIntros: Boolean = true,
     val talkOverSongVolume: Int = 30,
+    val talkOverMinSeconds: Int = 10,
+    val fullBreakPercent: Int = 75,
     val exclusions: List<IntroExclusion> = emptyList(),
+    val manualOnsets: List<ManualOnset> = emptyList(),
     val voices: VoiceCatalogState = VoiceCatalogState(),
     val voiceLevel: Float = 1f,
     val logs: List<DjLogEntry> = emptyList(),
@@ -31,6 +36,8 @@ class AiDjSettingsViewModel @Inject constructor(private val dj: DjController) : 
     val voiceLevelRange = dj.voiceLevelRange
     private var dragging = false
     private var draggingSongVolume = false
+    private var draggingMinTalk = false
+    private var draggingFullBreak = false
     private var entered = false
     private var refreshed = false
     init {
@@ -43,7 +50,10 @@ class AiDjSettingsViewModel @Inject constructor(private val dj: DjController) : 
         observe(dj.showEntriesInQueue) { old, value -> old.copy(showEntries = value) }
         observe(dj.blendIntros) { old, value -> old.copy(blendIntros = value) }
         observe(dj.talkOverSongVolume) { old, value -> if (draggingSongVolume) old else old.copy(talkOverSongVolume = value) }
+        observe(dj.talkOverMinSeconds) { old, value -> if (draggingMinTalk) old else old.copy(talkOverMinSeconds = value) }
+        observe(dj.fullBreakPercent) { old, value -> if (draggingFullBreak) old else old.copy(fullBreakPercent = value) }
         observe(dj.exclusions) { old, value -> old.copy(exclusions = value) }
+        observe(dj.manualOnsets) { old, value -> old.copy(manualOnsets = value) }
         observe(dj.voiceCatalog) { old, value -> old.copy(voices = value) }
         observe(dj.voiceLevel) { old, value -> if (dragging) old else old.copy(voiceLevel = value) }
         observe(dj.logs) { old, value -> old.copy(logs = value.asReversed()) }
@@ -56,7 +66,7 @@ class AiDjSettingsViewModel @Inject constructor(private val dj: DjController) : 
         if (entered) return
         entered = true
         refreshed = false
-        dj.refreshExclusions()
+        dj.refreshIntroSettings()
         if (dj.enabled.value) { refreshed = true; dj.refreshVoices() }
     }
     fun leave() { entered = false }
@@ -73,7 +83,28 @@ class AiDjSettingsViewModel @Inject constructor(private val dj: DjController) : 
         dj.setTalkOverSongVolume(state.value.talkOverSongVolume)
         draggingSongVolume = false
     }
+    fun editTalkOverMinSeconds(value: Float) {
+        if (!value.isFinite()) return
+        draggingMinTalk = true
+        mutableState.update { it.copy(talkOverMinSeconds = value.roundToInt().coerceIn(TALK_OVER_MIN_SECONDS_RANGE)) }
+    }
+    fun commitTalkOverMinSeconds() {
+        if (!draggingMinTalk) return
+        dj.setTalkOverMinSeconds(state.value.talkOverMinSeconds)
+        draggingMinTalk = false
+    }
+    fun editFullBreakPercent(value: Float) {
+        if (!value.isFinite()) return
+        draggingFullBreak = true
+        mutableState.update { it.copy(fullBreakPercent = value.roundToInt().coerceIn(FULL_BREAK_PERCENT_RANGE)) }
+    }
+    fun commitFullBreakPercent() {
+        if (!draggingFullBreak) return
+        dj.setFullBreakPercent(state.value.fullBreakPercent)
+        draggingFullBreak = false
+    }
     fun removeExclusion(trackKey: String) = dj.removeExclusion(trackKey)
+    fun clearManualOnset(trackKey: String) = dj.clearManualOnset(trackKey)
     fun refreshVoices() = dj.refreshVoices()
     fun selectVoice(id: String) = dj.selectVoice(id)
     fun editVoiceLevel(value: Float) {
