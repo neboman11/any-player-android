@@ -43,6 +43,17 @@ class NowPlayingViewModelTest {
         assertEquals(upcoming.size, upcoming.map { it.key }.toSet().size)
         assertEquals("AnyPlayer DJ", upcoming[1].title)
         assertEquals(PreparationStatus.READY, upcoming[1].djStatus)
+        assertEquals(emptyList<String>(), upcoming[1].labels)
+
+        // A ready break shows how it will play and how long its voice is.
+        dj.breakShape.value = com.anyplayer.android.dj.BreakShape(short = true, overPrevious = true, overNext = true, voiceMs = 7_400)
+        runCurrent()
+        val labelled = vm.state.value.queue.upcoming[1]
+        assertEquals(listOf("Short fill", "Overlaps previous song", "Overlaps next song"), labelled.labels)
+        assertEquals("0:07", labelled.durationText)
+        dj.breakShape.value = com.anyplayer.android.dj.BreakShape(short = false, overPrevious = false, overNext = false, voiceMs = 31_000)
+        runCurrent()
+        assertEquals(listOf("Long fill"), vm.state.value.queue.upcoming[1].labels)
         vm.playEntry(11)
         assertEquals(11L, engine.playedUid)
 

@@ -63,6 +63,7 @@ import com.anyplayer.android.core.model.PlaybackStateType
 import com.anyplayer.android.core.model.RepeatMode
 import com.anyplayer.android.dj.PreparationStatus
 import com.anyplayer.android.ui.components.Artwork
+import com.anyplayer.android.ui.components.LabelBadge
 import com.anyplayer.android.ui.components.Pill
 import com.anyplayer.android.ui.components.ScreenPadding
 import com.anyplayer.android.ui.components.SectionTitle
@@ -370,6 +371,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.queueItems(queue: Que
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QueueRow(row: QueueRowUi, subdued: Boolean, onPlayEntry: (Long) -> Unit) {
     val background = when (row.djStatus) {
@@ -409,6 +411,15 @@ private fun QueueRow(row: QueueRowUi, subdued: Boolean, onPlayEntry: (Long) -> U
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (row.labels.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(top = 4.dp),
+                ) {
+                    row.labels.forEach { LabelBadge(it) }
+                }
+            }
         }
         Column(horizontalAlignment = Alignment.End) {
             Text(row.durationText, style = MaterialTheme.typography.labelMedium)

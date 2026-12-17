@@ -74,8 +74,8 @@ class NowPlayingViewModel @Inject constructor(
         engine.queue.distinctUntilChanged { old, new ->
             old.contentVersion == new.contentVersion && old.cursor == new.cursor
         },
-        combine(dj.showEntriesInQueue, dj.songsAway, dj.preparationStatus) { show, away, status ->
-            DjQueueHint(show, away, status)
+        combine(dj.showEntriesInQueue, dj.songsAway, dj.preparationStatus, dj.breakShape) { show, away, status, shape ->
+            DjQueueHint(show, away, status, shape)
         },
     ) { queue, hint -> QueueUiBuilder.build(queue, hint, rowsFor(queue)) }
         .flowOn(computeDispatcher)

@@ -4,7 +4,9 @@ import com.anyplayer.android.core.model.BreakOverlay
 
 /**
  * Where the voice should be while the main player is on [key] at [mainPositionMs] of [mainDurationMs]
- * (0 when unknown), or null when it should not be talking there.
+ * (0 when unknown), or null when it should not be talking there. On the song before the break the
+ * head start counts back from where its trailing silence is skipped, and the voice waits at the
+ * end of the head start rather than run ahead of the next song if that silence plays anyway.
  */
 internal fun overlayVoicePositionMs(
     breakId: String, overlay: BreakOverlay, key: ItemKey?, mainPositionMs: Long, mainDurationMs: Long,
@@ -13,7 +15,8 @@ internal fun overlayVoicePositionMs(
     is ItemKey.Song -> when {
         key.uid == overlay.targetUid -> overlay.leadMs + mainPositionMs
         key.uid == overlay.previousUid && overlay.preRollMs > 0 && mainDurationMs > 0 ->
-            (mainPositionMs - (mainDurationMs - overlay.preRollMs)).takeIf { it >= 0 }
+            (mainPositionMs - (mainDurationMs - overlay.trimMs - overlay.preRollMs)).takeIf { it >= 0 }
+                ?.coerceAtMost(overlay.preRollMs)
         else -> null
     }
     null -> null

@@ -37,6 +37,17 @@ class BreakOverlayPlaybackTest {
         assertEquals(3_550L, overlayVoicePositionMs("break", preRolled, ItemKey.Song(42), 500, 0))
     }
 
+    @Test fun headStartCountsBackFromTheSkippedTrailingSilence() {
+        // 2 s of silence at the end of the 60 s song is skipped, so the music ends at 58 s.
+        val trimmed = preRolled.copy(trimMs = 2_000)
+        assertNull(overlayVoicePositionMs("break", trimmed, ItemKey.Song(7), 54_999, 60_000))
+        assertEquals(0L, overlayVoicePositionMs("break", trimmed, ItemKey.Song(7), 55_000, 60_000))
+        assertEquals(2_900L, overlayVoicePositionMs("break", trimmed, ItemKey.Song(7), 57_900, 60_000))
+        // If the silence plays anyway, the voice waits at the end of its head start instead of
+        // running ahead of the next song's intro.
+        assertEquals(3_000L, overlayVoicePositionMs("break", trimmed, ItemKey.Song(7), 59_500, 60_000))
+    }
+
     @Test fun breakItemContinuesWhereThePreRolledVoiceIs() {
         // Natural end of the fade: the break item jumps to the voice's position.
         assertEquals(2_990L, preRollHandoffMs(preRolled, voicePositionMs = 2_990, breakPositionMs = 0))

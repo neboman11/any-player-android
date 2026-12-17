@@ -417,6 +417,7 @@ class DefaultPlaybackEngine internal constructor(
         }
     }
     private fun onBackendEvent(backend: PlaybackBackend, event: BackendEvent) {
+        if (event is BackendEvent.BreakVoice) { eventMessages.trySend(EngineEvent.BreakVoice(event.note)); return }
         val applied = active ?: return
         if (event.loadId != generation || event.loadId != applied.id || backend !== applied.backend) return
         when (event) {
@@ -477,6 +478,7 @@ class DefaultPlaybackEngine internal constructor(
                 advance(false)
                 return
             }
+            is BackendEvent.BreakVoice -> return
             is BackendEvent.Error -> {
                 val hasNext = breakTarget != null || QueueOps.advance(queue.value, true)?.let {
                     planRun(it, it.cursor, null) ?: if (it.repeat == RepeatMode.ALL) planRun(it, 0, null) else null

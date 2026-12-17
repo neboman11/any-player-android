@@ -43,7 +43,7 @@ class IntroRepositoryTest {
     }
 
     @Test fun `lookup shares the player's streaming headers only for a matching origin`() = runBlocking {
-        val response = """{"track_key":"jellyfin:song/a+b","excluded":false,"vocal_onset_ms":4200}"""
+        val response = """{"track_key":"jellyfin:song/a+b","excluded":false,"vocal_onset_ms":4200,"outro_ms":6500,"tail_silence_ms":2100}"""
         val jellyfin = """{"X-Emby-Token":"jelly-token","Authorization":"MediaBrowser Token=\"jelly-token\", Client=\"Any Player\", Device=\"Pixel\", DeviceId=\"device-id\", Version=\"1.2\""}"""
         val requests = listOf(
             Triple("https://JELLYFIN.example:8443/audio", "\"https://JELLYFIN.example:8443/audio\"", jellyfin),
@@ -55,7 +55,8 @@ class IntroRepositoryTest {
         )
         for ((url, expectedUrl, headers) in requests) {
             server.enqueue(MockResponse().setBody(response))
-            assertEquals(IntroInfo("jellyfin:song/a+b", false, 4200), repository.lookup(track.copy(url = url)))
+            assertEquals(IntroInfo("jellyfin:song/a+b", false, 4200, outroMs = 6500, tailSilenceMs = 2100),
+                repository.lookup(track.copy(url = url)))
             val request = server.takeRequest(2, TimeUnit.SECONDS)!!
             assertEquals("POST", request.method)
             assertEquals("/v1/dj-intros/lookup", request.path)

@@ -130,6 +130,7 @@ internal class FakeDj : DjController {
     var timing: IntroInfo? = null
     override val songsAway = MutableStateFlow<Int?>(null)
     override val preparationStatus = MutableStateFlow(PreparationStatus.NOT_STARTED)
+    override val breakShape = MutableStateFlow<com.anyplayer.android.dj.BreakShape?>(null)
     override val voiceCatalog = MutableStateFlow(VoiceCatalogState())
     override val voiceLevel = MutableStateFlow(1f)
     override val voiceLevelRange = 0.5f..2f
