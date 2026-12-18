@@ -4,11 +4,15 @@ import androidx.compose.runtime.Immutable
 import com.anyplayer.android.core.model.QueueEntry
 import com.anyplayer.android.core.model.QueueState
 import com.anyplayer.android.core.model.SourceType
+import com.anyplayer.android.dj.BreakShape
 import com.anyplayer.android.dj.PreparationStatus
 import com.anyplayer.android.ui.components.formatDuration
 import com.anyplayer.android.ui.components.qualityLabel
 
-/** One "Up Next"/history row (subtitle: artist • quality). [uid] is null for the DJ entry; [key] is unique within the queue. */
+/**
+ * One "Up Next"/history row (subtitle: artist • quality). [uid] is null for the DJ entry; [key] is
+ * unique within the queue. [labels] describe how a ready DJ break will play.
+ */
 @Immutable
 data class QueueRowUi(
     val key: String,
@@ -19,6 +23,7 @@ data class QueueRowUi(
     val durationText: String,
     val imageUrl: String?,
     val djStatus: PreparationStatus? = null,
+    val labels: List<String> = emptyList(),
 ) {
     val isDj: Boolean get() = uid == null
 }
@@ -47,7 +52,7 @@ object QueueUiBuilder {
         val upcoming = if (queue.entries.isNotEmpty() && hint.showEntries && songsAway != null) {
             ArrayList<QueueRowUi>(rows.size - upcomingStart + 1).apply {
                 addAll(rows.subList(upcomingStart, rows.size))
-                add(songsAway.coerceIn(0, size), djRow(hint.preparationStatus))
+                add(songsAway.coerceIn(0, size), djRow(hint.preparationStatus, hint.shape))
             }
         } else rows.subList(upcomingStart, rows.size)
         return QueueUi(upcoming = upcoming, history = history, loaded = queue.entries.isNotEmpty())
@@ -66,18 +71,28 @@ object QueueUiBuilder {
         )
     }
 
-    private fun djRow(status: PreparationStatus?) = QueueRowUi(
-        key = DJ_ROW_KEY,
-        uid = null,
-        title = DJ_TITLE,
-        subtitle = when (status) {
-            PreparationStatus.NOT_STARTED, null -> "Not started"
-            PreparationStatus.PROCESSING -> "Processing"
-            PreparationStatus.READY -> "Ready for playback"
-        },
-        source = null,
-        durationText = "—",
-        imageUrl = null,
-        djStatus = status ?: PreparationStatus.NOT_STARTED,
+    private fun djRow(status: PreparationStatus?, shape: BreakShape?): QueueRowUi {
+        val ready = shape?.takeIf { status == PreparationStatus.READY }
+        return QueueRowUi(
+            key = DJ_ROW_KEY,
+            uid = null,
+            title = DJ_TITLE,
+            subtitle = when (status) {
+                PreparationStatus.NOT_STARTED, null -> "Not started"
+                PreparationStatus.PROCESSING -> "Processing"
+                PreparationStatus.READY -> "Ready for playback"
+            },
+            source = null,
+            durationText = ready?.let { formatDuration(it.voiceMs) } ?: "—",
+            imageUrl = null,
+            djStatus = status ?: PreparationStatus.NOT_STARTED,
+            labels = ready?.let(::labels).orEmpty(),
+        )
+    }
+
+    internal fun labels(shape: BreakShape) = listOfNotNull(
+        if (shape.short) "Short fill" else "Long fill",
+        "Overlaps previous song".takeIf { shape.overPrevious },
+        "Overlaps next song".takeIf { shape.overNext },
     )
 }

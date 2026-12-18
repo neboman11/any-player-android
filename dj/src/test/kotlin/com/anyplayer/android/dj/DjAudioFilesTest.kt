@@ -27,6 +27,19 @@ class DjAudioFilesTest {
         assertFalse(delivery.exists())
     }
 
+    @Test fun `cached break expires after an hour because it may mention the time`() {
+        var now = 0L
+        val files = DjAudioFiles { now }
+        val key = AudioKey("song", listOf(1))
+        val cache = file("cached.wav")
+        files.remember(key, CachedAudio(cache, createdAtMs = 0))
+        now = CACHED_BREAK_MAX_AGE_MS
+        assertEquals(cache, files.cached(key)?.file)
+        now += 1
+        assertNull(files.cached(key))
+        assertFalse(cache.exists())
+    }
+
     @Test fun `never started delivery is removed on drop without losing reusable cache`() {
         val files = DjAudioFiles()
         val key = AudioKey("song", listOf(1))
@@ -39,6 +52,30 @@ class DjAudioFilesTest {
         assertEquals(cache, files.cached(key)?.file)
         assertTrue(cache.exists())
         files.ended("break") // late/duplicate events are harmless
+    }
+
+    @Test fun `ended overlay removes the lead but keeps the voice outside the reusable cache`() {
+        val files = DjAudioFiles()
+        val voice = file("voice.wav")
+        val lead = file("lead.wav")
+        files.deliver("break", AudioKey("song", listOf(1)), voice, lead, 8000)
+        files.started("break")
+
+        assertEquals(DjAudioFiles.LingeringVoice(voice, 8000), files.ended("break"))
+        assertFalse(lead.exists())
+        files.clearFinished()
+        assertFalse(files.dropped("break"))
+        assertTrue(voice.exists())
+    }
+
+    @Test fun `dropping an unplayed overlay removes both delivery files`() {
+        val files = DjAudioFiles()
+        val voice = file("voice.wav")
+        val lead = file("lead.wav")
+        files.deliver("break", AudioKey("song", listOf(1)), voice, lead, 8000)
+        assertTrue(files.dropped("break"))
+        assertFalse(lead.exists())
+        assertFalse(voice.exists())
     }
 
     @Test fun `finished audio stays bounded while a target flip can reuse recent output`() {

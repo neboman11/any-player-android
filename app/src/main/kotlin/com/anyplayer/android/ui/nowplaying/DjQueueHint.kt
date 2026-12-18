@@ -1,6 +1,7 @@
 package com.anyplayer.android.ui.nowplaying
 
 import androidx.compose.runtime.Immutable
+import com.anyplayer.android.dj.BreakShape
 import com.anyplayer.android.dj.PreparationStatus
 
 /**
@@ -8,10 +9,12 @@ import com.anyplayer.android.dj.PreparationStatus
  *
  * [songsAway] is the number of upcoming songs before the break (0 = right after the current
  * song); null when no break is scheduled. The entry is shown only when [showEntries] is set.
+ * [shape] describes a ready break.
  */
 @Immutable
 data class DjQueueHint(
     val showEntries: Boolean = false,
     val songsAway: Int? = null,
     val preparationStatus: PreparationStatus? = null,
+    val shape: BreakShape? = null,
 )

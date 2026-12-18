@@ -29,6 +29,7 @@ data class GeneralSettingsState(
     val preferences: SyncPreferences = SyncPreferences(),
     val sync: SyncUiState = SyncUiState(),
     val normalization: Boolean = false,
+    val spreadArtists: Boolean = false,
     val confirmOverwrite: Boolean = false,
     val transferStatus: String = "State transfer idle",
     val transferBusy: Boolean = false,
@@ -69,7 +70,9 @@ class GeneralSettingsViewModel @Inject constructor(
                     confirmOverwrite = pullPending && sync.playlistConfirmationRequired) }
             }
         }
-        viewModelScope.launch { playerSettings.settings.collect { settings -> mutableState.update { it.copy(normalization = settings.normalizationEnabled) } } }
+        viewModelScope.launch { playerSettings.settings.collect { settings -> mutableState.update {
+            it.copy(normalization = settings.normalizationEnabled, spreadArtists = settings.spreadArtistsInShuffle)
+        } } }
         viewModelScope.launch {
             syncImports.message.filterNotNull().collect { message -> mutableState.update { it.copy(transferStatus = message) } }
         }
@@ -146,6 +149,7 @@ class GeneralSettingsViewModel @Inject constructor(
         engine.setNormalization(enabled)
         playerSettings.update { it.copy(normalizationEnabled = enabled) }
     }
+    fun setSpreadArtists(enabled: Boolean) = playerSettings.update { it.copy(spreadArtistsInShuffle = enabled) }
 
     suspend fun documentName(uri: String): String = withContext(Dispatchers.IO) { documents.displayName(uri) }
 

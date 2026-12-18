@@ -46,7 +46,7 @@ class DjLifecycleTest {
         `when`(engine.player).thenReturn(MutableStateFlow(PlayerState()))
         `when`(engine.events).thenReturn(events)
         DjCoordinator(context, engine, PlayerPrefs(), mock(PassageRepository::class.java),
-            mock(RemoteBreakGenerator::class.java), DjDiagnostics(), backgroundScope)
+            mock(RemoteBreakGenerator::class.java), mock(IntroRepository::class.java), DjDiagnostics(), backgroundScope)
         events.subscriptionCount.first { it > 0 }
         assertFalse(File(files, "dj_models").exists())
         assertFalse(File(files, "dj_tts").exists())
@@ -62,7 +62,7 @@ class DjLifecycleTest {
         `when`(coordinator.preparationStatus).thenReturn(MutableStateFlow(PreparationStatus.NOT_STARTED))
         val prefs = DjPrefs().apply { failWrites = true }
         val logs = DjDiagnostics()
-        val controller = DefaultDjController(PlayerPrefs(), prefs, coordinator, voices, logs, backgroundScope)
+        val controller = DefaultDjController(PlayerPrefs(), prefs, coordinator, voices, mock(IntroRepository::class.java), logs, backgroundScope)
         runCurrent()
         controller.selectVoice("voice")
         controller.setVoiceLevel(1.5f)

@@ -276,4 +276,83 @@ class QueueOpsTest {
         assertEquals(listOf("a", "b", "c", "d", "x", "y", "e"), s.entries.map { it.track.id })
         assertEquals(listOf("d", "x", "y"), s.playOrderIds().take(3))
     }
+
+    private fun byArtists(artists: String) = artists.mapIndexed { i, a -> jf("t$i", artist = if (a == '_') " " else a.toString()) }
+
+    /** Same-artist neighbours in play order; blank artists never count. */
+    private fun repeats(tracks: List<Track>): Int =
+        tracks.zipWithNext().count { (x, y) -> x.artist.isNotBlank() && x.artist.trim().equals(y.artist.trim(), ignoreCase = true) }
+
+    private fun <T> permutations(items: List<T>): Sequence<List<T>> = if (items.size <= 1) sequenceOf(items) else
+        items.indices.asSequence().flatMap { i -> permutations(items.take(i) + items.drop(i + 1)).map { listOf(items[i]) + it } }
+
+    @Test
+    fun spreadShuffle_reachesTheFewestPossibleRepeats() {
+        val random = Random(7)
+        repeat(300) {
+            val tracks = byArtists(String(CharArray(random.nextInt(1, 8)) { "AABBCa_"[random.nextInt(7)] }))
+            val entries = tracks.mapIndexed { i, t -> QueueEntry(i + 1L, t) }
+            val previous = if (random.nextBoolean()) 0 else null
+            val rest = tracks.indices.filter { it != previous }
+            val order = QueueOps.spreadShuffle(entries, rest, previous, random)
+            assertEquals(rest.sorted(), order.sorted())
+            val head = listOfNotNull(previous?.let(tracks::get))
+            val best = permutations(rest).minOf { p -> repeats(head + p.map(tracks::get)) }
+            assertEquals("artists ${tracks.map { it.artist }} previous $previous", best, repeats(head + order.map(tracks::get)))
+        }
+    }
+
+    @Test
+    fun spreadShuffle_dominantArtistAlternatesUntilOthersRunOut() {
+        val tracks = byArtists("AAAAAAAABB")
+        val entries = tracks.mapIndexed { i, t -> QueueEntry(i + 1L, t) }
+        val order = QueueOps.spreadShuffle(entries, tracks.indices.toList(), null, Random(3))
+        assertEquals(5, repeats(order.map(tracks::get)))
+    }
+
+    @Test
+    fun spreadShuffle_largeQueueHasNoRepeatsAndStaysFast() {
+        val random = Random(11)
+        val tracks = List(20_000) { jf("t$it", artist = if (it % 2 == 0) "Big" else "Artist ${random.nextInt(5_000)}") }
+        val entries = tracks.mapIndexed { i, t -> QueueEntry(i + 1L, t) }
+        val started = System.nanoTime()
+        val order = QueueOps.spreadShuffle(entries, tracks.indices.toList(), null, random)
+        assertTrue(System.nanoTime() - started < 1_000_000_000L)
+        assertEquals(0, repeats(order.map(tracks::get)))
+    }
+
+    @Test
+    fun replace_withSpreadArtists_neverFollowsStartWithItsArtist() {
+        val tracks = byArtists("ABBB")
+        repeat(20) { seed ->
+            val s = QueueOps.replace(QueueState(shuffle = true), tracks, 1, Random(seed), spreadArtists = true)
+            assertEquals(listOf("B", "A", "B", "B"), s.order.map { tracks[it].artist })
+        }
+    }
+
+    @Test
+    fun setShuffle_withSpreadArtists_avoidsRepeatAfterCurrent() {
+        val tracks = byArtists("AABBCC")
+        repeat(20) { seed ->
+            val base = QueueOps.replace(QueueState(), tracks, 2, Random(1))
+            val s = QueueOps.setShuffle(base, true, Random(seed), spreadArtists = true)
+            assertEquals(listOf(0, 1, 2), s.order.take(3))
+            assertEquals(0, repeats(s.order.drop(2).map(tracks::get)))
+        }
+    }
+
+    @Test
+    fun spreadUpcoming_keepsHistoryCurrentAndPlayNextStack() {
+        val tracks = byArtists("AAABBBCC")
+        var s = QueueOps.replace(QueueState(shuffle = true), tracks, 0, Random(5))
+        s = QueueOps.advance(s)!!
+        s = QueueOps.playNext(s, jf("x", artist = "A"))
+        val fixed = s.order.take(s.cursor + 2)
+        val spread = QueueOps.spreadUpcoming(s, Random(9))
+        assertEquals(fixed, spread.order.take(s.cursor + 2))
+        assertEquals(s.order.sorted(), spread.order.sorted())
+        assertEquals(s.playNextOffset, spread.playNextOffset)
+        assertEquals(0, repeats(spread.order.drop(s.cursor + 1).map { spread.entries[it].track }))
+        assertEquals(s, QueueOps.spreadUpcoming(s.copy(shuffle = false), Random(9)).copy(shuffle = true))
+    }
 }

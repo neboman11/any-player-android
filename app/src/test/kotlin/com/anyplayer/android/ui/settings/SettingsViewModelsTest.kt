@@ -223,6 +223,14 @@ class SettingsViewModelsTest {
         vm.state.first { it.jellyfin.pageSizeSaved }
         assertEquals(450, auth.pageSize)
     }
+    @Test fun talkOverSongVolumeCommitsRoundedAndClampedOnFinish() = runTest(dispatcher) {
+        val dj = FakeDj(); val vm = AiDjSettingsViewModel(dj).also { viewModels += it }
+        runCurrent(); vm.editTalkOverSongVolume(44.6f)
+        dj.talkOverSongVolume.value = 10; runCurrent()
+        assertEquals(45, vm.state.value.talkOverSongVolume); assertEquals(10, dj.talkOverSongVolume.value)
+        vm.commitTalkOverSongVolume(); assertEquals(45, dj.talkOverSongVolume.value)
+        vm.editTalkOverSongVolume(150f); vm.commitTalkOverSongVolume(); assertEquals(90, dj.talkOverSongVolume.value)
+    }
     @Test fun voiceLevelIsClampedBeforeCommit() = runTest(dispatcher) {
         val dj = FakeDj(); val vm = AiDjSettingsViewModel(dj).also { viewModels += it }
         runCurrent(); vm.editVoiceLevel(9f); vm.commitVoiceLevel()

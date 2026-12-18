@@ -120,8 +120,17 @@ internal class FakeCatalog : CatalogRepository {
 internal class FakeDj : DjController {
     override val enabled = MutableStateFlow(false)
     override val showEntriesInQueue = MutableStateFlow(false)
+    override val blendIntros = MutableStateFlow(true)
+    override val talkOverFades = MutableStateFlow(true)
+    override val talkOverSongVolume = MutableStateFlow(30)
+    override val talkOverMinSeconds = MutableStateFlow(10)
+    override val fullBreakPercent = MutableStateFlow(75)
+    override val exclusions = MutableStateFlow<List<IntroExclusion>>(emptyList())
+    override val manualOnsets = MutableStateFlow<List<ManualOnset>>(emptyList())
+    var timing: IntroInfo? = null
     override val songsAway = MutableStateFlow<Int?>(null)
     override val preparationStatus = MutableStateFlow(PreparationStatus.NOT_STARTED)
+    override val breakShape = MutableStateFlow<com.anyplayer.android.dj.BreakShape?>(null)
     override val voiceCatalog = MutableStateFlow(VoiceCatalogState())
     override val voiceLevel = MutableStateFlow(1f)
     override val voiceLevelRange = 0.5f..2f
@@ -131,6 +140,25 @@ internal class FakeDj : DjController {
     var refreshes = 0
     override fun setEnabled(enabled: Boolean) { this.enabled.value = enabled }
     override fun setShowEntriesInQueue(show: Boolean) { showEntriesInQueue.value = show }
+    override fun setBlendIntros(enabled: Boolean) { blendIntros.value = enabled }
+    override fun setTalkOverFades(enabled: Boolean) { talkOverFades.value = enabled }
+    override fun setTalkOverSongVolume(percent: Int) { talkOverSongVolume.value = percent }
+    override fun setTalkOverMinSeconds(seconds: Int) { talkOverMinSeconds.value = seconds }
+    override fun setFullBreakPercent(percent: Int) { fullBreakPercent.value = percent }
+    override fun refreshIntroSettings() = Unit
+    override suspend fun introTiming(track: Track) = timing
+    override fun setManualOnset(track: Track, vocalOnsetMs: Long) {
+        val key = introTrackKey(track)
+        manualOnsets.value = listOf(ManualOnset(key, track.title, track.artist, vocalOnsetMs)) +
+            manualOnsets.value.filterNot { it.trackKey == key }
+    }
+    override fun clearManualOnset(trackKey: String) { manualOnsets.value = manualOnsets.value.filterNot { it.trackKey == trackKey } }
+    override fun setIntroExcluded(track: Track, excluded: Boolean) {
+        val key = introTrackKey(track)
+        removeExclusion(key)
+        if (excluded) exclusions.value = listOf(IntroExclusion(key, track.title, track.artist)) + exclusions.value
+    }
+    override fun removeExclusion(trackKey: String) { exclusions.value = exclusions.value.filterNot { it.trackKey == trackKey } }
     override fun refreshVoices() { refreshes++ }
     override fun selectVoice(id: String) = Unit
     override fun setVoiceLevel(level: Float) { levelWrites += level; voiceLevel.value = level }

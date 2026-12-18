@@ -17,6 +17,8 @@ import okhttp3.mockwebserver.MockWebServer
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.*
+import java.time.ZoneId
+import java.time.ZonedDateTime
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -36,7 +38,9 @@ class RemoteBreakGeneratorTest {
     private val passages = Passages(listOf(Passage(7, "Recorded in 1990.", "wikipedia-en")))
     @Before fun setup() {
         server.start()
-        generator = RemoteBreakGenerator(OkHttpClient(), FakeSync(server.url("/").toString()), Prefs(), logs)
+        generator = RemoteBreakGenerator(OkHttpClient(), FakeSync(server.url("/").toString()), Prefs(), logs) {
+            ZonedDateTime.of(2026, 12, 13, 19, 42, 0, 0, ZoneId.of("America/Chicago"))
+        }
     }
     @After fun close() { server.shutdown() }
 
@@ -63,7 +67,14 @@ class RemoteBreakGeneratorTest {
         assertTrue(generator.generate(track, passages, file))
         val request = server.takeRequest()
         assertEquals("/v1/dj-breaks", request.path)
-        assertTrue(request.body.readUtf8().contains("\"voice_id\":\"amy\""))
+        val body = request.body.readUtf8()
+        assertTrue(body.contains("\"voice_id\":\"amy\""))
+        // Seconds are always present (RFC 3339), with the phone's offset.
+        assertTrue(body.contains("\"local_time\":\"2026-12-13T19:42:00-06:00\""))
+        assertFalse(body.contains("max_seconds"))
+        server.enqueue(MockResponse().setBody(Buffer().write(stereoFloatWave(24_000, 1.0))))
+        assertTrue(generator.generate(track, passages, temporary.newFile("short.wav"), 8.5f))
+        assertTrue(server.takeRequest().body.readUtf8().contains("\"max_seconds\":8.5"))
         val decoded = Wav.decode(file.readBytes())
         assertEquals(24_000, decoded.sampleRate)
         val loudness = VoiceProcessor.integratedLoudness(DoubleArray(decoded.samples.size) { decoded.samples[it].toDouble() }, 24_000.0)
@@ -82,6 +93,12 @@ class RemoteBreakGeneratorTest {
         assertFalse(file.exists())
         assertEquals(listOf("Server fact-check rejected script", "Server audio could not be decoded: IllegalArgumentException"),
             logs.entries.value.map { it.message })
+    }
+
+    @Test fun `wav duration rounds up a partial millisecond to preserve the vocal safety gap`() {
+        val file = temporary.newFile("voice.wav")
+        file.writeBytes(Wav.encodePcm16(FloatArray(8001), 8000))
+        assertEquals(1001L, Wav.durationMs(file))
     }
 
     @Test fun `pcm16 round trip stays within one quantization step`() {

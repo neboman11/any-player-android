@@ -19,12 +19,38 @@ fun backendFor(track: Track): BackendKind {
     return if (scheme != null && scheme in EXO_SCHEMES) BackendKind.EXO else BackendKind.UNPLAYABLE
 }
 
+/**
+ * DJ voice played on a separate player, at the user's volume, around the break before [targetUid].
+ *
+ * The break item itself is [leadMs] of silence and the voice ([voiceUri], [voiceMs] long) follows
+ * its clock, so the target song starts [leadMs] into the voice. The last [trimMs] of the song
+ * [previousUid] is silence that is skipped: playback moves on to the break item there. With a
+ * [preRollMs] head start the voice begins that long before that point (halfway through the song's
+ * fade-out), and the break item then picks up where the voice already is. When that song was
+ * skipped, the break item plays from its start instead, so the voice still lines up with the target.
+ *
+ * The main player stays at [duckPercent] of the user's volume from the break item until the voice
+ * ends, then ramps back up; the pre-rolled fade-out is never ducked. A talk-over voice continues
+ * over the target's intro and the planner guarantees it ends before the song's vocals; a full
+ * break has [leadMs] = [voiceMs] and [duckPercent] 100.
+ */
+data class BreakOverlay(
+    val targetUid: Long,
+    val voiceUri: String,
+    val voiceMs: Long,
+    val leadMs: Long,
+    val duckPercent: Int,
+    val previousUid: Long? = null,
+    val preRollMs: Long = 0,
+    val trimMs: Long = 0,
+)
+
 /** A DJ break that must play immediately before the entry [beforeUid]. */
-data class PendingBreak(val beforeUid: Long, val breakId: String, val audioUri: String)
+data class PendingBreak(val beforeUid: Long, val breakId: String, val audioUri: String, val overlay: BreakOverlay? = null)
 
 sealed interface PlanItem {
     data class Song(val entry: QueueEntry, val orderPos: Int) : PlanItem
-    data class Break(val breakId: String, val audioUri: String) : PlanItem
+    data class Break(val breakId: String, val audioUri: String, val overlay: BreakOverlay? = null) : PlanItem
 }
 
 /**
@@ -35,7 +61,7 @@ data class Run(val kind: BackendKind, val items: List<PlanItem>)
 
 /** The single-item EXO run that plays [pendingBreak] at a SPOTIFY run boundary. */
 fun breakRun(pendingBreak: PendingBreak): Run =
-    Run(BackendKind.EXO, listOf(PlanItem.Break(pendingBreak.breakId, pendingBreak.audioUri)))
+    Run(BackendKind.EXO, listOf(PlanItem.Break(pendingBreak.breakId, pendingBreak.audioUri, pendingBreak.overlay)))
 
 /**
  * Plans the run starting at [fromOrderPos], without wrapping, at most [maxItems] items.
@@ -68,7 +94,7 @@ fun planRun(
         if (kind == null) kind = entryKind else if (entryKind != kind) break
         if (pendingBreak != null && entry.uid == pendingBreak.beforeUid) {
             if (kind == BackendKind.EXO) {
-                items.add(PlanItem.Break(pendingBreak.breakId, pendingBreak.audioUri))
+                items.add(PlanItem.Break(pendingBreak.breakId, pendingBreak.audioUri, pendingBreak.overlay))
                 if (items.size >= maxItems) break
             } else if (items.isNotEmpty()) {
                 break

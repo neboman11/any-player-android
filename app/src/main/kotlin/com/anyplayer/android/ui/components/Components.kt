@@ -102,6 +102,24 @@ fun SourceBadge(source: SourceType, modifier: Modifier = Modifier) {
     }
 }
 
+/** A small neutral tag, styled like [SourceBadge]. */
+@Composable
+fun LabelBadge(text: String, modifier: Modifier = Modifier) {
+    Surface(
+        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        shape = RoundedCornerShape(6.dp),
+        modifier = modifier,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+    }
+}
+
 /** Album artwork with a music-note placeholder; [url] blank → placeholder only. */
 @Composable
 fun Artwork(url: String?, size: Dp, modifier: Modifier = Modifier, cornerRadius: Dp = 8.dp) {

@@ -72,6 +72,8 @@ class DefaultSyncEngine internal constructor(
     private val observing = AtomicBoolean()
     private val operation = Mutex()
     private val revisions = AtomicLong()
+    /** The newest local [revisions] value the server is known to hold. */
+    private val pushedRevision = AtomicLong()
     private val pushRequests = Channel<Unit>(Channel.CONFLATED)
     // Guards realtimeJob against a concurrent Cancel (dismissConflict runs on the caller's thread).
     private val realtimeLock = Any()
@@ -500,6 +502,7 @@ class DefaultSyncEngine internal constructor(
         if (!canWriteAppState(preferences)) return true
         if (lastAppPushAt != Long.MIN_VALUE) delay((MIN_PUSH_INTERVAL_MS - (now() - lastAppPushAt)).coerceAtLeast(0))
         if (!canWriteAppState(preferences)) return true
+        val revision = revisions.get()
         val (payload, entries) = withContext(applyDispatcher) { AppStateSyncPayload.capture(engine) to engine.queue.value.entries }
         val target = syncBaseTarget(preferences)
         val clientId = settings.clientId()
@@ -532,6 +535,7 @@ class DefaultSyncEngine internal constructor(
         // Even failed attempts are throttled: never burst on a failing server.
         lastAppPushAt = now()
         if (result !is WriteResult.Stored) return false
+        pushedRevision.accumulateAndGet(revision) { a, b -> maxOf(a, b) }
         serverQueue = result.version?.let { ServerQueue(target, entries, it, epoch) }
         base.set(SyncBase.APP_STATE, target, payload.signature())
         return true
@@ -694,6 +698,10 @@ class DefaultSyncEngine internal constructor(
                             openedAt = now()
                             operation.withLock {
                                 if (!state.value.conflictPending) {
+                                    // Local playback changed since the last push (e.g. started from the car while sync was
+                                    // still connecting) is newer than the server's copy: store it before the pull can rewind it.
+                                    val current = realtimePreferences() ?: preferences
+                                    if (current.syncAppState && revisions.get() != pushedRevision.get() && canPush()) pushAppState(current)
                                     val snapshot = client.snapshot(preferences) ?: throw java.io.IOException("Sync server unavailable.")
                                     applySnapshot(snapshot, realtimePreferences() ?: preferences, confirm = false, merge = true)
                                 }

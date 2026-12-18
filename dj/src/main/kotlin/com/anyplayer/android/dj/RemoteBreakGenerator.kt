@@ -5,6 +5,9 @@ import com.anyplayer.android.data.net.await
 import com.anyplayer.android.data.settings.DjSettingsStore
 import com.anyplayer.android.data.settings.SyncSettingsStore
 import java.io.File
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -19,26 +22,30 @@ import okhttp3.RequestBody.Companion.toRequestBody
 /** Asks the sync server to write and voice one break, then levels the returned speech locally. */
 class RemoteBreakGenerator internal constructor(
     http: OkHttpClient, private val sync: SyncSettingsStore, private val settings: DjSettingsStore,
-    private val diagnostics: DjDiagnostics,
+    private val diagnostics: DjDiagnostics, private val now: () -> ZonedDateTime = ZonedDateTime::now,
 ) {
     private val client = http.newBuilder().readTimeout(5, TimeUnit.MINUTES).callTimeout(6, TimeUnit.MINUTES).build()
     @Serializable private data class BodyPassage(@SerialName("chunk_id") val chunkId: Long, val text: String, val source: String)
     @Serializable private data class Body(val title: String, val artist: String, val passages: List<BodyPassage>,
-        @SerialName("voice_id") val voiceId: String? = null)
+        @SerialName("voice_id") val voiceId: String? = null,
+        @SerialName("max_seconds") val maxSeconds: Float? = null,
+        @SerialName("local_time") val localTime: String? = null)
 
-    suspend fun generate(track: Track, passages: Passages, file: File): Boolean = try {
-        val wave = fetch(track, passages)
+    /** [maxSeconds] asks for a short break that fits a song's instrumental opening; callers check the result's length. */
+    suspend fun generate(track: Track, passages: Passages, file: File, maxSeconds: Float? = null): Boolean = try {
+        val wave = fetch(track, passages, maxSeconds)
         wave != null && finish(wave, file)
     } catch (e: Throwable) {
         if (e is CancellationException) throw e
         diagnostics.log("DjRemote", "Remote break generation failed", e); false
     }
 
-    private suspend fun fetch(track: Track, passages: Passages): ByteArray? = withContext(Dispatchers.IO) {
+    private suspend fun fetch(track: Track, passages: Passages, maxSeconds: Float?): ByteArray? = withContext(Dispatchers.IO) {
         val account = sync.djAccount()
         if (account.base.isBlank()) return@withContext null
         val body = Json.encodeToString(Body(track.title, track.artist,
-            passages.passages.map { BodyPassage(it.chunkId, it.text, it.source) }, settings.awaitLoaded().selectedVoiceId))
+            passages.passages.map { BodyPassage(it.chunkId, it.text, it.source) }, settings.awaitLoaded().selectedVoiceId, maxSeconds,
+            LOCAL_TIME.format(now())))
         client.newCall(account.request("v1/dj-breaks").post(body.toRequestBody(JSON)).build()).await().use { response ->
             when (response.code) {
                 200 -> response.body?.bytes()
@@ -66,5 +73,9 @@ class RemoteBreakGenerator internal constructor(
         return true
     }
 
-    private companion object { val JSON = "application/json".toMediaType() }
+    private companion object {
+        val JSON = "application/json".toMediaType()
+        /** RFC 3339 with the phone's UTC offset, so the script knows the listener's day and time of day. */
+        val LOCAL_TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.ROOT)
+    }
 }
