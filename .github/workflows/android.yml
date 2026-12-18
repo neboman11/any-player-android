@@ -111,6 +111,34 @@ jobs:
       - name: Build app and test APKs
         run: ./gradlew --no-daemon --offline --warning-mode=summary :app:assembleDebug :app:assembleDebugAndroidTest
 
+      # The emulator runner reinstalls the emulator and system image on every run, and that
+      # download has arrived corrupted before. Cache both, keyed on the current versions, so a
+      # hit is already up to date and sdkmanager has nothing to download.
+      - name: Look up emulator package versions
+        id: emulator-versions
+        run: |
+          image="system-images;android-${EMULATOR_API};google_apis;x86_64"
+          list=$(sdkmanager --list --channel=0 2>/dev/null | awk '/^Available Packages:/{a=1;next} /^Available Updates:/{a=0} a' || true)
+          version() { echo "$list" | awk -F'|' -v p="$1" '{gsub(/ /,"",$1); gsub(/ /,"",$2)} $1==p {print $2; exit}'; }
+          emulator=$(version emulator)
+          system_image=$(version "$image")
+          echo "Latest emulator ${emulator:-unknown}, system image ${system_image:-unknown}"
+          # Without both versions a cache could go stale, so the runner just downloads as before.
+          if [ -n "$emulator" ] && [ -n "$system_image" ]; then
+            echo "key=emulator-${emulator}-image-${EMULATOR_API}-${system_image}" >> "$GITHUB_OUTPUT"
+          fi
+          # A preinstalled emulator would mix old files into a restored one.
+          rm -rf "$ANDROID_HOME/emulator"
+
+      - name: Cache emulator and system image
+        if: steps.emulator-versions.outputs.key != ''
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}/emulator
+            ${{ env.ANDROID_HOME }}/system-images/android-${{ env.EMULATOR_API }}/google_apis/x86_64
+          key: ${{ steps.emulator-versions.outputs.key }}
+
       - name: Cache AVD
         id: avd-cache
         uses: actions/cache@v4
