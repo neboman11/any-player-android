@@ -34,6 +34,7 @@ fun backendFor(track: Track): BackendKind {
  * over the target's intro and the planner guarantees it ends before the song's vocals; a full
  * break has [leadMs] = [voiceMs] and [duckPercent] 100.
  */
+@kotlinx.serialization.Serializable
 data class BreakOverlay(
     val targetUid: Long,
     val voiceUri: String,

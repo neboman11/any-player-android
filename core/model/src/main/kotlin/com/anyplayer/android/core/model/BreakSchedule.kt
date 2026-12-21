@@ -1,9 +1,12 @@
 package com.anyplayer.android.core.model
 
 import kotlin.random.Random
+import kotlinx.serialization.Serializable
 
 /** [songsUntilBreak] counts real songs between the current song and the break's target.
- * A zero means the break plays on the next advance, before the next playable song. */
+ * A zero means the break plays on the next advance, before the next playable song.
+ * Saved across restarts; queue uids and [orderVersion] are persisted with the queue, so it stays valid. */
+@Serializable
 data class BreakSchedule(
     val enabled: Boolean = false,
     val songsUntilBreak: Int = 3,

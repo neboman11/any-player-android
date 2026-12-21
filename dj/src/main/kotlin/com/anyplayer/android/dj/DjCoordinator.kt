@@ -48,26 +48,48 @@ class DjCoordinator internal constructor(
     private var schedule = BreakSchedule()
     private var generation: Job? = null
     private var epoch = 0L
+    /** The break handed to playback and not started yet; saved so it survives a restart. */
     private var pending: Delivery? = null
+        set(value) { field = value; persist() }
+    /** The ready break saved by the last run, until the first preparation restores or discards it. */
+    private var restorable: SavedBreak? = null
+    private val saved = MutableStateFlow<SavedDjState?>(null)
     /** One roll per target, so re-preparing the same break makes the same short-fill choice. */
     private var fillRoll: Pair<Long, Int>? = null
     private val deliveries = mutableMapOf<String, Delivery>()
     /** [previousUid] is the song whose ending the break was timed to, when that was looked up. */
-    private data class Delivery(val breakId: String, val targetUid: Long, val previousUid: Long?, val passages: Passages)
+    private data class Delivery(val breakId: String, val targetUid: Long, val previousUid: Long?, val passages: Passages,
+        val saved: SavedBreak)
     private val audio = DjAudioFiles()
     private val root get() = File(context.filesDir, "dj_filler")
+    private val stateFile by lazy { DjStateFile(File(root, "state.json")) }
     init {
         scope.launch {
-            withContext(Dispatchers.IO) {
+            val state = withContext(Dispatchers.IO) {
                 context.deleteSharedPreferences("dj_fact_repository")
                 // On-device generation was removed: reclaim its downloaded models, voices and espeak data.
                 File(context.filesDir, "dj_models").deleteRecursively()
                 File(context.filesDir, "dj_tts").deleteRecursively()
                 root.mkdirs()
-                root.walkBottomUp().filter { it.isFile && (it.extension in setOf("wav", "part") || it.name in setOf(
-                    "ready-track-id", "ready-passages.json", "ready-fact.json")) }.forEach(File::delete)
+                val state = stateFile.read()
+                // The ready break's audio is kept for restoring it; everything else is from the last run.
+                val keep = listOfNotNull(state?.ready?.voicePath, state?.ready?.leadPath).map { File(it).absolutePath }.toSet()
+                root.walkBottomUp().filter { it.isFile && it.absolutePath !in keep && (it.extension in setOf("wav", "part") ||
+                    it.name in setOf("ready-track-id", "ready-passages.json", "ready-fact.json")) }.forEach(File::delete)
+                state
+            }
+            scope.launch(Dispatchers.IO) {
+                saved.filterNotNull().collect { value ->
+                    try { stateFile.write(value) } catch (e: IOException) { diagnostics.log("DjCoordinator", "Could not save DJ state", e) }
+                }
             }
             engine.awaitRestored()
+            // An unloaded default (DJ off) would reset the saved schedule.
+            playerSettings.awaitLoaded()
+            if (state != null && state.schedule.enabled) {
+                schedule = state.schedule
+                restorable = state.ready
+            }
             launch {
                 playerSettings.settings.map { it.aiDjEnabled }.distinctUntilChanged().collect { enabled ->
                     transition(ScheduleEvent.Enabled(enabled))
@@ -86,7 +108,9 @@ class DjCoordinator internal constructor(
     private fun transition(event: ScheduleEvent) {
         schedule = reduce(schedule, event, engine.queue.value, Random.Default)
         mutableAway.value = schedule.songsAway(engine.queue.value)
+        persist()
     }
+    private fun persist() { saved.value = SavedDjState(schedule, pending?.saved ?: restorable) }
     private suspend fun onEvent(event: EngineEvent) {
         when (event) {
             EngineEvent.QueueReplaced -> {
@@ -124,6 +148,7 @@ class DjCoordinator internal constructor(
             preparation(PreparationStatus.NOT_STARTED)
         }
         if (target == null || schedule.failedOnCurrent || pending?.targetUid == target.uid || generation?.isActive == true) return
+        if (restoreSaved(target, previous)) return
         val startedEpoch = epoch
         val roll = fillRoll?.takeIf { it.first == target.uid }?.second
             ?: Random.nextInt(100).also { fillRoll = target.uid to it }
@@ -189,7 +214,9 @@ class DjCoordinator internal constructor(
                     val shape = BreakShape(short = windowMs != null && windowMs < minTalkMs,
                         overPrevious = (blend?.preRollMs ?: 0) > 0, overNext = blend != null && blend.voiceMs > blend.leadMs, voiceMs)
                     diagnostics.log("DjCoordinator", describe(target.track, shape, blend, windowMs, onset))
-                    val delivery = Delivery(breakId, target.uid, previous?.uid, sourced)
+                    val delivery = Delivery(breakId, target.uid, previous?.uid, sourced, SavedBreak(breakId, target.uid,
+                        previous?.uid, sourced, key, deliveryFile.absolutePath, leadFile?.takeIf { blend != null }?.absolutePath,
+                        blend, shape, cached.createdAtMs))
                     deliveries[breakId] = delivery; pending = delivery
                     audio.deliver(breakId, key, deliveryFile, leadFile.takeIf { blend != null }, blend?.voiceMs ?: 0)
                     undelivered = null
@@ -214,6 +241,34 @@ class DjCoordinator internal constructor(
                 }
             }
         }
+    }
+    /**
+     * Hands playback the break saved by the last run when it still fits [target] after [previous];
+     * otherwise deletes its audio. Runs once, on the first preparation after startup.
+     */
+    private suspend fun restoreSaved(target: QueueEntry, previous: QueueEntry?): Boolean {
+        val saved = restorable ?: return false
+        restorable = null
+        val decision = restoreDecision(saved, target.uid, previous?.uid, playerSettings.settings.value, System.currentTimeMillis())
+        if (decision !is Restore.Play) {
+            withContext(Dispatchers.IO) { File(saved.voicePath).delete(); saved.leadPath?.let { File(it).delete() } }
+            persist()
+            return false
+        }
+        val restored = saved.copy(overlay = decision.overlay, leadPath = saved.leadPath.takeIf { decision.overlay != null })
+        if (decision.overlay == null) saved.leadPath?.let { withContext(Dispatchers.IO) { File(it).delete() } }
+        // A talk-over restored as a normal break no longer overlaps either song.
+        val shape = if (decision.overlay == null && saved.overlay != null) saved.shape.copy(overPrevious = false, overNext = false)
+            else saved.shape
+        val delivery = Delivery(saved.breakId, target.uid, previous?.uid, saved.passages, restored.copy(shape = shape))
+        deliveries[saved.breakId] = delivery; pending = delivery
+        withContext(Dispatchers.IO) {
+            audio.deliver(saved.breakId, saved.key, File(saved.voicePath), restored.leadPath?.let(::File), decision.overlay?.voiceMs ?: 0)
+        }
+        engine.setPendingBreak(PendingBreak(target.uid, saved.breakId, decision.audioUri, decision.overlay))
+        diagnostics.log("DjCoordinator", "Restored the break ready for \"${target.track.title}\" from before the restart")
+        preparation(PreparationStatus.READY, shape)
+        return true
     }
     /**
      * The EXO song right before [target] in play order, whose ending a talk-over or a break starting in
@@ -311,7 +366,7 @@ internal fun describe(track: Track, shape: BreakShape, overlay: BreakOverlay?, w
         "${if (shape.short) "Short" else "Long"} break ready for \"${track.title}\": ${s(shape.voiceMs)} voice",
     )
     if (overlay != null && overlay.trimMs > 0) parts += "skips ${s(overlay.trimMs)} of the previous song's ending silence"
-    if (shape.overPrevious) parts += "starts ${s(overlay!!.preRollMs)} into the previous song's fade-out"
+    if (shape.overPrevious) parts += "starts ${s(overlay!!.preRollMs)} before the previous song's music ends"
     parts += when {
         shape.overNext -> "talks over the intro until ${s(overlay!!.voiceMs - overlay.leadMs)} (vocals at ${onsetMs?.let(::s)})"
         windowMs != null -> "did not fit the ${s(windowMs)} intro window, so the song waits for it"
@@ -324,15 +379,19 @@ internal fun describe(track: Track, shape: BreakShape, overlay: BreakOverlay?, w
 internal data class OverlayPlan(val leadMs: Long, val preRollMs: Long, val talkOver: Boolean)
 
 /**
- * Plays a [voiceMs] voice over the target's intro when [talkOverOnsetMs] is set and the voice ends
- * [MARGIN_MS] before those vocals, starting [preRollMs] early over the previous song's fade-out.
+ * Plays a [voiceMs] voice over the target's intro when [talkOverOnsetMs] is set and the voice can end
+ * [MARGIN_MS] before those vocals. Up to [preRollMs] of the previous song's fade-out is available as a
+ * head start, but the voice only starts as early as it must to end by then, so it covers as much of
+ * the intro as it can instead of the quiet end of the fade.
  * Otherwise a head start still plays the voice as a full break that begins in the fade-out; without
  * one the break is a plain item (null).
  */
 internal fun planOverlay(voiceMs: Long, talkOverOnsetMs: Long?, preRollMs: Long): OverlayPlan? {
-    val preRoll = preRollMs.coerceIn(0, voiceMs)
-    val lead = preRoll + LEAD_MS
-    if (talkOverOnsetMs != null && voiceMs - lead + MARGIN_MS <= talkOverOnsetMs &&
-        talkOverOnsetMs - MARGIN_MS + preRoll >= SHORT_FILL_MIN_MS) return OverlayPlan(lead, preRoll, talkOver = true)
-    return if (preRoll > 0) OverlayPlan(voiceMs, preRoll, talkOver = false) else null
+    val available = preRollMs.coerceIn(0, voiceMs)
+    if (talkOverOnsetMs != null && voiceMs - available - LEAD_MS + MARGIN_MS <= talkOverOnsetMs &&
+        talkOverOnsetMs - MARGIN_MS + available >= SHORT_FILL_MIN_MS) {
+        val needed = (voiceMs - LEAD_MS + MARGIN_MS - talkOverOnsetMs).coerceIn(0, available)
+        return OverlayPlan(needed + LEAD_MS, needed, talkOver = true)
+    }
+    return if (available > 0) OverlayPlan(voiceMs, available, talkOver = false) else null
 }

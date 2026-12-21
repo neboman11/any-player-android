@@ -3,6 +3,7 @@ package com.anyplayer.android.dj
 import java.io.File
 
 /** [maxMs] is the talk-over length a short break was generated for; null for a normal break. */
+@kotlinx.serialization.Serializable
 internal data class AudioKey(val trackId: String, val chunkIds: List<Long>, val maxMs: Long? = null)
 internal data class CachedAudio(val file: File, val createdAtMs: Long = System.currentTimeMillis())
 
