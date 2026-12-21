@@ -337,6 +337,8 @@ class DjCoordinator internal constructor(
 private const val LEAD_MS = 50L
 /** Longest head start over a fade-out. */
 private const val MAX_PRE_ROLL_MS = 20_000L
+/** A talk-over that could start with the next song still starts this far into an available fade-out. */
+private const val PREFERRED_PRE_ROLL_MS = 3_000L
 /** Longest trailing silence skipped before a break. */
 private const val MAX_TRIM_MS = 15_000L
 /** The voice (and the volume ramp back up) must end this long before the vocals. */
@@ -381,8 +383,9 @@ internal data class OverlayPlan(val leadMs: Long, val preRollMs: Long, val talkO
 /**
  * Plays a [voiceMs] voice over the target's intro when [talkOverOnsetMs] is set and the voice can end
  * [MARGIN_MS] before those vocals. Up to [preRollMs] of the previous song's fade-out is available as a
- * head start, but the voice only starts as early as it must to end by then, so it covers as much of
- * the intro as it can instead of the quiet end of the fade.
+ * head start. The voice starts [PREFERRED_PRE_ROLL_MS] (at most half the voice) into it so it bridges
+ * both songs, or earlier only when it must to end before the vocals; starting at the fade's midpoint
+ * regardless would put most of the voice over the quiet end of a long fade.
  * Otherwise a head start still plays the voice as a full break that begins in the fade-out; without
  * one the break is a plain item (null).
  */
@@ -391,7 +394,8 @@ internal fun planOverlay(voiceMs: Long, talkOverOnsetMs: Long?, preRollMs: Long)
     if (talkOverOnsetMs != null && voiceMs - available - LEAD_MS + MARGIN_MS <= talkOverOnsetMs &&
         talkOverOnsetMs - MARGIN_MS + available >= SHORT_FILL_MIN_MS) {
         val needed = (voiceMs - LEAD_MS + MARGIN_MS - talkOverOnsetMs).coerceIn(0, available)
-        return OverlayPlan(needed + LEAD_MS, needed, talkOver = true)
+        val preRoll = maxOf(needed, minOf(available, PREFERRED_PRE_ROLL_MS, voiceMs / 2))
+        return OverlayPlan(preRoll + LEAD_MS, preRoll, talkOver = true)
     }
     return if (available > 0) OverlayPlan(voiceMs, available, talkOver = false) else null
 }
