@@ -216,7 +216,7 @@ class DjCoordinator internal constructor(
                     diagnostics.log("DjCoordinator", describe(target.track, shape, blend, windowMs, onset))
                     val delivery = Delivery(breakId, target.uid, previous?.uid, sourced, SavedBreak(breakId, target.uid,
                         previous?.uid, sourced, key, deliveryFile.absolutePath, leadFile?.takeIf { blend != null }?.absolutePath,
-                        blend, shape, cached.createdAtMs))
+                        blend, shape))
                     deliveries[breakId] = delivery; pending = delivery
                     audio.deliver(breakId, key, deliveryFile, leadFile.takeIf { blend != null }, blend?.voiceMs ?: 0)
                     undelivered = null
@@ -249,7 +249,7 @@ class DjCoordinator internal constructor(
     private suspend fun restoreSaved(target: QueueEntry, previous: QueueEntry?): Boolean {
         val saved = restorable ?: return false
         restorable = null
-        val decision = restoreDecision(saved, target.uid, previous?.uid, playerSettings.settings.value, System.currentTimeMillis())
+        val decision = restoreDecision(saved, target.uid, previous?.uid, playerSettings.settings.value)
         if (decision !is Restore.Play) {
             withContext(Dispatchers.IO) { File(saved.voicePath).delete(); saved.leadPath?.let { File(it).delete() } }
             persist()

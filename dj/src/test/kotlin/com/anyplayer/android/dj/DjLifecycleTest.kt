@@ -81,7 +81,7 @@ class DjLifecycleTest {
         val lead = File(files, "dj_filler/b-lead.wav").apply { writeText("lead") }
         val overlay = BreakOverlay(targetUid, voice.toURI().toString(), 8_000, 2_000, DEFAULT_TALK_OVER_SONG_VOLUME, previousUid, 1_950)
         return SavedBreak("b", targetUid, previousUid, Passages(emptyList()), AudioKey("t$targetUid", listOf(1)),
-            voice.absolutePath, lead.absolutePath, overlay, BreakShape(false, true, true, 8_000), System.currentTimeMillis())
+            voice.absolutePath, lead.absolutePath, overlay, BreakShape(false, true, true, 8_000))
     }
 
     @Test fun `a break ready before a restart is handed back to playback before the same song`() = runTest {
