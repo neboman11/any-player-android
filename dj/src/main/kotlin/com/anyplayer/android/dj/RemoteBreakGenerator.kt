@@ -34,7 +34,7 @@ class RemoteBreakGenerator internal constructor(
         val previous: BodySong? = null)
 
     /** The song a full break comments on first; without [passages] the comment only names it. */
-    data class Previous(val track: Track, val passages: Passages?)
+    data class Previous(val track: Track, val passages: Passages)
 
     /**
      * [maxSeconds] asks for a short break that fits a song's instrumental opening; callers check the
@@ -56,7 +56,7 @@ class RemoteBreakGenerator internal constructor(
         if (account.base.isBlank()) return@withContext null
         val body = Json.encodeToString(Body(track.title, track.artist, passages.body(), settings.awaitLoaded().selectedVoiceId,
             maxSeconds, LOCAL_TIME.format(now()),
-            previous?.let { BodySong(it.track.title, it.track.artist, it.passages?.body().orEmpty()) }))
+            previous?.let { BodySong(it.track.title, it.track.artist, it.passages.body()) }))
         client.newCall(account.request("v1/dj-breaks").post(body.toRequestBody(JSON)).build()).await().use { response ->
             when (response.code) {
                 200 -> response.body?.bytes()

@@ -185,8 +185,9 @@ class DjCoordinator internal constructor(
                 }
                 // Only a full break has time to comment on the song before it.
                 val lookBack = previous?.takeIf { windowMs == null }?.let { entry ->
-                    RemoteBreakGenerator.Previous(entry.track, passages.findPassages(entry.track)
-                        ?.let { Passages(fitToBudget(it.passages, LOOK_BACK_TOKENS)) })
+                    // Songs by one artist can share passages; the comment must not repeat the introduction's.
+                    val unshared = passages.findPassages(entry.track)?.passages.orEmpty().filterNot { it.chunkId in sourced.chunkIds }
+                    RemoteBreakGenerator.Previous(entry.track, Passages(fitToBudget(unshared, LOOK_BACK_TOKENS)))
                 }
                 val used = Passages(sourced.passages + lookBack?.passages?.passages.orEmpty())
                 val key = AudioKey(target.track.id, used.chunkIds, windowMs, lookBack?.track?.id)
