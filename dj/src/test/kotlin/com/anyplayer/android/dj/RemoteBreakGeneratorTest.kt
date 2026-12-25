@@ -72,6 +72,12 @@ class RemoteBreakGeneratorTest {
         // Seconds are always present (RFC 3339), with the phone's offset.
         assertTrue(body.contains("\"local_time\":\"2026-12-13T19:42:00-06:00\""))
         assertFalse(body.contains("max_seconds"))
+        assertFalse(body.contains("previous"))
+        server.enqueue(MockResponse().setBody(Buffer().write(stereoFloatWave(24_000, 1.0))))
+        assertTrue(generator.generate(track, passages, temporary.newFile("full.wav"),
+            previous = RemoteBreakGenerator.Previous(track.copy(title = "Before"), Passages(listOf(Passage(9, "A demo.", "genius"))))))
+        assertTrue(server.takeRequest().body.readUtf8().contains(
+            "\"previous\":{\"title\":\"Before\",\"artist\":\"Artist\",\"passages\":[{\"chunk_id\":9,\"text\":\"A demo.\",\"source\":\"genius\"}]}"))
         server.enqueue(MockResponse().setBody(Buffer().write(stereoFloatWave(24_000, 1.0))))
         assertTrue(generator.generate(track, passages, temporary.newFile("short.wav"), 8.5f))
         assertTrue(server.takeRequest().body.readUtf8().contains("\"max_seconds\":8.5"))

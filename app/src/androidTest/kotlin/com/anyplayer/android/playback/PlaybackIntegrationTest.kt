@@ -528,6 +528,67 @@ class PlaybackIntegrationTest {
         assertTrue("samples: early $early, head start $preRolled, target $onTarget", early >= 8 && preRolled >= 8 && onTarget >= 20)
     }
 
+    /** Skips the first song [skipAtMs] in, with an 8 s voice due over its last 3 s; returns the song's delay and the voice's first position. */
+    private suspend fun skipIntoTalkOver(skipAtMs: Long, id: String): Pair<Long, Long> {
+        val songs = songs(3, 12_000)
+        queue(songs)
+        val (previous, target) = engine.queue.value.entries.let { it[0].uid to it[1].uid }
+        fun local(name: String, ms: Long) = java.io.File(Device.context.filesDir, name)
+            .apply { writeBytes(Audio.silentWav(ms)) }.toURI().toString()
+        val overlay = BreakOverlay(target, local("$id-voice.wav", 8_000), 8_000, 3_050, 30, previous, 3_000, slackMs = 3_000)
+        engine.setPendingBreak(PendingBreak(target, id, local("$id-lead.wav", 3_050), overlay))
+        val car = connect()
+        onMain { car.play() }
+        playing(songs[0])
+        awaitUntil { engine.positionMs() >= skipAtMs }
+        engine.next()
+        val skippedAt = android.os.SystemClock.elapsedRealtime()
+        var firstVoice: Long? = null
+        while (android.os.SystemClock.elapsedRealtime() - skippedAt < 10_000) {
+            val (track, voice) = onMain { engine.queue.value.current?.track to exo.overlayVoicePositionMs }
+            val leftSong = track == songs[1] || onMain { engine.player.value.activeBreak != null }
+            if (leftSong && firstVoice == null) firstVoice = voice
+            if (track == songs[1] && onMain { engine.positionMs() } > 0) {
+                return android.os.SystemClock.elapsedRealtime() - skippedAt to checkNotNull(firstVoice)
+            }
+            Thread.sleep(20)
+        }
+        error("the next song never started")
+    }
+
+    @Test fun skippingBeforeTheHeadStartStartsTheNextSongRightAwayUnderTheVoice() = runBlocking {
+        val (delay, voice) = skipIntoTalkOver(2_000, "skip-early")
+        assertTrue("next song started after $delay ms", delay < 1_500)
+        assertTrue("voice started at $voice ms", voice < 400)
+    }
+
+    @Test fun skippingDuringTheHeadStartRestartsTheVoiceWithTheNextSong() = runBlocking {
+        val (delay, voice) = skipIntoTalkOver(11_000, "skip-during")
+        assertTrue("next song started after $delay ms", delay < 1_500)
+        assertTrue("voice carried on from $voice ms", voice < 400)
+    }
+
+    @Test fun skippingABreakDropsItsVoiceInsteadOfJumpingAhead() = runBlocking {
+        val songs = songs(3)
+        queue(songs)
+        val target = engine.queue.value.entries[1].uid
+        fun local(name: String, ms: Long) = java.io.File(Device.context.filesDir, name)
+            .apply { writeBytes(Audio.silentWav(ms)) }.toURI().toString()
+        val overlay = BreakOverlay(target, local("skip-voice.wav", 10_000), 10_000, 6_000, 30)
+        engine.setPendingBreak(PendingBreak(target, "skip-break", local("skip-lead.wav", 6_000), overlay))
+        val car = connect()
+        onMain { car.play() }
+        playing(songs[0])
+        engine.next()
+        awaitUntil { onMain { (exo.overlayVoicePositionMs ?: 0) > 500 } }
+        engine.next()
+        playing(songs[1])
+        awaitUntil { engine.positionMs() > 500 }
+        val (voice, volume) = onMain { exo.overlayVoicePositionMs to exo.mainVolume }
+        assertNull("voice went on at $voice ms", voice)
+        assertEquals(1f, volume!!, 0.01f)
+    }
+
     private fun songs(count: Int, durationMs: Long = 30_000) = (1..count).map { n ->
         Track("playback-$n", "Playback Song $n", "Integration Artist", album = "Integration Album", durationMs = durationMs,
             source = SourceType.CUSTOM, url = server.audio("/audio/playback-$n.wav", durationMs))

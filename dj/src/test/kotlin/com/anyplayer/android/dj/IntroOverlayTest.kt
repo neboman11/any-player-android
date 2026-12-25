@@ -24,11 +24,12 @@ class IntroOverlayTest {
 
     @Test fun `a talk-over starts a short way into an available fade-out, or earlier only when it must`() {
         // 8.2 s voice, vocals at 7.7 s, 6.5 s of fade: 1.95 s would do, but it still bridges 3 s of the fade.
-        assertEquals(OverlayPlan(3_050, 3_000, talkOver = true), planOverlay(8_200, 7_700, 6_500))
+        // Skipping the previous song may drop 1.05 s of that: the voice then ends exactly 1.5 s before the vocals.
+        assertEquals(OverlayPlan(3_050, 3_000, talkOver = true, slackMs = 1_050), planOverlay(8_200, 7_700, 6_500))
         // 5.1 s voice, vocals at 64.2 s, 2.5 s of fade: fits the intro alone but still starts over the fade.
-        assertEquals(OverlayPlan(2_550, 2_500, talkOver = true), planOverlay(5_100, 64_200, 2_500))
+        assertEquals(OverlayPlan(2_550, 2_500, talkOver = true, slackMs = 2_500), planOverlay(5_100, 64_200, 2_500))
         // A short voice spends at most half of itself over the fade.
-        assertEquals(OverlayPlan(1_550, 1_500, talkOver = true), planOverlay(3_000, 12_000, 8_000))
+        assertEquals(OverlayPlan(1_550, 1_500, talkOver = true, slackMs = 1_500), planOverlay(3_000, 12_000, 8_000))
         // A long voice and a late vocal need more than 3 s of the fade.
         assertEquals(OverlayPlan(5_050, 5_000, talkOver = true), planOverlay(15_550, 12_000, 6_500))
     }

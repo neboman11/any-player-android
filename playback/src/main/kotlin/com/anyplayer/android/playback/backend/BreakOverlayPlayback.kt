@@ -23,11 +23,24 @@ internal fun overlayVoicePositionMs(
 }
 
 /**
- * Where the break item continues when the main player reaches it from the pre-rolled song: the
- * voice's own position while it talks, else the full head start. Null keeps the item at its start.
+ * How late a voice that is about to start is, given where [overlayVoicePositionMs] puts it: it always
+ * starts at its first word, and this much of its head start is left out instead. Null when it can't
+ * start on the previous song any more because the target's vocals leave no room for the delay; it
+ * then starts with the break item, which is entered as far in as they allow.
  */
-internal fun preRollHandoffMs(overlay: BreakOverlay, voicePositionMs: Long?, breakPositionMs: Long): Long? {
-    val reached = (voicePositionMs ?: overlay.preRollMs).coerceAtMost(overlay.leadMs - 1)
+internal fun lateStartMs(overlay: BreakOverlay, scheduledMs: Long, onBreakItem: Boolean): Long? = when {
+    onBreakItem -> overlay.slackMs.coerceIn(0, overlay.preRollMs)
+    scheduledMs <= 150 -> 0
+    else -> scheduledMs.takeIf { it <= overlay.slackMs }
+}
+
+/**
+ * Where the break item continues when the main player reaches it from the pre-rolled song: the
+ * voice's own position plus its [lateMs] start while it talks, else the full head start. Null keeps
+ * the item at its start.
+ */
+internal fun preRollHandoffMs(overlay: BreakOverlay, voicePositionMs: Long?, breakPositionMs: Long, lateMs: Long = 0): Long? {
+    val reached = (voicePositionMs?.plus(lateMs) ?: overlay.preRollMs).coerceAtMost(overlay.leadMs - 1)
     return reached.takeIf { it - breakPositionMs > 150 }
 }
 

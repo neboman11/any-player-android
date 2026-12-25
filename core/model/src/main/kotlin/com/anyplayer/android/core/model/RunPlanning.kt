@@ -27,7 +27,8 @@ fun backendFor(track: Track): BackendKind {
  * [previousUid] is silence that is skipped: playback moves on to the break item there. With a
  * [preRollMs] head start the voice begins that long before that point (halfway through the song's
  * fade-out), and the break item then picks up where the voice already is. When that song was
- * skipped, the break item plays from its start instead, so the voice still lines up with the target.
+ * skipped, the voice starts with the break item instead, which leaves out up to [slackMs] of its
+ * silence: the target may start that much earlier in the voice without its vocals being talked over.
  *
  * The main player stays at [duckPercent] of the user's volume from the break item until the voice
  * ends, then ramps back up; the pre-rolled fade-out is never ducked. A talk-over voice continues
@@ -44,6 +45,7 @@ data class BreakOverlay(
     val previousUid: Long? = null,
     val preRollMs: Long = 0,
     val trimMs: Long = 0,
+    val slackMs: Long = 0,
 )
 
 /** A DJ break that must play immediately before the entry [beforeUid]. */

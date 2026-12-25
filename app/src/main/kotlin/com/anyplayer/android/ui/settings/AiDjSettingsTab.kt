@@ -48,7 +48,7 @@ internal fun AiDjSettingsTab(viewModel: AiDjSettingsViewModel) {
             steps = TALK_OVER_MIN_SECONDS_RANGE.last - TALK_OVER_MIN_SECONDS_RANGE.first - 1,
             modifier = Modifier.testTag("dj_talk_over_min_seconds"))
         Text("Full breaks instead of short fills: ${state.fullBreakPercent}%")
-        Text("Intros shorter than the minimum only leave time to name the song. This is how often those play a full break instead.",
+        Text("Intros shorter than the minimum only leave time for a quick fact. This is how often those play a full break instead.",
             style = MaterialTheme.typography.bodySmall)
         Slider(value = state.fullBreakPercent.toFloat(), onValueChange = viewModel::editFullBreakPercent,
             onValueChangeFinished = viewModel::commitFullBreakPercent,

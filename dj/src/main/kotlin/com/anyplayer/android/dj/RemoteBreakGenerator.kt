@@ -26,26 +26,37 @@ class RemoteBreakGenerator internal constructor(
 ) {
     private val client = http.newBuilder().readTimeout(5, TimeUnit.MINUTES).callTimeout(6, TimeUnit.MINUTES).build()
     @Serializable private data class BodyPassage(@SerialName("chunk_id") val chunkId: Long, val text: String, val source: String)
+    @Serializable private data class BodySong(val title: String, val artist: String, val passages: List<BodyPassage>)
     @Serializable private data class Body(val title: String, val artist: String, val passages: List<BodyPassage>,
         @SerialName("voice_id") val voiceId: String? = null,
         @SerialName("max_seconds") val maxSeconds: Float? = null,
-        @SerialName("local_time") val localTime: String? = null)
+        @SerialName("local_time") val localTime: String? = null,
+        val previous: BodySong? = null)
 
-    /** [maxSeconds] asks for a short break that fits a song's instrumental opening; callers check the result's length. */
-    suspend fun generate(track: Track, passages: Passages, file: File, maxSeconds: Float? = null): Boolean = try {
-        val wave = fetch(track, passages, maxSeconds)
+    /** The song a full break comments on first; without [passages] the comment only names it. */
+    data class Previous(val track: Track, val passages: Passages?)
+
+    /**
+     * [maxSeconds] asks for a short break that fits a song's instrumental opening; callers check the
+     * result's length. Only a full break uses [previous].
+     */
+    suspend fun generate(track: Track, passages: Passages, file: File, maxSeconds: Float? = null,
+        previous: Previous? = null): Boolean = try {
+        val wave = fetch(track, passages, maxSeconds, previous)
         wave != null && finish(wave, file)
     } catch (e: Throwable) {
         if (e is CancellationException) throw e
         diagnostics.log("DjRemote", "Remote break generation failed", e); false
     }
 
-    private suspend fun fetch(track: Track, passages: Passages, maxSeconds: Float?): ByteArray? = withContext(Dispatchers.IO) {
+    private fun Passages.body() = passages.map { BodyPassage(it.chunkId, it.text, it.source) }
+
+    private suspend fun fetch(track: Track, passages: Passages, maxSeconds: Float?, previous: Previous?): ByteArray? = withContext(Dispatchers.IO) {
         val account = sync.djAccount()
         if (account.base.isBlank()) return@withContext null
-        val body = Json.encodeToString(Body(track.title, track.artist,
-            passages.passages.map { BodyPassage(it.chunkId, it.text, it.source) }, settings.awaitLoaded().selectedVoiceId, maxSeconds,
-            LOCAL_TIME.format(now())))
+        val body = Json.encodeToString(Body(track.title, track.artist, passages.body(), settings.awaitLoaded().selectedVoiceId,
+            maxSeconds, LOCAL_TIME.format(now()),
+            previous?.let { BodySong(it.track.title, it.track.artist, it.passages?.body().orEmpty()) }))
         client.newCall(account.request("v1/dj-breaks").post(body.toRequestBody(JSON)).build()).await().use { response ->
             when (response.code) {
                 200 -> response.body?.bytes()

@@ -47,6 +47,8 @@ class ExoBackend @Inject constructor(
     private var rampJob: Job? = null
     /** The active voice started early, over the fade-out of the song still playing. */
     private var preRolling = false
+    /** How much of the active voice's head start was left out because it started late. */
+    private var lateMs = 0L
     private var endingWatch: Job? = null
     private var endingWatchId: String? = null
 
@@ -131,6 +133,8 @@ class ExoBackend @Inject constructor(
         try {
             val target = run.items[startIndex].key()
             val existing = (0 until p.mediaItemCount).firstOrNull { key(p.getMediaItemAt(it).mediaId) == target }
+            // Skipping to a break starts its voice over; skipping past one drops it.
+            if (target is ItemKey.Break || skipsActiveBreak(p, target)) dropOverlay()
             if (existing != null) {
                 p.seekTo(existing, positionMs)
                 updateTimeline(run, target)
@@ -194,6 +198,29 @@ class ExoBackend @Inject constructor(
         return voice
     }
 
+    /** Whether loading [target] cuts the active break's item short, rather than following its end. */
+    private fun skipsActiveBreak(main: ExoPlayer, target: ItemKey): Boolean {
+        val active = activeOverlay ?: return false
+        val overlay = active.overlay ?: return false
+        return target == ItemKey.Song(overlay.targetUid) && main.currentMediaItem?.mediaId?.let(::key) == active.key() &&
+            main.playbackState != Player.STATE_ENDED && overlay.leadMs - main.currentPosition > 100
+    }
+
+    private fun dropOverlay() {
+        val dropped = activeOverlay ?: return
+        if (!voiceFinished) {
+            note("stopped at ${secs(voicePlayer?.takeIf { it.mediaItemCount > 0 }?.currentPosition)} of " +
+                "${secs(dropped.overlay?.voiceMs)}: skipped")
+        }
+        stopVoice()
+        activeOverlay = null
+        voiceFinished = false
+        preRolling = false
+        lateMs = 0
+        rampStartedAt = null
+        updateVolumeRamp()
+    }
+
     private fun stopVoice() {
         voiceClockJob?.cancel()
         voiceClockJob = null
@@ -213,8 +240,14 @@ class ExoBackend @Inject constructor(
         val upcoming = tiedBreak(main, currentKey)
         val remembered = activeOverlay
         val duration = songDurationMs(main)
-        fun positionOf(item: PlanItem.Break) =
-            overlayVoicePositionMs(item.breakId, checkNotNull(item.overlay), currentKey, main.currentPosition, duration)
+        /** How late [item]'s voice starts: settled once it is active, null when it can't start here. */
+        fun lateOf(item: PlanItem.Break, scheduledMs: Long) =
+            if (item == remembered) lateMs else lateStartMs(checkNotNull(item.overlay), scheduledMs, item == currentBreak)
+        fun positionOf(item: PlanItem.Break): Long? {
+            val scheduled = overlayVoicePositionMs(item.breakId, checkNotNull(item.overlay), currentKey, main.currentPosition, duration)
+                ?: return null
+            return lateOf(item, scheduled)?.let { (scheduled - it).coerceAtLeast(0) }
+        }
         fun preRolls(item: PlanItem.Break) = item.overlay?.let { currentKey is ItemKey.Song &&
             currentKey.uid == it.previousUid && currentKey.uid != it.targetUid } == true
         // A pre-rolled voice only talks while its break is still the next item.
@@ -225,6 +258,7 @@ class ExoBackend @Inject constructor(
             ?: upcoming?.takeIf(::live)
             ?: remembered?.takeIf(::live)
         val position = active?.let(::positionOf)
+        var enterBreakAt: Long? = null
         // Reaching the break item from the fade-out: continue it where the voice already is.
         val handoff = active != null && active == currentBreak && active == remembered && preRolling && !allowRewind
         val nowPreRolling = active != null && preRolls(active)
@@ -238,13 +272,18 @@ class ExoBackend @Inject constructor(
                 stopVoice()
             }
             rampStartedAt = null
+            lateMs = active?.let { item ->
+                overlayVoicePositionMs(item.breakId, checkNotNull(item.overlay), currentKey, main.currentPosition, duration)
+                    ?.let { lateOf(item, it) }
+            } ?: 0
             activeOverlay = active
             voiceFinished = false
+            if (active != null && active == currentBreak && lateMs > main.currentPosition) enterBreakAt = lateMs
             active?.overlay?.let { overlay ->
                 note(when {
-                    nowPreRolling -> "started ${secs(overlay.preRollMs - (position ?: 0))} before the previous song's music ends"
+                    nowPreRolling -> "started ${secs(overlay.preRollMs - lateMs)} before the previous song's music ends"
                     active == currentBreak && overlay.preRollMs > 0 && main.currentPosition < 150 ->
-                        "started with its break; the ${secs(overlay.preRollMs)} head start was missed, so the next song waits for it"
+                        "started with its break; the next song follows ${secs(overlay.leadMs - lateMs)} later"
                     else -> "started at ${secs(position)} of ${secs(overlay.voiceMs)}"
                 })
             }
@@ -254,11 +293,16 @@ class ExoBackend @Inject constructor(
             updateVolumeRamp()
         }
         watchEnding(main, upcoming)
+        enterBreakAt?.let {
+            // The discontinuity syncs again, now with this voice active.
+            main.seekTo(it)
+            return
+        }
         if (handoff && active != null) {
             val overlay = checkNotNull(active.overlay)
             val voicePosition = voicePlayer?.takeIf { !voiceFinished && it.currentMediaItem?.mediaId == overlay.voiceUri }
                 ?.currentPosition
-            preRollHandoffMs(overlay, voicePosition, main.currentPosition)?.let {
+            preRollHandoffMs(overlay, voicePosition, main.currentPosition, lateMs)?.let {
                 main.seekTo(it)
                 return
             }
@@ -356,7 +400,8 @@ class ExoBackend @Inject constructor(
         val at = when {
             activeOverlay != upcoming -> 0L
             voiceFinished -> overlay.leadMs
-            else -> voicePlayer?.takeIf { it.currentMediaItem?.mediaId == overlay.voiceUri }?.currentPosition ?: overlay.preRollMs
+            else -> voicePlayer?.takeIf { it.currentMediaItem?.mediaId == overlay.voiceUri }?.currentPosition?.plus(lateMs)
+                ?: overlay.preRollMs
         }.coerceIn(0, overlay.leadMs - 1)
         note("skipped ${secs(skippedMs)} of silence at the end of the previous song")
         main.seekTo(nextIndex, at)
@@ -375,7 +420,8 @@ class ExoBackend @Inject constructor(
         var waitingSince: Long? = null
         while (true) {
             val currentKey = main.currentMediaItem?.mediaId?.let(::key)
-            val target = overlayVoicePositionMs(breakId, overlay, currentKey, main.currentPosition, songDurationMs(main)) ?: break
+            val target = overlayVoicePositionMs(breakId, overlay, currentKey, main.currentPosition, songDurationMs(main))
+                ?.let { (it - lateMs).coerceAtLeast(0) } ?: break
             if (target >= overlay.voiceMs) {
                 finishOverlay("finished")
                 return
@@ -473,6 +519,7 @@ class ExoBackend @Inject constructor(
             activeOverlay = null
             voiceFinished = false
             preRolling = false
+            lateMs = 0
             endingWatch?.cancel()
             endingWatch = null
             stopVoice()

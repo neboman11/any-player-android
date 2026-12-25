@@ -59,6 +59,19 @@ class BreakOverlayPlaybackTest {
         assertEquals(3_049L, preRollHandoffMs(preRolled, voicePositionMs = 3_400, breakPositionMs = 0))
     }
 
+    @Test fun aLateVoiceDropsHeadStartOnlyAsFarAsTheVocalsAllow() {
+        val slack = preRolled.copy(slackMs = 2_000)
+        assertEquals(0L, lateStartMs(slack, scheduledMs = 20, onBreakItem = false))
+        assertEquals(1_200L, lateStartMs(slack, scheduledMs = 1_200, onBreakItem = false))
+        // Too late to start over the previous song: wait for the break item, entered 2 s in.
+        assertNull(lateStartMs(slack, scheduledMs = 2_500, onBreakItem = false))
+        assertEquals(2_000L, lateStartMs(slack, scheduledMs = 0, onBreakItem = true))
+        // A full break has no slack: the song waits for the whole voice.
+        assertEquals(0L, lateStartMs(preRolled, scheduledMs = 0, onBreakItem = true))
+        // The break item picks a late voice up where the head start would be.
+        assertEquals(2_990L, preRollHandoffMs(slack, voicePositionMs = 1_790, breakPositionMs = 0, lateMs = 1_200))
+    }
+
     @Test fun onlyExplicitSeeksCanRewindVoicePastTheDriftTolerance() {
         assertFalse(shouldSeekOverlayVoice(targetMs = 4_000, voiceMs = 4_500, allowRewind = false))
         assertTrue(shouldSeekOverlayVoice(targetMs = 4_000, voiceMs = 4_500, allowRewind = true))
