@@ -255,9 +255,13 @@ class DefaultSyncEngine internal constructor(
      * Startup and realtime pulls merge against the last state this device exchanged with the server: local
      * playback changed while the server was unreachable, or before sync started (e.g. under Android Auto),
      * is pushed instead of being rewound to a server copy no other client changed. Live local playback is
-     * never replaced by the startup pull. Explicit pulls and conflict resolution always apply the server.
+     * never replaced by the startup pull, nor by a [reconnect] pull that holds the same song and queue: its
+     * position is only where the song was when it was last stored. Explicit pulls and conflict resolution
+     * always apply the server.
      */
-    private suspend fun reconcileAppState(data: JsonObject, preferences: SyncPreferences, preserveEmpty: Boolean, merge: Boolean, startup: Boolean) {
+    private suspend fun reconcileAppState(
+        data: JsonObject, preferences: SyncPreferences, preserveEmpty: Boolean, merge: Boolean, startup: Boolean, reconnect: Boolean,
+    ) {
         val target = syncBaseTarget(preferences)
         if (merge) {
             val agreed = base.get(SyncBase.APP_STATE, target)
@@ -265,6 +269,10 @@ class DefaultSyncEngine internal constructor(
             val localNewer = agreed != null && remoteSignature(data) == agreed.remote && local != agreed.local
             if ((startup && engine.player.value.playRequested) || localNewer) {
                 if (local != agreed?.local) pushAppState(preferences)
+                return
+            }
+            if (reconnect && engine.player.value.playRequested && remoteSignature(data) == local) {
+                base.set(SyncBase.APP_STATE, target, local)
                 return
             }
         }
@@ -318,6 +326,7 @@ class DefaultSyncEngine internal constructor(
         realtime: Boolean = false,
         merge: Boolean = false,
         startup: Boolean = false,
+        reconnect: Boolean = false,
     ): Boolean {
         val target = syncBaseTarget(preferences)
         if (!appStateOnly && !legacyBasesChecked) {
@@ -358,7 +367,7 @@ class DefaultSyncEngine internal constructor(
             }
         }
         if (preferences.syncAppState && applyPlayback) {
-            (snapshot["app_state"] as? JsonObject)?.let { reconcileAppState(it, preferences, preserveEmpty, merge, startup) }
+            (snapshot["app_state"] as? JsonObject)?.let { reconcileAppState(it, preferences, preserveEmpty, merge, startup, reconnect) }
         }
         var applied = true
         if (!appStateOnly && (preferences.syncPlaylists || preferences.syncProviderConfiguration)) {
@@ -702,8 +711,11 @@ class DefaultSyncEngine internal constructor(
                                     // still connecting) is newer than the server's copy: store it before the pull can rewind it.
                                     val current = realtimePreferences() ?: preferences
                                     if (current.syncAppState && revisions.get() != pushedRevision.get() && canPush()) pushAppState(current)
+                                    val revision = revisions.get()
                                     val snapshot = client.snapshot(preferences) ?: throw java.io.IOException("Sync server unavailable.")
-                                    applySnapshot(snapshot, realtimePreferences() ?: preferences, confirm = false, merge = true)
+                                    // Changes made while the snapshot loads are newer than it; their own push follows.
+                                    applySnapshot(snapshot, realtimePreferences() ?: preferences, confirm = false,
+                                        applyPlayback = revision == revisions.get(), merge = true, reconnect = true)
                                 }
                             }
                             synchronized(transportLock) {

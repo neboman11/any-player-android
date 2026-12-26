@@ -765,6 +765,29 @@ class DefaultSyncEngineTest {
         assertEquals(song.id, stored.get()["current_track"]!!.jsonObject.string("id"))
     }
 
+    @Test fun `realtime open never seeks live playback back to the position it last pushed`() = runTest {
+        val f = Fixture(this, online = true)
+        val stored = java.util.concurrent.atomic.AtomicReference(JsonObject(emptyMap()))
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse = when {
+                request.path == "/v1/ws" -> MockResponse().withWebSocketUpgrade(object : WebSocketListener() {})
+                request.path == "/v1/state/app-state" && request.method == "PUT" -> {
+                    // The song plays on for 20 s while the server takes its time over the write.
+                    stored.set(JsonObject(json(request.body.readUtf8())["data"]!!.jsonObject + ("position" to JsonPrimitive(3_000))))
+                    f.engine.player.value = f.engine.player.value.copy(anchorPositionMs = 23_000)
+                    MockResponse().setBody("{}")
+                }
+                else -> MockResponse().setBody(buildJsonObject { put("version", 1); put("app_state", stored.get()) }.toString())
+            }
+        }
+        f.engine.setQueue(listOf(song), origin = ChangeOrigin.RESTORE)
+        f.engine.player.value = f.engine.player.value.copy(status = PlaybackStateType.PLAYING, playRequested = true)
+        f.sync.start()
+        f.sync.state.first { it.realtimeConnected }
+        assertEquals(song.id, stored.get()["current_track"]!!.jsonObject.string("id"))
+        assertEquals("seeked back while playing: ${f.engine.calls}", 23_000L, f.engine.positionMs())
+    }
+
     @Test fun `remote conflict resolution confirms playlist overwrite`() = runTest {
         val f = Fixture(this, preferences().copy(syncPlaylists = true))
         f.editLocalPlaylists("Local")
