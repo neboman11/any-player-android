@@ -528,6 +528,52 @@ class PlaybackIntegrationTest {
         assertTrue("samples: early $early, head start $preRolled, target $onTarget", early >= 8 && preRolled >= 8 && onTarget >= 20)
     }
 
+    /** The voice becomes playable about 1 s after its head start begins; none of its words may be skipped to catch up. */
+    private suspend fun lateVoiceIsHeardFromItsFirstWord(slackMs: Long, id: String) {
+        val songs = songs(3, 8_000)
+        server.route("GET", "/audio/$id-voice.wav") { MockResponse().setHeadersDelay(6, TimeUnit.SECONDS)
+            .setHeader("Content-Type", "audio/wav").setBody(okio.Buffer().write(Audio.silentWav(8_000))) }
+        queue(songs)
+        val (previous, target) = engine.queue.value.entries.let { it[0].uid to it[1].uid }
+        val lead = java.io.File(Device.context.filesDir, "$id-lead.wav").apply { writeBytes(Audio.silentWav(3_050)) }.toURI().toString()
+        val overlay = BreakOverlay(target, server.url("/audio/$id-voice.wav"), 8_000, 3_050, 30, previous, 3_000, slackMs = slackMs)
+        engine.setPendingBreak(PendingBreak(target, id, lead, overlay))
+        val car = connect()
+        onMain { car.play() }
+        playing(songs[0])
+        var last = 0L
+        var lastAt = android.os.SystemClock.elapsedRealtime()
+        var heard = 0
+        val trace = StringBuilder()
+        val deadline = lastAt + 25_000
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+            val (track, song, voice) = onMain {
+                Triple(engine.queue.value.current?.track, engine.positionMs(), exo.overlayVoicePositionMs.takeIf { exo.overlayVoiceAudible })
+            }
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (voice != null) {
+                trace.append("${track?.title}@$song voice $voice\n")
+                assertTrue("voice jumped from $last to $voice ms in ${now - lastAt} ms:\n$trace", voice - last <= now - lastAt + 250)
+                if (track == songs[1] && slackMs > 0) {
+                    assertTrue("target waited for the late voice:\n$trace", voice <= song + 3_050 - 700)
+                }
+                if (voice > last) heard++
+                last = voice
+            } else if (last >= 7_500) break
+            lastAt = now
+            Thread.sleep(50)
+        }
+        assertTrue("voice was heard $heard times and ended at $last ms of 8000:\n$trace", heard >= 50 && last >= 7_500)
+    }
+
+    @Test fun aVoiceThatStartsLateKeepsItsFirstWordsWhenTheIntroHasRoom() = runBlocking {
+        lateVoiceIsHeardFromItsFirstWord(slackMs = 3_000, "late-slack")
+    }
+
+    @Test fun aVoiceThatStartsLateKeepsItsFirstWordsEvenWithoutRoom() = runBlocking {
+        lateVoiceIsHeardFromItsFirstWord(slackMs = 0, "late-tight")
+    }
+
     /** Skips the first song [skipAtMs] in, with an 8 s voice due over its last 3 s; returns the song's delay and the voice's first position. */
     private suspend fun skipIntoTalkOver(skipAtMs: Long, id: String): Pair<Long, Long> {
         val songs = songs(3, 12_000)

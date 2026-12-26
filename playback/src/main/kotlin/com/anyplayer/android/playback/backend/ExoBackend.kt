@@ -55,6 +55,8 @@ class ExoBackend @Inject constructor(
     /** Position of the talk-over voice while it speaks; read on the main thread. */
     @VisibleForTesting val overlayVoicePositionMs: Long?
         get() = voicePlayer?.takeIf { activeOverlay != null && !voiceFinished && it.mediaItemCount > 0 }?.currentPosition
+    /** Whether that voice is really producing audio, rather than still starting up. */
+    @VisibleForTesting val overlayVoiceAudible: Boolean get() = overlayVoicePositionMs != null && voicePlayer?.isPlaying == true
     /** The main player's volume, including any ducking; read on the main thread. */
     @VisibleForTesting val mainVolume: Float? get() = player?.volume
 
@@ -309,7 +311,7 @@ class ExoBackend @Inject constructor(
         }
         if (active != null && position != null && !voiceFinished) {
             val overlay = checkNotNull(active.overlay)
-            if (position >= overlay.voiceMs) {
+            if (position >= overlay.voiceMs + if (active == remembered) VOICE_OVERRUN_MS else 0) {
                 finishOverlay("finished")
                 return
             }
@@ -318,7 +320,7 @@ class ExoBackend @Inject constructor(
                 finishOverlay("the voice could not play")
                 return
             }
-            if (allowRewind && shouldSeekOverlayVoice(position, voice.currentPosition, allowRewind = true)) voice.seekTo(position)
+            if (allowRewind && voiceDrifted(position, voice.currentPosition)) voice.seekTo(position)
             if (!main.playWhenReady) {
                 voice.playWhenReady = false
                 voiceClockJob?.cancel()
@@ -411,30 +413,51 @@ class ExoBackend @Inject constructor(
      * Keeps the voice on the main player's clock across the pre-rolled fade-out, the break item and the
      * target song. The voice talks only while that clock moves: EXO stays READY with a frozen clock at
      * the end of the break item while a slow song loads, and a voice running through that wait would
-     * talk over silence and then run ahead of the intro it was timed to. Also enforces the cutoff if the
-     * voice itself stalls.
+     * talk over silence and then run ahead of the intro it was timed to. A voice that starts late is
+     * never jumped ahead to catch up, which would drop words and restart its slow start: see [catchUp].
      */
     private suspend fun followSongClock(main: ExoPlayer, voice: ExoPlayer, breakId: String, overlay: BreakOverlay) {
         var last = -1L
         var lastKey: ItemKey? = null
         var waitingSince: Long? = null
+        var dueSince: Long? = null
+        var heldMs = 0L
         while (true) {
             val currentKey = main.currentMediaItem?.mediaId?.let(::key)
-            val target = overlayVoicePositionMs(breakId, overlay, currentKey, main.currentPosition, songDurationMs(main))
-                ?.let { (it - lateMs).coerceAtLeast(0) } ?: break
-            if (target >= overlay.voiceMs) {
+            val scheduled = overlayVoicePositionMs(breakId, overlay, currentKey, main.currentPosition, songDurationMs(main)) ?: break
+            val target = (scheduled - lateMs).coerceAtLeast(0)
+            if (target >= overlay.voiceMs + VOICE_OVERRUN_MS) {
                 finishOverlay("finished")
                 return
             }
             // A new item's clock restarts, so it counts as moving until the next tick.
-            val running = main.isPlaying && (target > last || currentKey != lastKey)
-            last = target
+            val running = main.isPlaying && (scheduled > last || currentKey != lastKey)
+            last = scheduled
             lastKey = currentKey
-            if (running && shouldSeekOverlayVoice(target, voice.currentPosition, allowRewind = !voice.isPlaying)) {
-                voice.seekTo(target)
-            }
             voice.playWhenReady = running
             val now = SystemClock.elapsedRealtime()
+            val at = voice.currentPosition
+            if (running && !voice.isPlaying && at - target > VOICE_DRIFT_MS) {
+                voice.seekTo(target)
+            } else if (running) {
+                val catchUp = catchUp(overlay, currentKey, target - at, lateMs, mayHold = heldMs < MAX_VOICE_HOLD_MS)
+                lateMs += catchUp.absorbMs
+                if (catchUp.holdMs > 0) {
+                    heldMs += catchUp.holdMs
+                    last = -1
+                    main.seekTo((main.currentPosition - catchUp.holdMs).coerceAtLeast(0))
+                }
+                if (catchUp.skipVoice) {
+                    note("skipped ahead from ${secs(at)} to ${secs(target)}: it was too late for the vocals")
+                    voice.seekTo(target)
+                }
+            }
+            if (voice.isPlaying) {
+                dueSince?.let { if (now - it > VOICE_DRIFT_MS) note("audio began ${secs(now - it)} late, at ${secs(at)}") }
+                dueSince = Long.MAX_VALUE
+            } else if (running && dueSince == null) {
+                dueSince = now
+            }
             if (running) {
                 waitingSince?.let { if (now - it >= 300) note("waited ${secs(now - it)} at ${secs(target)} for the song to play") }
                 waitingSince = null

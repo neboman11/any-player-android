@@ -72,11 +72,25 @@ class BreakOverlayPlaybackTest {
         assertEquals(2_990L, preRollHandoffMs(slack, voicePositionMs = 1_790, breakPositionMs = 0, lateMs = 1_200))
     }
 
-    @Test fun onlyExplicitSeeksCanRewindVoicePastTheDriftTolerance() {
-        assertFalse(shouldSeekOverlayVoice(targetMs = 4_000, voiceMs = 4_500, allowRewind = false))
-        assertTrue(shouldSeekOverlayVoice(targetMs = 4_000, voiceMs = 4_500, allowRewind = true))
-        assertFalse(shouldSeekOverlayVoice(targetMs = 4_000, voiceMs = 3_900, allowRewind = true))
-        assertTrue(shouldSeekOverlayVoice(targetMs = 4_000, voiceMs = 3_700, allowRewind = false))
+    @Test fun seeksMoveTheVoiceOnlyPastTheDriftTolerance() {
+        assertTrue(voiceDrifted(targetMs = 4_000, voiceMs = 4_500))
+        assertFalse(voiceDrifted(targetMs = 4_000, voiceMs = 3_900))
+        assertTrue(voiceDrifted(targetMs = 4_000, voiceMs = 3_700))
+    }
+
+    @Test fun aLaggingVoiceMovesItsScheduleInsteadOfLosingWords() {
+        val slack = preRolled.copy(slackMs = 1_000)
+        fun on(key: ItemKey, lagMs: Long, lateMs: Long = 0, mayHold: Boolean = true) = catchUp(slack, key, lagMs, lateMs, mayHold)
+        assertEquals(CatchUp(), on(ItemKey.Song(7), 150))
+        // Room before the vocals: it just ends later. Without room, the break item picks it up where it is.
+        assertEquals(CatchUp(absorbMs = 600), on(ItemKey.Song(7), 600))
+        assertEquals(CatchUp(absorbMs = 200), on(ItemKey.Song(7), 900, lateMs = 800))
+        // On the break item the silence waits for what the slack can't take, but not forever.
+        assertEquals(CatchUp(absorbMs = 200, holdMs = 700), on(ItemKey.Break("break"), 900, lateMs = 800))
+        assertEquals(CatchUp(absorbMs = 200), on(ItemKey.Break("break"), 900, lateMs = 800, mayHold = false))
+        // Over the intro up to 1 s fits the margin before the vocals; more would talk over them.
+        assertEquals(CatchUp(), on(ItemKey.Song(42), 1_000))
+        assertEquals(CatchUp(skipVoice = true), on(ItemKey.Song(42), 1_001))
     }
 
     @Test fun mainVolumeDucksRelativeToUserVolumeThenRampsLinearly() {
