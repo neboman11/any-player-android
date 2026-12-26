@@ -22,6 +22,8 @@ sealed interface BackendEvent {
     /** The last item of the run (or the stop point set by [PlaybackBackend.updateUpcoming]) finished. */
     data class RunEnded(override val loadId: Long) : BackendEvent
     data class Error(override val loadId: Long, val key: ItemKey?, val message: String) : BackendEvent
+    /** A diagnostic note about a break's voice; delivered whatever the current load. */
+    data class BreakVoice(override val loadId: Long, val note: String) : BackendEvent
 }
 
 /**

@@ -53,6 +53,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.testTag
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -62,6 +63,7 @@ import com.anyplayer.android.core.model.PlaybackStateType
 import com.anyplayer.android.core.model.RepeatMode
 import com.anyplayer.android.dj.PreparationStatus
 import com.anyplayer.android.ui.components.Artwork
+import com.anyplayer.android.ui.components.LabelBadge
 import com.anyplayer.android.ui.components.Pill
 import com.anyplayer.android.ui.components.ScreenPadding
 import com.anyplayer.android.ui.components.SectionTitle
@@ -82,6 +84,8 @@ class NowPlayingActions(
     val onToggleShuffle: () -> Unit,
     val onRepeat: (RepeatMode) -> Unit,
     val onPlayEntry: (Long) -> Unit,
+    val onToggleCleanIntro: (CleanIntroUi) -> Unit,
+    val onEditVocalStart: (CleanIntroUi) -> Unit,
 )
 
 @Composable
@@ -98,9 +102,16 @@ fun NowPlayingRoute(viewModel: NowPlayingViewModel = hiltViewModel()) {
             onToggleShuffle = viewModel::toggleShuffle,
             onRepeat = viewModel::setRepeat,
             onPlayEntry = viewModel::playEntry,
+            onToggleCleanIntro = viewModel::toggleCleanIntro,
+            onEditVocalStart = viewModel::openVocalStart,
         )
     }
     NowPlayingScreen(state, actions)
+    val vocalStart by viewModel.vocalStart.collectAsStateWithLifecycle()
+    vocalStart?.let { ui ->
+        VocalStartDialog(ui, onSave = viewModel::saveVocalStart, onClear = viewModel::clearVocalStart,
+            onDismiss = viewModel::closeVocalStart)
+    }
 }
 
 @Composable
@@ -152,7 +163,7 @@ fun NowPlayingScreen(state: NowPlayingUi, actions: NowPlayingActions) {
         }
         item(key = "volume", contentType = "volume") { VolumeRow(state.volume, actions.onVolume) }
         item(key = "modes", contentType = "modes") {
-            ModeChips(state.shuffle, state.repeat, actions.onToggleShuffle, actions.onRepeat)
+            ModeChips(state, actions)
         }
         queueItems(state.queue, actions.onPlayEntry)
     }
@@ -297,23 +308,18 @@ private fun VolumeRow(volume: Int, onVolume: (Int) -> Unit) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ModeChips(
-    shuffle: Boolean,
-    repeat: RepeatMode,
-    onToggleShuffle: () -> Unit,
-    onRepeat: (RepeatMode) -> Unit,
-) {
+private fun ModeChips(state: NowPlayingUi, actions: NowPlayingActions) {
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
         FilterChip(
-            selected = shuffle,
-            onClick = onToggleShuffle,
+            selected = state.shuffle,
+            onClick = actions.onToggleShuffle,
             label = { Text("Shuffle") },
             leadingIcon = { Icon(Icons.Filled.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp)) },
         )
         RepeatMode.entries.forEach { mode ->
             FilterChip(
-                selected = repeat == mode,
-                onClick = { onRepeat(mode) },
+                selected = state.repeat == mode,
+                onClick = { actions.onRepeat(mode) },
                 label = { Text(mode.name.lowercase().replaceFirstChar { it.uppercase() }) },
                 leadingIcon = when (mode) {
                     RepeatMode.OFF -> null
@@ -324,6 +330,20 @@ private fun ModeChips(
                         { Icon(Icons.Filled.Repeat, contentDescription = null, modifier = Modifier.size(18.dp)) }
                     }
                 },
+            )
+        }
+        state.cleanIntro?.let { intro ->
+            FilterChip(
+                selected = intro.excluded,
+                onClick = { actions.onToggleCleanIntro(intro) },
+                label = { Text("Clean Intro") },
+                modifier = Modifier.testTag("now_playing_clean_intro"),
+            )
+            FilterChip(
+                selected = intro.manualOnsetMs != null,
+                onClick = { actions.onEditVocalStart(intro) },
+                label = { Text(intro.manualOnsetMs?.let { "Vocals ${formatVocalStart(it)}" } ?: "Vocal Start") },
+                modifier = Modifier.testTag("now_playing_vocal_start"),
             )
         }
     }
@@ -351,6 +371,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.queueItems(queue: Que
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QueueRow(row: QueueRowUi, subdued: Boolean, onPlayEntry: (Long) -> Unit) {
     val background = when (row.djStatus) {
@@ -390,6 +411,15 @@ private fun QueueRow(row: QueueRowUi, subdued: Boolean, onPlayEntry: (Long) -> U
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (row.labels.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(top = 4.dp),
+                ) {
+                    row.labels.forEach { LabelBadge(it) }
+                }
+            }
         }
         Column(horizontalAlignment = Alignment.End) {
             Text(row.durationText, style = MaterialTheme.typography.labelMedium)

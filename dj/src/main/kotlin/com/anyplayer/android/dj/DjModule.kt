@@ -1,8 +1,10 @@
 package com.anyplayer.android.dj
 
 import android.content.Context
+import com.anyplayer.android.data.auth.ConnectionStore
 import com.anyplayer.android.data.settings.DjSettingsStore
 import com.anyplayer.android.data.settings.SyncSettingsStore
+import com.anyplayer.android.playback.backend.StreamHeaders
 import dagger.Binds
 import dagger.Module
 import dagger.Provides
@@ -28,5 +30,8 @@ abstract class DjModule {
         )
         @Provides @Singleton fun remote(http: OkHttpClient, sync: SyncSettingsStore, settings: DjSettingsStore,
             diagnostics: DjDiagnostics) = RemoteBreakGenerator(http, sync, settings, diagnostics)
+        @Provides @Singleton fun introRepository(http: OkHttpClient, sync: SyncSettingsStore,
+            connections: ConnectionStore, streamHeaders: StreamHeaders, diagnostics: DjDiagnostics) =
+            IntroRepository(http, sync, connections, streamHeaders, diagnostics)
     }
 }

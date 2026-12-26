@@ -41,6 +41,8 @@ sealed interface EngineEvent {
     data class BreakEnded(val breakId: String) : EngineEvent
     /** Pending break discarded (target passed/skipped, queue replaced); the owner deletes its file. */
     data class BreakDropped(val breakId: String) : EngineEvent
+    /** What a break's voice did (started, finished, stopped early and why), for the AI DJ log. */
+    data class BreakVoice(val note: String) : EngineEvent
     data object QueueReplaced : EngineEvent
 }
 

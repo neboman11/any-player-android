@@ -97,7 +97,16 @@ class PlainPlayerSettingsStore @Inject constructor(@ApplicationContext context: 
             runCatching { RepeatMode.valueOf(prefs.getString("repeat", "OFF")!!) }.getOrDefault(RepeatMode.OFF),
             prefs.getInt("volume", 100), prefs.getLong("positionMs", 0),
             prefs.getBoolean("normalizationEnabled", false), prefs.getBoolean("normalizationStrict", false),
-            prefs.getBoolean("aiDjEnabled", false), prefs.getBoolean("showDjEntriesInQueue", false))
+            prefs.getBoolean("aiDjEnabled", false), prefs.getBoolean("showDjEntriesInQueue", false),
+            prefs.getBoolean("spreadArtistsInShuffle", false),
+            djBlendIntros = prefs.getBoolean("djBlendIntros", true),
+            djTalkOverFades = prefs.getBoolean("djTalkOverFades", true),
+            djTalkOverSongVolume = prefs.getInt("djTalkOverSongVolume", DEFAULT_TALK_OVER_SONG_VOLUME)
+                .coerceIn(TALK_OVER_SONG_VOLUME_RANGE),
+            djTalkOverMinSeconds = prefs.getInt("djTalkOverMinSeconds", DEFAULT_TALK_OVER_MIN_SECONDS)
+                .coerceIn(TALK_OVER_MIN_SECONDS_RANGE),
+            djFullBreakPercent = prefs.getInt("djFullBreakPercent", DEFAULT_FULL_BREAK_PERCENT)
+                .coerceIn(FULL_BREAK_PERCENT_RANGE))
         synchronized(lock) {
             state.value = pending.fold(value) { current, transform -> transform(current) }
             pending.clear()
@@ -114,7 +123,13 @@ class PlainPlayerSettingsStore @Inject constructor(@ApplicationContext context: 
                     .putBoolean("normalizationEnabled", value.normalizationEnabled)
                     .putBoolean("normalizationStrict", value.normalizationStrict)
                     .putBoolean("aiDjEnabled", value.aiDjEnabled)
-                    .putBoolean("showDjEntriesInQueue", value.showDjEntriesInQueue).apply()
+                    .putBoolean("showDjEntriesInQueue", value.showDjEntriesInQueue)
+                    .putBoolean("spreadArtistsInShuffle", value.spreadArtistsInShuffle)
+                    .putBoolean("djBlendIntros", value.djBlendIntros)
+                    .putBoolean("djTalkOverFades", value.djTalkOverFades)
+                    .putInt("djTalkOverSongVolume", value.djTalkOverSongVolume)
+                    .putInt("djTalkOverMinSeconds", value.djTalkOverMinSeconds)
+                    .putInt("djFullBreakPercent", value.djFullBreakPercent).apply()
             }
         }
     }

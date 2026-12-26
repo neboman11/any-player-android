@@ -35,6 +35,8 @@ internal fun GeneralSettingsTab(viewModel: GeneralSettingsViewModel) {
     Text("Playback", style = MaterialTheme.typography.titleMedium)
     FilterChip(state.normalization, { viewModel.setNormalization(!state.normalization) }, label = { Text("Normalize Audio Across Providers") })
     FilterChip(false, {}, enabled = false, label = { Text("Strict Normalization (Unavailable)") })
+    FilterChip(state.spreadArtists, { viewModel.setSpreadArtists(!state.spreadArtists) },
+        label = { Text("Shuffle: Avoid Same Artist Back-to-Back") })
     HorizontalDivider()
     Text("Data", style = MaterialTheme.typography.titleMedium)
     DataWorkflows(viewModel, state.transferBusy)

@@ -1,5 +1,7 @@
 package com.anyplayer.android.dj
 
+import java.io.File
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.roundToInt
@@ -81,6 +83,17 @@ internal object Wav {
             .put("data".toByteArray(Charsets.US_ASCII)).putInt(data)
         for (sample in samples) buffer.putShort((sample * 32768f).roundToInt().coerceIn(-32768, 32767).toShort())
         return buffer.array()
+    }
+
+    /** Duration of our PCM16 output, rounded up to preserve the vocal safety margin. */
+    fun durationMs(file: File): Long = RandomAccessFile(file, "r").use { input ->
+        val bytes = ByteArray(44).also(input::readFully)
+        val header = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        require(tag(header, 0) == "RIFF" && tag(header, 8) == "WAVE" && tag(header, 36) == "data")
+        val bytesPerSecond = header.getInt(28)
+        val dataBytes = header.getInt(40)
+        require(bytesPerSecond > 0 && dataBytes >= 0 && dataBytes <= input.length() - bytes.size)
+        (dataBytes * 1000L + bytesPerSecond - 1) / bytesPerSecond
     }
 
     private fun tag(buffer: ByteBuffer, at: Int) =

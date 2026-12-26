@@ -9,6 +9,10 @@ inputs:
     description: Spotify client id baked into the build; a placeholder is used when empty.
     required: false
     default: ""
+  gradle-cache:
+    description: Restore and save setup-java's Gradle cache; off for jobs that restore their own.
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -18,7 +22,7 @@ runs:
       with:
         distribution: temurin
         java-version: ${{ inputs.java-version }}
-        cache: gradle
+        cache: ${{ inputs.gradle-cache == 'true' && 'gradle' || '' }}
 
     - name: Verify Java toolchain
       shell: bash

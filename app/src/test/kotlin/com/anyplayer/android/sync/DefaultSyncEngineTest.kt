@@ -733,6 +733,61 @@ class DefaultSyncEngineTest {
         assertEquals(4, server.requestCount)
     }
 
+    @Test fun `realtime open stores playback started while sync was connecting instead of rewinding it`() = runTest {
+        val f = Fixture(this, online = true)
+        val releaseStartup = java.util.concurrent.CountDownLatch(1)
+        val socketReady = CompletableDeferred<WebSocket>()
+        val stored = java.util.concurrent.atomic.AtomicReference(JsonObject(emptyMap()))
+        val snapshots = java.util.concurrent.atomic.AtomicInteger()
+        // A server holding whatever app state was last stored, like the real one.
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse = when {
+                request.path == "/v1/ws" -> MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) { socketReady.complete(webSocket) }
+                })
+                request.path == "/v1/state/app-state" && request.method == "PUT" -> {
+                    stored.set(json(request.body.readUtf8())["data"]!!.jsonObject)
+                    MockResponse().setBody("{}")
+                }
+                else -> {
+                    if (snapshots.getAndIncrement() == 0) releaseStartup.await(5, TimeUnit.SECONDS)
+                    MockResponse().setBody(buildJsonObject { put("version", 1); put("app_state", stored.get()) }.toString())
+                }
+            }
+        }
+        f.sync.start(); runCurrent()
+        // The car starts playback while the startup pull is still in flight, before any push is possible.
+        f.engine.setQueue(listOf(song)); f.engine.play(ChangeOrigin.USER); runCurrent()
+        releaseStartup.countDown()
+        socketReady.await()
+        f.sync.state.first { it.realtimeConnected }
+        assertEquals(song, f.engine.queue.value.current?.track)
+        assertEquals(song.id, stored.get()["current_track"]!!.jsonObject.string("id"))
+    }
+
+    @Test fun `realtime open never seeks live playback back to the position it last pushed`() = runTest {
+        val f = Fixture(this, online = true)
+        val stored = java.util.concurrent.atomic.AtomicReference(JsonObject(emptyMap()))
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse = when {
+                request.path == "/v1/ws" -> MockResponse().withWebSocketUpgrade(object : WebSocketListener() {})
+                request.path == "/v1/state/app-state" && request.method == "PUT" -> {
+                    // The song plays on for 20 s while the server takes its time over the write.
+                    stored.set(JsonObject(json(request.body.readUtf8())["data"]!!.jsonObject + ("position" to JsonPrimitive(3_000))))
+                    f.engine.player.value = f.engine.player.value.copy(anchorPositionMs = 23_000)
+                    MockResponse().setBody("{}")
+                }
+                else -> MockResponse().setBody(buildJsonObject { put("version", 1); put("app_state", stored.get()) }.toString())
+            }
+        }
+        f.engine.setQueue(listOf(song), origin = ChangeOrigin.RESTORE)
+        f.engine.player.value = f.engine.player.value.copy(status = PlaybackStateType.PLAYING, playRequested = true)
+        f.sync.start()
+        f.sync.state.first { it.realtimeConnected }
+        assertEquals(song.id, stored.get()["current_track"]!!.jsonObject.string("id"))
+        assertEquals("seeked back while playing: ${f.engine.calls}", 23_000L, f.engine.positionMs())
+    }
+
     @Test fun `remote conflict resolution confirms playlist overwrite`() = runTest {
         val f = Fixture(this, preferences().copy(syncPlaylists = true))
         f.editLocalPlaylists("Local")
