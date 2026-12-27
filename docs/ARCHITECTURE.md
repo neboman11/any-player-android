@@ -130,7 +130,7 @@ The engine additionally enforces advance-only delivery (§8.2).
 
 ### 5.1 Room `any_player.db`
 
-`AppDatabase` is version 3 with exported schemas in `core/data/schemas`.
+`AppDatabase` is version 4 with exported schemas in `core/data/schemas`.
 `MIGRATION_1_2` retains the legacy distinct-playlist changes. `MIGRATION_2_3` only adds:
 - `queue_entries(uid INTEGER PK, seq INTEGER, trackJson TEXT)`.
 - `queue_meta(id=0 PK, orderUids TEXT, cursorUid INTEGER, contentVersion INTEGER)`;
@@ -139,6 +139,9 @@ The engine additionally enforces advance-only delivery (§8.2).
 - `cached_tracks(ownerKey,position,trackJson)` and
   `cached_track_owners(ownerKey,updatedAtMs,trackCount)`, using provider `p:<source>:<id>`
   and union `u:<id>` owners.
+
+`MIGRATION_3_4` adds `play_outbox`, the listening-history rows not yet accepted by the sync
+server (§7.1).
 
 Legacy `custom_playlists`, `playlist_tracks`, `union_playlist_sources`,
 `provider_playlist_preferences`, `column_preferences` and `app_cache_entries` remain.
@@ -388,6 +391,21 @@ the compute dispatcher; occurrence keys avoid duplicate-track collisions. Search
 collectLatest for cancellation. Slider drags stay local until completion. Only visible
 playing position widgets tick; the rest observes event-driven state. Settings document
 I/O goes through `SettingsDocuments`, not composable-side stream/crypto work.
+
+### 7.1 Listening history and Your Year
+
+The sync server stores listening history for all devices; the app only keeps an outbox.
+`PlayHistory` starts with the application and samples engine state. `PlayTracker` adds up
+time spent PLAYING one song (no pauses, seeks, buffering, DJ breaks or filler) and counts
+the play at `min(30 s, duration / 2)`. A repeat is the same song going from its end back to
+its start: Spotify Connect sends no item event for repeat-one, and sync can replace the
+queue (new uids) under a playing song, so neither events nor uids identify a play.
+
+Rows are saved when they count, completed when the song ends, uploaded to `POST /v1/plays`
+and deleted once accepted. Only the server's own `bad_request` answer discards a play; other
+failures back off and keep it. Artwork URLs are sent for Spotify only, since Plex and
+Jellyfin ones can carry tokens. `YourYearViewModel` loads `GET /v1/plays/review`, whose
+full-screen route hides the shell's bars.
 
 ## 8. AI DJ (`:dj`)
 

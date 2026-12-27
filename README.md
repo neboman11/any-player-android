@@ -10,6 +10,11 @@ controls and Android Auto media browsing.
 The integrated v2 app uses Kotlin, Jetpack Compose, Media3, Hilt, Room and Coroutines/Flow.
 See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for implementation and compatibility contracts.
 
+With a sync server set, the songs you play on any device are saved there and shown in
+**Your Year** (Settings, General): minutes, top songs, artists and genres, and listening
+habits. History can be paused or cleared in the same place. Plays made in other apps, such
+as Spotify's own, are not included.
+
 ## Module layout
 
 | Module | Responsibility |

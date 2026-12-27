@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.memory.MemoryCache
+import com.anyplayer.android.history.PlayHistory
 import com.anyplayer.android.playback.PlaybackNotifications
 import dagger.hilt.android.HiltAndroidApp
 import com.anyplayer.android.data.sync.AppStartup
@@ -15,10 +16,12 @@ import javax.inject.Inject
 @HiltAndroidApp
 class AnyPlayerApplication : Application(), ImageLoaderFactory {
     @Inject lateinit var startup: AppStartup
+    @Inject lateinit var playHistory: PlayHistory
     override fun onCreate() {
         super.onCreate()
         createPlaybackNotificationChannel()
         startup.start()
+        playHistory.start()
     }
 
     override fun newImageLoader(): ImageLoader {

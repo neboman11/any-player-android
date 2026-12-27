@@ -15,6 +15,7 @@ import com.anyplayer.android.data.db.entity.CachedTrackEntity
 import com.anyplayer.android.data.db.entity.CachedTrackOwnerEntity
 import com.anyplayer.android.data.db.entity.ColumnPreferenceEntity
 import com.anyplayer.android.data.db.entity.CustomPlaylistEntity
+import com.anyplayer.android.data.db.entity.PlayOutboxEntity
 import com.anyplayer.android.data.db.entity.PlaylistTrackEntity
 import com.anyplayer.android.data.db.entity.ProviderPlaylistPreferenceEntity
 import com.anyplayer.android.data.db.entity.QueueEntryEntity
@@ -34,8 +35,9 @@ import com.anyplayer.android.data.db.entity.UnionPlaylistSourceEntity
         CachedPlaylistEntity::class,
         CachedTrackEntity::class,
         CachedTrackOwnerEntity::class,
+        PlayOutboxEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
 @TypeConverters(RoomTypeConverters::class)
@@ -44,6 +46,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun unionCacheDao(): com.anyplayer.android.data.db.dao.UnionCacheDao
     abstract fun catalogCacheDao(): CatalogCacheDao
     abstract fun queueDao(): com.anyplayer.android.data.db.dao.QueueDao
+    abstract fun playOutboxDao(): com.anyplayer.android.data.db.dao.PlayOutboxDao
 
     companion object {
         /** File name shared with the legacy app; existing installs upgrade in place. */
@@ -51,7 +54,7 @@ abstract class AppDatabase : RoomDatabase() {
 
         fun create(context: Context, name: String = NAME): AppDatabase =
             Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, name)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
 
         /**
@@ -73,6 +76,19 @@ abstract class AppDatabase : RoomDatabase() {
                         PRIMARY KEY(`source`, `playlistId`)
                     )
                     """.trimIndent()
+                )
+            }
+        }
+
+        /** v3 → v4: only adds the listening-history outbox (`createSql` from schemas/…/4.json). */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `play_outbox` (`id` TEXT NOT NULL, `source` TEXT NOT NULL, " +
+                        "`trackId` TEXT NOT NULL, `title` TEXT NOT NULL, `artist` TEXT NOT NULL, `album` TEXT, " +
+                        "`durationMs` INTEGER, `imageUrl` TEXT, `startedAtMs` INTEGER NOT NULL, " +
+                        "`endedAtMs` INTEGER NOT NULL, `utcOffsetMinutes` INTEGER NOT NULL, " +
+                        "`listenedMs` INTEGER NOT NULL, `finished` INTEGER NOT NULL, PRIMARY KEY(`id`))"
                 )
             }
         }
