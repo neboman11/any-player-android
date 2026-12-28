@@ -62,6 +62,7 @@ class DesktopFixtureGeneratorModelTest {
         put("entries", JsonArray(q.entries.map { e ->
             buildJsonObject {
                 put("uid", e.uid); put("track", AppJson.encodeToJsonElement(Track.serializer(), e.track))
+                if (e.linkedToNext) put("linked", true)
             }
         }))
         put("order", JsonArray(q.order.map(::JsonPrimitive)))
@@ -72,6 +73,9 @@ class DesktopFixtureGeneratorModelTest {
         val plain = (0 until 12).map { t(it) }
         val mixed = plain.mapIndexed { i, tr -> if (i == 3 || i == 6) t(i, filler = true) else if (i == 5) t(i, playable = false) else tr }
         val unplayableTail = (0 until 6).map { t(it, playable = it < 2) }
+        val paired = q(plain.take(6), 0).let { state ->
+            state.copy(entries = state.entries.mapIndexed { i, entry -> entry.copy(linkedToNext = i in setOf(1, 2)) })
+        }
         val cases: List<Triple<String, List<Int>, List<Step>>> = listOf(
             Triple("enable_then_advance", listOf(3, 4), listOf(
                 Ev(ScheduleEvent.Enabled(true), q(plain, 0)), Ev(ScheduleEvent.CursorMoved, q(plain, 1)),
@@ -96,6 +100,13 @@ class DesktopFixtureGeneratorModelTest {
                 Ev(ScheduleEvent.Enabled(false), q(plain, 1)), Ev(ScheduleEvent.CursorMoved, q(plain, 2)),
                 Ev(ScheduleEvent.Enabled(true), q(plain, 2)))),
             Triple("empty_queue", listOf(3), listOf(Ev(ScheduleEvent.Enabled(true), QueueState()))),
+            Triple("paired_block_counts_once", listOf(3), listOf(
+                Ev(ScheduleEvent.Enabled(true), paired), Ev(ScheduleEvent.CursorMoved, paired.copy(cursor = 1)),
+                Ev(ScheduleEvent.CursorMoved, paired.copy(cursor = 2)), Ev(ScheduleEvent.CursorMoved, paired.copy(cursor = 3)),
+                Ev(ScheduleEvent.CursorMoved, paired.copy(cursor = 4)))),
+            Triple("paired_block_mid_cursor", listOf(3), listOf(
+                Ev(ScheduleEvent.Enabled(true), paired.copy(cursor = 2)), Ev(ScheduleEvent.CursorMoved, paired.copy(cursor = 3)),
+                Ev(ScheduleEvent.CursorMoved, paired.copy(cursor = 4)))),
         )
         val out = cases.map { (name, intervals, steps) ->
             val random = ScriptedRandom(intervals)

@@ -11,6 +11,47 @@ class BreakScheduleTest {
     private fun enabled(q: QueueState) = reduce(BreakSchedule(), ScheduleEvent.Enabled(true), q, Random(9))
     private fun move(s: BreakSchedule, q: QueueState, cursor: Int) = reduce(s, ScheduleEvent.CursorMoved, q.copy(cursor = cursor), Random(0))
 
+    private fun pairedQueue(): QueueState = QueueOps.replace(
+        QueueState(), (0 until 6).map { Track(id = "$it", title = "$it", artist = "Artist", source = SourceType.CUSTOM, url = "file:///song$it.wav") },
+        0, Random(0), links = setOf(1, 2),
+    )
+
+    @Test fun breakNeverTargetsInsideBlock() {
+        val q = pairedQueue()
+        val s = reduce(BreakSchedule(enabled = true, songsUntilBreak = 1, anchorOrderPos = 0, orderVersion = q.contentVersion), ScheduleEvent.CursorMoved, q, Random(0))
+        assertEquals(q.entryAt(4).uid, s.targetUid)
+        assertEquals(1, s.songsAway(q))
+    }
+
+    @Test fun blockCountsAsOneSong() {
+        val q = pairedQueue()
+        var s = BreakSchedule(enabled = true, songsUntilBreak = 3, anchorOrderPos = 1, orderVersion = q.contentVersion)
+        s = move(s, q, 2)
+        assertEquals(3, s.songsUntilBreak)
+        s = move(s, q, 3)
+        assertEquals(3, s.songsUntilBreak)
+        s = move(s, q, 4)
+        assertEquals(2, s.songsUntilBreak)
+    }
+
+    @Test fun unplayableBlockCountsOnce() {
+        val original = pairedQueue()
+        val q = original.copy(entries = original.entries.mapIndexed { i, e ->
+            if (i in 1..3) e.copy(track = e.track.copy(url = null)) else e
+        })
+        val s = reduce(BreakSchedule(enabled = true, songsUntilBreak = 0, anchorOrderPos = 0, orderVersion = q.contentVersion), ScheduleEvent.CursorMoved, q, Random(0))
+        assertEquals(q.entryAt(4).uid, s.targetUid)
+        assertEquals(1, s.songsAway(q))
+    }
+
+    @Test fun unplayableFirstSongTargetsNextInBlock() {
+        val original = pairedQueue()
+        val q = original.copy(entries = original.entries.mapIndexed { i, e -> if (i == 1) e.copy(track = e.track.copy(url = null)) else e })
+        val s = reduce(BreakSchedule(enabled = true, songsUntilBreak = 0, anchorOrderPos = 0, orderVersion = q.contentVersion), ScheduleEvent.CursorMoved, q, Random(0))
+        assertEquals(q.entryAt(2).uid, s.targetUid)
+        assertEquals(0, s.songsAway(q))
+    }
+
     @Test fun `enable prepares future target immediately with random interval`() {
         val q = queue()
         for (seed in 0..100) {

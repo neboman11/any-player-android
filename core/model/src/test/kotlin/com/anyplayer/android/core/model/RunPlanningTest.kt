@@ -17,6 +17,25 @@ class RunPlanningTest {
         }
     }
 
+    @Test fun windowNeverEndsInsideBlock() {
+        val tracks = (0 until 60).map { jf("t$it") }
+        val paired = QueueOps.replace(QueueState(), tracks, 0, Random(1), links = setOf(49, 50))
+        assertEquals(52, planRun(paired, 0, null, 50)!!.items.size)
+        assertEquals(50, planRun(QueueOps.replace(QueueState(), tracks, 0, Random(1)), 0, null, 50)!!.items.size)
+    }
+
+    @Test fun mixedBlockSplitsByBackend() {
+        val s = QueueOps.replace(QueueState(), listOf(jf("a"), sp("b")), 0, Random(1), links = setOf(0))
+        assertEquals(BackendKind.EXO, planRun(s, 0, null)!!.kind)
+        assertEquals(listOf("a@0"), planRun(s, 0, null).describe())
+    }
+
+    @Test fun repeatOneRunStopsAtBlockEnd() {
+        val s = QueueOps.replace(QueueState(repeat = RepeatMode.ONE), listOf(jf("x"), jf("a"), jf("b"), jf("y")), 1, Random(1), links = setOf(1))
+        assertEquals(listOf("a@1", "b@2"), planRun(s, 1, null).describe())
+        assertEquals(listOf("x@0", "a@1", "b@2", "y@3"), planRun(s.copy(entries = s.entries.map { it.copy(linkedToNext = false) }), 0, null).describe())
+    }
+
     @Test
     fun backendFor_classifiesBySourceAndScheme() {
         assertEquals(BackendKind.SPOTIFY, backendFor(sp("s")))

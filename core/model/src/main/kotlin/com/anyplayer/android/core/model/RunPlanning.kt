@@ -67,7 +67,7 @@ fun breakRun(pendingBreak: PendingBreak): Run =
     Run(BackendKind.EXO, listOf(PlanItem.Break(pendingBreak.breakId, pendingBreak.audioUri, pendingBreak.overlay)))
 
 /**
- * Plans the run starting at [fromOrderPos], without wrapping, at most [maxItems] items.
+ * Plans the run starting at [fromOrderPos], without wrapping, extending [maxItems] to a block boundary.
  * UNPLAYABLE entries are skipped (also before the first item) and never end a run; the run's
  * kind is that of its first playable entry and it ends at the first playable entry of another
  * kind. Returns null when no playable entry exists at or after [fromOrderPos].
@@ -87,7 +87,10 @@ fun planRun(
     var kind: BackendKind? = null
     val items = ArrayList<PlanItem>()
     var pos = fromOrderPos
-    while (pos < state.order.size && items.size < maxItems) {
+    val blockEnd = if (fromOrderPos in state.order.indices) state.blockEnd(fromOrderPos) else -1
+    val repeatEnd = if (state.repeat == RepeatMode.ONE && blockEnd > state.blockStart(fromOrderPos)) blockEnd else state.order.lastIndex
+    while (pos < state.order.size && pos <= repeatEnd &&
+        (items.size < maxItems || !state.isBlockStart(pos))) {
         val entry = state.entryAt(pos)
         val entryKind = backendFor(entry.track)
         if (entryKind == BackendKind.UNPLAYABLE) {
