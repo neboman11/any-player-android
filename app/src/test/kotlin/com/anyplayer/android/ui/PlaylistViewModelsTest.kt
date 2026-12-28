@@ -4,6 +4,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.anyplayer.android.core.model.*
+import com.anyplayer.android.data.playlists.PlaybackSelection
 import com.anyplayer.android.ui.components.*
 import com.anyplayer.android.ui.playlists.*
 import kotlinx.coroutines.*
@@ -43,6 +44,13 @@ class PlaylistViewModelsTest {
         vm.playFrom(2); runCurrent()
         assertEquals(tracks, engine.selection?.tracks)
         assertEquals(2, engine.selection?.startIndex)
+    }
+
+    @Test fun startingSelectionPassesPairsToEngine() {
+        val engine = RecordingEngine()
+        val selection = PlaybackSelection(listOf(track("a"), track("b"), track("c")), 1, links = setOf(0))
+        assertTrue(engine.startSelection(selection))
+        assertEquals(selection, engine.selection)
     }
 
     @Test fun customDetailsRemoveUsingUnsortedIndexAndFilterSortPersistInSavedState() = runTest(dispatcher) {

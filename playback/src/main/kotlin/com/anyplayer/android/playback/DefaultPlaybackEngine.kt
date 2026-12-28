@@ -77,6 +77,8 @@ class DefaultPlaybackEngine internal constructor(
     private var periodicSave: Job? = null
     private var prewarm: Job? = null
     private var warmedUid: Long? = null
+    /** Why playback moves on: the user skipped, the song played to its end, or it could not be played. */
+    private enum class Advance { SKIP, ENDED, FAILED }
     private data class Applied(val id: Long, val backend: PlaybackBackend, var run: Run,
         var key: ItemKey, var playing: Boolean, var seek: Long, var volume: Int = -1, var repeat: Boolean = false,
         var ended: Boolean = false)
@@ -168,7 +170,8 @@ class DefaultPlaybackEngine internal constructor(
         val q = queue.value
         val run = planRun(q, q.cursor, pending) ?: return
         val last = run.items.filterIsInstance<PlanItem.Song>().lastOrNull() ?: return
-        val next = planRun(q, last.orderPos + 1, null) ?: return
+        val after = QueueOps.ended(QueueOps.moveTo(q, last.orderPos))?.takeIf { it.cursor > last.orderPos } ?: return
+        val next = planRun(after, after.cursor, null) ?: return
         if (next.kind != BackendKind.SPOTIFY) return
         val target = (next.items.firstOrNull() as? PlanItem.Song)?.entry ?: return
         if (target.uid == warmedUid) return
@@ -236,10 +239,11 @@ class DefaultPlaybackEngine internal constructor(
         if (play && allowed) startService()
         requestReconcile(); changed(origin)
     }
-    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin) = command {
+    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin, links: Set<Int>) = command {
         dropBreak()
         mutableQueue.value = QueueOps.replace(queue.value, tracks, startIndex, Random.Default,
-            autoPlay && origin == ChangeOrigin.USER, settings.settings.value.spreadArtistsInShuffle)
+            autoPlay && origin == ChangeOrigin.USER, settings.settings.value.spreadArtistsInShuffle, links,
+            startAtBlockHead = origin == ChangeOrigin.USER)
         eventMessages.trySend(EngineEvent.QueueReplaced)
         selectCurrent(0); invalidateLoad(); transport(autoPlay, origin); changed(origin, true)
     }
@@ -249,40 +253,50 @@ class DefaultPlaybackEngine internal constructor(
         validateBreak(); requestReconcile(); changed(ChangeOrigin.USER, true)
     }
     override fun playEntry(uid: Long) = command {
-        val position = orderPosition(uid)
-        if (position >= 0) {
+        if (orderPosition(uid) >= 0) {
             finishBreak()
-            mutableQueue.value = queue.value.copy(cursor = position, playNextOffset = 0)
+            mutableQueue.value = QueueOps.startAtUid(queue.value, uid)
             validateBreak(); selectCurrent(0); invalidateLoad(); transport(true, ChangeOrigin.USER)
         }
     }
     override fun play(origin: ChangeOrigin) = command { transport(true, origin) }
     override fun pause(origin: ChangeOrigin) = command { transport(false, origin) }
     override fun togglePlayPause() = command { transport(!player.value.playRequested, ChangeOrigin.USER) }
-    override fun next() = command { advance(true) }
+    override fun next() = command { advance(Advance.SKIP) }
     override fun previous() = command {
-        if (breakItem != null) { dropBreak(); selectCurrent(0); invalidateLoad(); transport(true, ChangeOrigin.USER) }
-        else if (positionMs() > 3000) seek(0, ChangeOrigin.USER)
-        else {
-            val q = queue.value
-            val position = (q.cursor - 1 downTo 0).firstOrNull {
-                backendFor(q.entryAt(it).track) != BackendKind.UNPLAYABLE
-            }
+        val q = queue.value
+        if (breakItem != null) {
+            dropBreak()
+            // The block before the break has played: past the restart threshold, "previous" stays inside it.
+            QueueOps.previous(q, Long.MAX_VALUE)?.let { mutableQueue.value = QueueOps.moveTo(q, it) }
+            selectCurrent(0); invalidateLoad(); transport(true, ChangeOrigin.USER)
+        } else {
+            val position = QueueOps.previous(q, positionMs())
             if (position == null) seek(0, ChangeOrigin.USER)
             else {
-                mutableQueue.value = q.copy(cursor = position, playNextOffset = 0)
+                mutableQueue.value = QueueOps.moveTo(q, position)
                 validateBreak(); selectCurrent(0); invalidateLoad(); transport(true, ChangeOrigin.USER)
             }
         }
     }
-    private fun advance(manual: Boolean) {
+    private fun firstPlayable(q: QueueState, from: Int): Int? = if (from < 0) null else
+        (from until q.order.size).firstOrNull { backendFor(q.entryAt(it).track) != BackendKind.UNPLAYABLE }
+    /** The queue at the next playable song for [cause], or null when playback has nowhere to go. */
+    private fun advanced(cause: Advance): QueueState? {
+        val q = queue.value
+        val next = when (cause) {
+            Advance.SKIP -> QueueOps.skip(q)
+            Advance.ENDED -> QueueOps.ended(q)
+            Advance.FAILED -> QueueOps.advance(q)
+        } ?: return null
+        val position = firstPlayable(next, next.cursor)
+            ?: (if (next.repeat == RepeatMode.ALL) firstPlayable(next, 0) else null) ?: return null
+        return QueueOps.moveTo(next, position)
+    }
+    private fun advance(cause: Advance) {
+        val manual = cause == Advance.SKIP
         val intent = manual || player.value.playRequested
-        val target = if (breakItem != null) breakTarget?.let { QueueOps.jumpToUid(queue.value, it) }
-            else QueueOps.advance(queue.value, true)?.let { next ->
-                val run = planRun(next, next.cursor, null) ?: if (next.repeat == RepeatMode.ALL) planRun(next, 0, null) else null
-                val song = run?.items?.filterIsInstance<PlanItem.Song>()?.firstOrNull()
-                song?.let { QueueOps.jumpToUid(next, it.entry.uid) }
-            }
+        val target = if (breakItem != null) breakTarget?.let { QueueOps.jumpToUid(queue.value, it) } else advanced(cause)
         if (breakItem != null) finishBreak()
         else if (target != null && pending != null && target.current?.uid == pending?.beforeUid && target.cursor > queue.value.cursor) {
             breakItem = pending; pending = null; breakTarget = target.current?.uid
@@ -301,16 +315,15 @@ class DefaultPlaybackEngine internal constructor(
         validateBreak(); selectCurrent(0); invalidateLoad(); transport(intent, ChangeOrigin.USER)
     }
     private fun selectCurrent(position: Long) {
-        val q = queue.value; val planned = planRun(q, q.cursor, null)
-        val first = planned?.items?.filterIsInstance<PlanItem.Song>()?.firstOrNull()
-        if (first != null && first.entry.uid != q.current?.uid) mutableQueue.value = QueueOps.jumpToUid(q, first.entry.uid)
+        val q = queue.value; val first = firstPlayable(q, q.cursor)
+        if (first != null && first != q.cursor) mutableQueue.value = QueueOps.moveTo(q, first)
         val current = queue.value.current
         seekPosition = position
         mutablePlayer.value = player.value.copy(currentUid = current?.uid, activeBreak = null,
             anchorPositionMs = position, anchorElapsedRealtimeMs = clock(), durationMs = current?.track?.durationMs ?: 0,
             error = when {
                 q.current != null && first == null -> "Nothing playable in the queue"
-                q.current != null && first?.entry?.uid != q.current?.uid -> "Can't play \"${q.current?.track?.title}\""
+                q.current != null && first != q.cursor -> "Can't play \"${q.current?.track?.title}\""
                 else -> null
             })
     }
@@ -340,8 +353,10 @@ class DefaultPlaybackEngine internal constructor(
     }
     private fun validateBreak() {
         pending?.let { b ->
-            val pos = orderPosition(b.beforeUid)
-            if (pos <= queue.value.cursor || backendFor(queue.value.entryAt(pos).track) == BackendKind.UNPLAYABLE) {
+            val q = queue.value
+            // A break may only play before a block's first playable song, and only while that block is still ahead.
+            val start = q.blockStart(orderPosition(b.beforeUid))
+            if (start <= q.cursor || firstPlayable(q, start)?.let { q.entryAt(it).uid } != b.beforeUid) {
                 pending = null; eventMessages.trySend(EngineEvent.BreakDropped(b.breakId))
             }
         }
@@ -393,7 +408,7 @@ class DefaultPlaybackEngine internal constructor(
                 active = applied
                 val source = if (breakItem != null) SourceType.ALL else queue.value.current?.track?.source ?: SourceType.ALL
                 val volume = VolumeNormalization.effective(player.value.volume, source, player.value.normalization)
-                val repeat = queue.value.repeat == RepeatMode.ONE && breakItem == null
+                val repeat = QueueOps.loopsCurrentSong(queue.value) && breakItem == null
                 backend.setVolume(volume)
                 backend.setRepeatOne(repeat)
                 applied.volume = volume
@@ -411,7 +426,7 @@ class DefaultPlaybackEngine internal constructor(
             val source = if (breakItem != null) SourceType.ALL else queue.value.current?.track?.source ?: SourceType.ALL
             val volume = VolumeNormalization.effective(player.value.volume, source, player.value.normalization)
             if (applied.volume != volume) { backend.setVolume(volume); applied.volume = volume }
-            val repeat = queue.value.repeat == RepeatMode.ONE && breakItem == null
+            val repeat = QueueOps.loopsCurrentSong(queue.value) && breakItem == null
             if (applied.repeat != repeat) { backend.setRepeatOne(repeat); applied.repeat = repeat }
             if (rev == revision) return
         }
@@ -431,7 +446,7 @@ class DefaultPlaybackEngine internal constructor(
                             backendFor(queue.value.entryAt(it).track) == BackendKind.UNPLAYABLE
                         }?.let { "Can't play \"${queue.value.entryAt(it).track.title}\"" }
                         if (breakItem != null) finishBreak()
-                        if (queue.value.cursor != pos) mutableQueue.value = queue.value.copy(cursor = pos, playNextOffset = 0)
+                        if (queue.value.cursor != pos) mutableQueue.value = QueueOps.moveTo(queue.value, pos)
                         applied.key = key
                         // A skipped-track error is a notice, not a lasting error: in a gapless in-run
                         // transition the replacement is already PLAYING, so none remains.
@@ -475,16 +490,14 @@ class DefaultPlaybackEngine internal constructor(
             is BackendEvent.PositionDiscontinuity -> anchor(event.positionMs, event.durationMs)
             is BackendEvent.RunEnded -> {
                 if (applied.ended) return
-                advance(false)
+                advance(Advance.ENDED)
                 return
             }
             is BackendEvent.BreakVoice -> return
             is BackendEvent.Error -> {
-                val hasNext = breakTarget != null || QueueOps.advance(queue.value, true)?.let {
-                    planRun(it, it.cursor, null) ?: if (it.repeat == RepeatMode.ALL) planRun(it, 0, null) else null
-                } != null
+                val hasNext = breakTarget != null || advanced(Advance.FAILED) != null
                 if (backend.kind == BackendKind.EXO && hasNext) {
-                    advance(false)
+                    advance(Advance.FAILED)
                 } else {
                     applied.ended = true
                     mutablePlayer.value = player.value.copy(status = PlaybackStateType.ERROR, playRequested = false, error = event.message)

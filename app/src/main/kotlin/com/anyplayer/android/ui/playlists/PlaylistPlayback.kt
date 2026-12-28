@@ -58,7 +58,7 @@ internal suspend fun playCustomPlaylist(
 
 internal fun PlaybackEngine.startSelection(selection: PlaybackSelection): Boolean {
     if (selection.tracks.isEmpty()) return false
-    setQueue(selection.tracks, selection.startIndex, autoPlay = true)
+    setQueue(selection.tracks, selection.startIndex, autoPlay = true, links = selection.links)
     return true
 }
 

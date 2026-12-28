@@ -42,7 +42,7 @@ internal class FakeEngine : PlaybackEngine {
     override val changes = MutableSharedFlow<EngineChange>()
     override fun positionMs() = 123L
     override suspend fun awaitRestored() = Unit
-    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin) = Unit
+    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin, links: Set<Int>) = Unit
     override fun playNext(track: Track) = Unit
     override fun playEntry(uid: Long) = Unit
     override fun play(origin: ChangeOrigin) = Unit

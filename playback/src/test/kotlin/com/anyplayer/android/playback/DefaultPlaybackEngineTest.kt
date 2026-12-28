@@ -38,13 +38,16 @@ class DefaultPlaybackEngineTest {
         override suspend fun updatePageSize(source: SourceType, pageSize: Int) = false
         override suspend fun restore() = emptyList<ProviderConnectionProfile>()
     }
-    private class Backend(override val kind: BackendKind) : PlaybackBackend {
+    private class Backend(override val kind: BackendKind) : PlaybackBackend, BackendPreparer {
         override val events = MutableSharedFlow<BackendEvent>(extraBufferCapacity = 64)
         var id = -1L; var run: Run? = null; var loads = 0; var stops = 0; var pauses = 0; var plays = 0; var updates = 0
         var position = 0L; var repeat = false; var volume = 100; var block: CompletableDeferred<Unit>? = null
+        var prepares = 0; val loadedFirst = mutableListOf<String>()
+        val songs get() = run?.items.orEmpty().filterIsInstance<PlanItem.Song>().map { it.entry.track.id }
+        override suspend fun prepare(): Boolean { prepares++; return true }
         private fun PlanItem.itemKey(): ItemKey = when (this) { is PlanItem.Song -> ItemKey.Song(entry.uid); is PlanItem.Break -> ItemKey.Break(breakId) }
         override suspend fun load(loadId: Long, run: Run, startIndex: Int, positionMs: Long, playWhenReady: Boolean) {
-            loads++; block?.await(); id = loadId; this.run = run; position = positionMs
+            loads++; block?.await(); id = loadId; this.run = run; position = positionMs; songs.firstOrNull()?.let(loadedFirst::add)
             events.emit(BackendEvent.ItemStarted(id, run.items[startIndex].itemKey()))
             events.emit(BackendEvent.PlayingChanged(id, playWhenReady, false, false))
         }
@@ -70,6 +73,31 @@ class DefaultPlaybackEngineTest {
             test.backgroundScope.launch(UnconfinedTestDispatcher(test.testScheduler)) { engine.events.toList(events) }
         }
     }
+    private val Fixture.current get() = engine.queue.value.current?.track?.id
+    private val spotifySong = song("1234567890123456789012", SourceType.SPOTIFY)
+    private fun unplayable(id: String) = song(id).copy(url = null)
+
+    /** Plays [tracks] (uids from 1), by default a, b, c with a linked to b. */
+    private fun TestScope.pair(
+        tracks: List<Track> = listOf(song("a"), song("b"), song("c")),
+        repeat: RepeatMode = RepeatMode.OFF,
+        links: Set<Int> = setOf(0),
+    ): Fixture {
+        val f = Fixture(this); runCurrent()
+        f.engine.setRepeat(repeat)
+        f.engine.setQueue(tracks, links = links); runCurrent()
+        return f
+    }
+    private suspend fun TestScope.startItem(f: Fixture, uid: Long) {
+        f.exo.events.emit(BackendEvent.ItemStarted(f.exo.id, ItemKey.Song(uid))); runCurrent()
+    }
+    private suspend fun TestScope.endRun(backend: Backend) {
+        backend.events.emit(BackendEvent.RunEnded(backend.id)); runCurrent()
+    }
+    private suspend fun TestScope.fail(backend: Backend, uid: Long) {
+        backend.events.emit(BackendEvent.Error(backend.id, ItemKey.Song(uid), "Server offline")); runCurrent()
+    }
+
     @Test fun staleLoadEventsNeverRewindCursor() = runTest {
         val f = Fixture(this); runCurrent()
         f.engine.setQueue(listOf(song("a"), song("b"), song("c"))); runCurrent()
@@ -343,5 +371,201 @@ class DefaultPlaybackEngineTest {
         runCurrent(); advanceTimeBy(1000); runCurrent()
         assertTrue("Only ${observed.size} of 300 mutations reached slow collector", observed.size >= 300)
     }
+    @Test fun pairPlaysInOneRunWithoutReload() = runTest {
+        val f = pair()
+        assertEquals(listOf("a", "b", "c"), f.exo.songs)
+        startItem(f, 2)
+        assertEquals("b", f.current)
+        assertEquals(1, f.exo.loads)
+    }
+    @Test fun nextDuringFirstSongLeavesPair() = runTest {
+        val f = pair()
+        f.engine.next(); runCurrent()
+        assertEquals("c", f.current)
+    }
+    @Test fun playEntryOnSecondSongStartsAtFirst() = runTest {
+        val f = pair()
+        f.engine.next(); runCurrent()
+        f.engine.playEntry(2); runCurrent()
+        assertEquals("a", f.current)
+        assertEquals("a", f.exo.loadedFirst.last())
+    }
+    @Test fun startingOnSecondSongStartsAtFirst() = runTest {
+        val f = Fixture(this); runCurrent()
+        f.engine.setQueue(listOf(song("a"), song("b"), song("c")), startIndex = 1, links = setOf(0)); runCurrent()
+        assertEquals("a", f.current)
+    }
+    @Test fun previousInSecondSongReturnsToFirst() = runTest {
+        for (position in listOf(0L, 9_000L)) {
+            val f = pair()
+            f.exo.position = position
+            startItem(f, 2)
+            assertEquals(position, f.engine.positionMs())
+            f.engine.previous(); runCurrent()
+            assertEquals("a", f.current)
+            assertEquals(0L, f.engine.positionMs())
+        }
+    }
+    @Test fun previousDuringBreakAfterPairStartsPairAgain() = runTest {
+        val f = pair()
+        startItem(f, 2)
+        f.engine.setPendingBreak(PendingBreak(3, "dj", "file:///dj.wav")); runCurrent()
+        f.exo.events.emit(BackendEvent.ItemStarted(f.exo.id, ItemKey.Break("dj"))); runCurrent()
+        assertEquals("dj", f.engine.player.value.activeBreak?.breakId)
+        f.engine.previous(); runCurrent()
+        assertEquals("a", f.current)
+        assertEquals("a", f.exo.loadedFirst.last())
+        assertNull(f.engine.player.value.activeBreak)
+        assertTrue(f.events.contains(EngineEvent.BreakEnded("dj")))
+    }
+    @Test fun previousDuringBreakSkipsUnplayableFirstSong() = runTest {
+        val f = pair(listOf(unplayable("bad"), song("a"), song("b"), song("c")), links = setOf(0, 1))
+        startItem(f, 3)
+        f.engine.setPendingBreak(PendingBreak(4, "dj", "file:///dj.wav")); runCurrent()
+        f.engine.next(); runCurrent()
+        assertEquals("dj", f.engine.player.value.activeBreak?.breakId)
+        f.engine.previous(); runCurrent()
+        assertEquals("a", f.current)
+    }
+    @Test fun previousDuringBreakKeepsPlayNextStackOfUnpairedSong() = runTest {
+        val f = pair(listOf(song("a"), song("b")), links = emptySet())
+        f.engine.playNext(song("first")); runCurrent()
+        f.engine.setPendingBreak(PendingBreak(3, "dj", "file:///dj.wav")); runCurrent()
+        f.engine.next(); runCurrent()
+        assertEquals("dj", f.engine.player.value.activeBreak?.breakId)
+        f.engine.previous(); runCurrent()
+        f.engine.playNext(song("second")); runCurrent()
+        assertEquals(listOf("first", "second", "b"), f.engine.queue.value.upcoming().map { it.track.id })
+    }
+    @Test fun repeatOneLoopsWholePair() = runTest {
+        val f = pair(repeat = RepeatMode.ONE)
+        assertEquals(listOf("a", "b"), f.exo.songs)
+        assertFalse(f.exo.repeat)
+        startItem(f, 2)
+        assertFalse(f.exo.repeat)
+        endRun(f.exo)
+        assertEquals("a", f.current)
+        assertEquals(listOf("a", "b"), f.exo.songs)
+        assertTrue(f.engine.player.value.playRequested)
+    }
+    @Test fun repeatOneStillLoopsUnpairedSongInPlayer() = runTest {
+        val f = pair(repeat = RepeatMode.ONE)
+        f.engine.next(); runCurrent()
+        assertEquals("c", f.current)
+        assertTrue(f.exo.repeat)
+    }
+    @Test fun togglingRepeatOneDuringSecondSongDoesNotReload() = runTest {
+        val f = pair()
+        startItem(f, 2)
+        f.engine.setRepeat(RepeatMode.ONE); runCurrent()
+        assertEquals(listOf("b"), f.exo.songs)
+        assertFalse(f.exo.repeat)
+        assertEquals(1, f.exo.loads)
+        f.engine.setRepeat(RepeatMode.OFF); runCurrent()
+        assertEquals(listOf("b", "c"), f.exo.songs)
+        assertEquals(1, f.exo.loads)
+        assertEquals("b", f.current)
+    }
+    @Test fun failingPairWithRepeatOneMovesOn() = runTest {
+        val f = pair(repeat = RepeatMode.ONE)
+        fail(f.exo, 1)
+        assertEquals("b", f.current)
+        fail(f.exo, 2)
+        assertEquals("c", f.current)
+        assertEquals(listOf("a", "b", "c"), f.exo.loadedFirst)
+        assertTrue(f.engine.player.value.playRequested)
+    }
+    @Test fun failingLastPairWithRepeatOneStops() = runTest {
+        val f = pair(listOf(song("a"), song("b")), RepeatMode.ONE)
+        fail(f.exo, 1); fail(f.exo, 2)
+        assertEquals(PlaybackStateType.ERROR, f.engine.player.value.status)
+        assertFalse(f.engine.player.value.playRequested)
+        assertEquals(listOf("a", "b"), f.exo.loadedFirst)
+    }
+    @Test fun repeatOneMovesPastUnplayableRestOfBlock() = runTest {
+        val f = pair(listOf(song("a"), unplayable("bad"), song("c")), RepeatMode.ONE)
+        fail(f.exo, 1)
+        assertEquals("c", f.current)
+        assertTrue(f.engine.player.value.playRequested)
+    }
+    @Test fun repeatOneMovesPastUnplayableBlock() = runTest {
+        val tracks = listOf(song("a"), unplayable("bad1"), unplayable("bad2"), song("c"))
+        val f = pair(tracks, RepeatMode.ONE, links = setOf(1))
+        f.engine.next(); runCurrent()
+        assertEquals("c", f.current)
+        f.engine.playEntry(2); runCurrent()
+        assertEquals("c", f.current)
+        assertEquals(PlaybackStateType.PLAYING, f.engine.player.value.status)
+    }
+    @Test fun mixedPairHandsOverToSpotify() = runTest {
+        val f = pair(listOf(song("a"), spotifySong, song("c")))
+        endRun(f.exo)
+        assertEquals(1, f.remote.loads)
+        assertEquals(spotifySong.id, f.current)
+        assertTrue(f.engine.player.value.playRequested)
+    }
+    @Test fun spotifyFailureInPairStopsWithError() = runTest {
+        val f = pair(listOf(song("a"), spotifySong, song("c")))
+        endRun(f.exo)
+        fail(f.remote, 2)
+        assertEquals(PlaybackStateType.ERROR, f.engine.player.value.status)
+        assertEquals("Server offline", f.engine.player.value.error)
+        assertFalse(f.engine.player.value.playRequested)
+        assertEquals(spotifySong.id, f.current)
+        assertEquals(1, f.exo.loads)
+    }
+    @Test fun restoreInsidePairResumesSecondSong() = runTest {
+        val saved = QueueOps.replace(QueueState(), listOf(song("a"), song("b"), song("c")), 1, kotlin.random.Random(0),
+            links = setOf(0), startAtBlockHead = false)
+        val f = Fixture(this, saved); runCurrent()
+        f.engine.play(); runCurrent()
+        assertEquals("b", f.current)
+        assertEquals(listOf("b"), f.exo.loadedFirst)
+    }
+    @Test fun syncQueueKeepsExactStart() = runTest {
+        val f = Fixture(this); runCurrent()
+        f.engine.setQueue(listOf(song("a"), song("b"), song("c")), startIndex = 1, autoPlay = false,
+            origin = ChangeOrigin.SYNC, links = setOf(0)); runCurrent()
+        assertEquals("b", f.current)
+        assertEquals(setOf(0), f.engine.queue.value.links)
+    }
+    @Test fun breakBeforeSecondSongIsDropped() = runTest {
+        val f = pair()
+        f.engine.setPendingBreak(PendingBreak(2, "dj", "file:///dj.wav")); runCurrent()
+        assertTrue(f.events.contains(EngineEvent.BreakDropped("dj")))
+        assertTrue(f.exo.run!!.items.none { it is PlanItem.Break })
+    }
+    @Test fun breakBeforeFirstPlayableSongOfPairPlays() = runTest {
+        val f = pair(listOf(song("x"), unplayable("bad"), song("b")), links = setOf(1))
+        f.engine.setPendingBreak(PendingBreak(3, "dj", "file:///dj.wav")); runCurrent()
+        f.engine.next(); runCurrent()
+        assertEquals("dj", f.engine.player.value.activeBreak?.breakId)
+        endRun(f.exo)
+        assertEquals("b", f.current)
+    }
+    @Test fun jumpingIntoPairWithUnplayableFirstSongDropsItsBreak() = runTest {
+        val f = pair(listOf(song("x"), unplayable("bad"), song("b")), links = setOf(1))
+        f.engine.setPendingBreak(PendingBreak(3, "dj", "file:///dj.wav")); runCurrent()
+        f.engine.playEntry(3); runCurrent()
+        assertEquals("b", f.current)
+        assertNull(f.engine.player.value.activeBreak)
+        assertTrue(f.events.contains(EngineEvent.BreakDropped("dj")))
+    }
+    @Test fun playNextStackSurvivesMoveInsidePair() = runTest {
+        val f = pair()
+        f.engine.playNext(song("first")); runCurrent()
+        startItem(f, 2)
+        f.engine.playNext(song("second")); runCurrent()
+        assertEquals(listOf("first", "second", "c"), f.engine.queue.value.upcoming().map { it.track.id })
+        assertEquals(1, f.exo.loads)
+    }
+    @Test fun loopingPairDoesNotPrepareSpotifyForSongAfterIt() = runTest {
+        val tracks = listOf(song("a"), song("b"), spotifySong)
+        val looping = pair(tracks, RepeatMode.ONE)
+        advanceTimeBy(60_000); runCurrent()
+        assertEquals(0, looping.remote.prepares)
+        val continuing = pair(tracks)
+        advanceTimeBy(60_000); runCurrent()
+        assertEquals(1, continuing.remote.prepares)
+    }
 }
-

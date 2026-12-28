@@ -32,8 +32,8 @@ internal class FakeEngine : PlaybackEngine {
     private fun changed(call: String, origin: ChangeOrigin, content: Boolean = false) {
         calls += call; origins += origin; changes.tryEmit(EngineChange(origin, content))
     }
-    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin) {
-        queue.value = QueueOps.replace(queue.value, tracks, startIndex, Random(1))
+    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin, links: Set<Int>) {
+        queue.value = QueueOps.replace(queue.value, tracks, startIndex, Random(1), links = links, startAtBlockHead = origin == ChangeOrigin.USER)
         changed("queue:$autoPlay", origin, true)
     }
     override fun play(origin: ChangeOrigin) { player.value = player.value.copy(status = PlaybackStateType.PLAYING); changed("play", origin) }

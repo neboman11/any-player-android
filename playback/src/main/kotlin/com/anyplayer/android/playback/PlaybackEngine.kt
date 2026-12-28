@@ -66,7 +66,11 @@ interface PlaybackEngine {
     /** Suspends until the persisted queue was restored (or there was nothing to restore). */
     suspend fun awaitRestored()
 
-    fun setQueue(tracks: List<Track>, startIndex: Int = 0, autoPlay: Boolean = true, origin: ChangeOrigin = ChangeOrigin.USER)
+    /**
+     * [links] holds each index in [tracks] whose song is paired with the next one. A USER start
+     * begins at the first song of the pair; other origins keep the exact [startIndex].
+     */
+    fun setQueue(tracks: List<Track>, startIndex: Int = 0, autoPlay: Boolean = true, origin: ChangeOrigin = ChangeOrigin.USER, links: Set<Int> = emptySet())
     fun playNext(track: Track)
     fun playEntry(uid: Long)
     fun play(origin: ChangeOrigin = ChangeOrigin.USER)

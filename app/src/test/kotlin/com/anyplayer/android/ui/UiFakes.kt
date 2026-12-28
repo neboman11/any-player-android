@@ -19,8 +19,8 @@ internal class RecordingEngine : PlaybackEngine by FakeEngine() {
     val queued = mutableListOf<Track>()
     val seeks = mutableListOf<Long>()
     val volumes = mutableListOf<Int>()
-    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin) {
-        selection = PlaybackSelection(tracks, startIndex)
+    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin, links: Set<Int>) {
+        selection = PlaybackSelection(tracks, startIndex, links)
     }
     override fun playEntry(uid: Long) { playedUid = uid }
     override fun playNext(track: Track) { queued += track }
