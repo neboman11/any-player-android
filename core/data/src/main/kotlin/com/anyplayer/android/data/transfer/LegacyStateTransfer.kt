@@ -30,15 +30,16 @@ class LegacyStateTransfer @Inject constructor(
         val stored = connections.awaitLoaded()
         // Only the snapshot reads run in a transaction; PBKDF2 and the (possibly slow SAF) write follow it.
         val snapshot = importer.snapshot()
-        val links = snapshot.playlistLinks.groupBy({ it.playlistId }, { it.toSongLink() }).toSortedMap()
-            .flatMap { (id, pairs) ->
-                pairs.sortedWith(SongLinks.ORDER).map { PlaylistSongLink(id, it.first.source, it.first.id, it.second.source, it.second.id) }
+        val pairs = snapshot.playlistLinks.map { it.toSongLink() to it.playlistId }
+            .sortedWith(compareBy<Pair<SongLink, String>, SongLink>(SongLinks.ORDER) { it.first }.thenBy { it.second })
+            .map { (link, id) ->
+                StateSongPair(id, link.first.source.name.lowercase(), link.first.id, link.second.source.name.lowercase(), link.second.id)
             }
         val data = snapshot.copy(connections = stored.mapValues { (_, connection) -> connection.toExport(mode) },
-            playbackState = playback, playlistLinks = links)
+            playbackState = playback, playlistLinks = emptyList())
         val seed = AnyPlayerStateEnvelope(createdAt = Instant.now().toString(), sourceApp = SourceAppInfo("android", appVersionName), data = data, integrity = Integrity(""))
-        val envelope = seed.copy(integrity = Integrity(crypto.sha256(AppJson.encodeToString(seed))))
-        val plain = AppJson.encodeToString(envelope)
+        val envelope = seed.copy(integrity = integrityOf(seed, pairs))
+        val plain = encodeEnvelope(envelope, pairs)
         val encoded = if (mode == ExportMode.PRIVATE) AppJson.encodeToString(crypto.encrypt(plain, requireNotNull(passphrase))) else plain
         output.writer(Charsets.UTF_8).use { it.write(encoded) }
     }
@@ -88,15 +89,8 @@ class LegacyStateTransfer @Inject constructor(
         }
         require(envelope.format == ANY_PLAYER_STATE_FORMAT) { "Invalid format" }
         require(envelope.version == ANY_PLAYER_STATE_VERSION) { "Unsupported state version: ${envelope.version}" }
-        val seed = envelope.copy(integrity = Integrity(""))
-        val canonical = if (pairs.isEmpty()) AppJson.encodeToString(seed) else {
-            // Verify every pair, including unknown sources, before dropping anything.
-            val canonicalRoot = AppJson.encodeToJsonElement(seed).jsonObject
-            val canonicalData = canonicalRoot.getValue("data").jsonObject
-            val pairedData = JsonObject(canonicalData + ("playlistLinks" to AppJson.encodeToJsonElement(pairs)))
-            AppJson.encodeToString(JsonObject(canonicalRoot + ("data" to pairedData)))
-        }
-        require(crypto.sha256(canonical) == envelope.integrity.sha256) { "Integrity check failed" }
+        // Verify every pair, including unknown sources, before dropping anything.
+        require(integrityOf(envelope, pairs) == envelope.integrity) { "Integrity check failed" }
         if (pairs.isEmpty()) return envelope
 
         val playlistIds = envelope.data.customPlaylists.mapTo(HashSet()) { it.id }
@@ -112,6 +106,17 @@ class LegacyStateTransfer @Inject constructor(
             }
         }
         return envelope.copy(data = envelope.data.copy(playlistLinks = links))
+    }
+
+    private fun integrityOf(envelope: AnyPlayerStateEnvelope, pairs: List<StateSongPair>): Integrity =
+        Integrity(crypto.sha256(encodeEnvelope(envelope.copy(integrity = Integrity("")), pairs)))
+
+    private fun encodeEnvelope(envelope: AnyPlayerStateEnvelope, pairs: List<StateSongPair>): String {
+        if (pairs.isEmpty()) return AppJson.encodeToString(envelope)
+        val root = AppJson.encodeToJsonElement(envelope).jsonObject
+        val data = root.getValue("data").jsonObject
+        val pairedData = JsonObject(data + ("playlistLinks" to AppJson.encodeToJsonElement(pairs)))
+        return AppJson.encodeToString(JsonObject(root + ("data" to pairedData)))
     }
 
     @Serializable

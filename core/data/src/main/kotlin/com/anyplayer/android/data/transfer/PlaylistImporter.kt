@@ -20,8 +20,23 @@ internal fun planPlaylistImport(
     policy: MergePolicy,
     suffix: String,
     validateCustomReferences: Boolean = true,
+    existingLinks: List<PlaylistSongLink> = emptyList(),
 ): PlaylistImportPlan {
     val existing = existingPlaylists.associateBy { it.id }
+    val warnings = mutableListOf<String>()
+    val linksById = incoming.playlistLinks.groupBy({ it.playlistId }, { it.toSongLink() })
+    val checkedLinks = if (linksById.isEmpty()) emptyMap() else {
+        val originalById = incoming.customPlaylists.associateBy { it.id }
+        linksById.mapValues { (id, links) ->
+            val playlist = requireNotNull(originalById[id]) { "Malformed reference: song pair points to missing playlist $id" }
+            val checked = SongLinks.check(links)
+            repeat(checked.rejected.size) { warnings += "Skipped invalid song pair in playlist '${playlist.name}'" }
+            checked.kept
+        }
+    }
+    val localLinks = if (policy == MergePolicy.MERGE_KEEP_LOCAL) {
+        existingLinks.groupBy({ it.playlistId }, { it.toSongLink() })
+    } else emptyMap()
     val remap = HashMap<String, String>()
     var added = 0
     var updated = 0
@@ -31,7 +46,8 @@ internal fun planPlaylistImport(
         when {
             local == null -> { added++; playlist }
             policy != MergePolicy.MERGE_KEEP_LOCAL -> { updated++; playlist }
-            local.name != playlist.name || local.updatedAt != playlist.updatedAt -> {
+            local.name != playlist.name || local.updatedAt != playlist.updatedAt ||
+                checkedLinks[playlist.id].orEmpty() != localLinks[playlist.id]?.let { SongLinks.check(it).kept }.orEmpty() -> {
                 val id = remapped(playlist.id)
                 remap[playlist.id] = id
                 added++
@@ -46,8 +62,7 @@ internal fun planPlaylistImport(
         val parent = remap[track.playlistId] ?: track.playlistId
         val id = if (parent != track.playlistId || oldTracks[track.id]?.playlistId?.let { it != parent } == true)
             remapped("${track.id}:$parent") else track.id
-        val trackId = if (track.trackSource == SourceType.SPOTIFY) normalizeSpotifyTrackId(track.trackId) else track.trackId
-        track.copy(id = id, playlistId = parent, trackId = trackId)
+        track.copy(id = id, playlistId = parent)
     }
     val sources = incoming.unionPlaylistSources.map { source ->
         val parent = remap[source.unionPlaylistId] ?: source.unionPlaylistId
@@ -60,20 +75,12 @@ internal fun planPlaylistImport(
     // them, so keep each playlist's order (stable) and renumber 0..n-1 instead of aborting.
     val orderedTracks = tracks.groupBy { it.playlistId }.values.flatMap { rows -> rows.sortedBy { it.position }.mapIndexed { index, row -> row.copy(position = index) } }
     val orderedSources = sources.groupBy { it.unionPlaylistId }.values.flatMap { rows -> rows.sortedBy { it.position }.mapIndexed { index, row -> row.copy(position = index) } }
-    val byId = playlists.associateBy { it.id }
-    tracks.forEach { require(it.playlistId in byId) { "Malformed reference: track ${it.id} points to missing playlist ${it.playlistId}" } }
-    sources.forEach { require(it.unionPlaylistId in byId && (!validateCustomReferences || it.sourceType != SourceType.CUSTOM || it.sourcePlaylistId in byId)) { "Malformed union source reference: ${it.id}" } }
-    val warnings = mutableListOf<String>()
-    val linksByOriginalId = incoming.playlistLinks.groupBy({ it.playlistId }, { it.toSongLink() })
-    val links = if (linksByOriginalId.isEmpty()) emptyList() else {
-        val originalById = incoming.customPlaylists.associateBy { it.id }
-        linksByOriginalId.flatMap { (originalId, links) ->
-            val playlist = requireNotNull(originalById[originalId]) { "Malformed reference: song pair points to missing playlist $originalId" }
-            val id = remap[originalId] ?: originalId
-            val checked = SongLinks.check(links)
-            repeat(checked.rejected.size) { warnings += "Skipped invalid song pair in playlist '${playlist.name}'" }
-            checked.kept.map { PlaylistSongLink(id, it.first.source, it.first.id, it.second.source, it.second.id) }
-        }
+    val ids = playlists.mapTo(HashSet()) { it.id }
+    tracks.forEach { require(it.playlistId in ids) { "Malformed reference: track ${it.id} points to missing playlist ${it.playlistId}" } }
+    sources.forEach { require(it.unionPlaylistId in ids && (!validateCustomReferences || it.sourceType != SourceType.CUSTOM || it.sourcePlaylistId in ids)) { "Malformed union source reference: ${it.id}" } }
+    val links = checkedLinks.flatMap { (originalId, links) ->
+        val id = remap[originalId] ?: originalId
+        links.map { PlaylistSongLink(id, it.first.source, it.first.id, it.second.source, it.second.id) }
     }
     val tracksAdded = tracks.count { it.id !in oldTracks }
     val sourcesAdded = sources.count { it.id !in oldSources }
@@ -140,7 +147,8 @@ class PlaylistImporter internal constructor(private val store: PlaylistTransferS
 
     internal suspend fun import(data: AnyPlayerStateData, policy: MergePolicy, dryRun: Boolean, suffix: String, validateCustomReferences: Boolean = true): ImportSummary = store.transaction {
         val existing = store.snapshot()
-        val plan = planPlaylistImport(data, existing.customPlaylists, existing.playlistTracks, existing.unionPlaylistSources, policy, suffix, validateCustomReferences)
+        val plan = planPlaylistImport(data, existing.customPlaylists, existing.playlistTracks, existing.unionPlaylistSources,
+            policy, suffix, validateCustomReferences, existingLinks = existing.playlistLinks)
         if (!dryRun) store.apply(plan.data, policy == MergePolicy.REPLACE_ALL)
         plan.summary
     }

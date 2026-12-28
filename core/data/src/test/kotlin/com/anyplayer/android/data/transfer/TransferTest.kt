@@ -114,6 +114,77 @@ class TransferTest {
         assertEquals(links, stateTarget.data.playlistLinks)
     }
 
+    @Test fun keepLocalKeepsPairsWhenMatchingImportOmitsThem() = runTest {
+        assertKeepLocalCopiesDifferentPairs(localHasPair = true)
+    }
+
+    @Test fun keepLocalCopiesPairsWhenMatchingLocalPlaylistOmitsThem() = runTest {
+        assertKeepLocalCopiesDifferentPairs(localHasPair = false)
+    }
+
+    private suspend fun assertKeepLocalCopiesDifferentPairs(localHasPair: Boolean) {
+        val link = PlaylistSongLink("p", SourceType.PLEX, "song", SourceType.SPOTIFY, "next")
+        val paired = AnyPlayerStateData(
+            listOf(playlist().copy(trackCount = 2)),
+            listOf(track(), track().copy(id = "next", trackSource = SourceType.SPOTIFY, trackId = "next", position = 1)),
+            playlistLinks = listOf(link),
+        )
+        val unpaired = paired.copy(playlistLinks = emptyList())
+        val local = if (localHasPair) paired else unpaired
+        val incoming = if (localHasPair) unpaired else paired
+        val store = MemoryTransferStore(local)
+        val summary = transferOf(store).import(signed(incoming).byteInputStream(), MergePolicy.MERGE_KEEP_LOCAL, null, false)
+        val copy = store.data.customPlaylists.single { it.id != "p" }
+        assertEquals(1, summary.playlistsAdded)
+        assertEquals(local.customPlaylists.single(), store.data.customPlaylists.single { it.id == "p" })
+        assertEquals(local.playlistTracks, store.data.playlistTracks.filter { it.playlistId == "p" })
+        assertEquals(local.playlistLinks, store.data.playlistLinks.filter { it.playlistId == "p" })
+        assertEquals(incoming.playlistLinks.map { it.copy(playlistId = copy.id) },
+            store.data.playlistLinks.filter { it.playlistId == copy.id })
+    }
+
+    @Test fun keepLocalKeepsIdentityWhenPairsMatchAfterValidation() = runTest {
+        val link = PlaylistSongLink("p", SourceType.PLEX, "song", SourceType.SPOTIFY, "next")
+        val continuation = PlaylistSongLink("p", SourceType.SPOTIFY, "next", SourceType.PLEX, "last")
+        val local = data().copy(playlistLinks = listOf(link, continuation))
+        val incoming = local.copy(playlistLinks = listOf(continuation, link.copy(secondTrackId = "spotify:track:next"),
+            link.copy(secondSource = SourceType.PLEX, secondTrackId = "song")))
+        val store = MemoryTransferStore(local)
+        val summary = transferOf(store).import(signed(incoming).byteInputStream(), MergePolicy.MERGE_KEEP_LOCAL, null, false)
+        assertEquals(0, summary.playlistsAdded)
+        assertEquals(local.customPlaylists, store.data.customPlaylists)
+        assertEquals(local.playlistLinks, store.data.playlistLinks)
+        assertEquals(listOf("Skipped invalid song pair in playlist 'Local'"), summary.warnings)
+    }
+
+    @Test fun unpairedSpotifyImportPreservesPlaylistSignatureInput() = runTest {
+        val spotify = ConfigTrack(1, "p", "spotify", "spotify:track:abc", 0, 1700000000, "A", "Artist")
+        val payload = config(entry(tracks = listOf(spotify)))
+        val files = LegacyConfigFiles(PlaylistImporter(MemoryTransferStore()), MemoryConnections())
+        files.importJson(payload, MergePolicy.REPLACE_ALL, false)
+        // Exact playlist JSON equality also guarantees equality of its sync signature.
+        assertEquals(payload.jsonObject.getValue("custom_playlists").toString(), files.exportPlaylistsJson().toString())
+    }
+
+    @Test fun stateExportSortsAllPairsByEndpointsThenPlaylistId() = runTest {
+        val a = PlaylistSongLink("a", SourceType.PLEX, "b", SourceType.PLEX, "c")
+        val z = a.copy(playlistId = "z", firstTrackId = "a", secondTrackId = "b")
+        val tied = a.copy(playlistId = "z")
+        val source = MemoryTransferStore(AnyPlayerStateData(
+            listOf(playlist(id = "a"), playlist(id = "z")),
+            playlistLinks = listOf(tied, a, z),
+        ))
+        val output = ByteArrayOutputStream()
+        val transfer = transferOf(source)
+        transfer.export(output, ExportMode.PORTABLE, null, null)
+        val exported = output.toString("UTF-8")
+        val envelope = transfer.decodeAndVerify(exported, null)
+        assertEquals(listOf(z, a, tied), envelope.data.playlistLinks)
+        val typedIntegrityInput = AppJson.encodeToString(envelope.copy(integrity = Integrity("")))
+        assertEquals(StateTransferCrypto().sha256(typedIntegrityInput), envelope.integrity.sha256)
+        assertEquals(AppJson.encodeToString(envelope), exported)
+    }
+
     @Test fun invalidPairsAreSkippedWithWarnings() = runTest {
         val store = MemoryTransferStore()
         val files = LegacyConfigFiles(PlaylistImporter(store), MemoryConnections())
@@ -131,7 +202,7 @@ class TransferTest {
         val invalid = "Skipped invalid song pair in playlist 'Incoming'"
         assertEquals(listOf(invalid, invalid, invalid, "Unknown source in song pair; skipped").sorted(), summary.warnings.sorted())
         assertEquals(listOf(PlaylistSongLink("p", SourceType.PLEX, "a", SourceType.SPOTIFY, "b")), store.data.playlistLinks)
-        assertEquals("b", store.data.playlistTracks.single { it.trackSource == SourceType.SPOTIFY && it.position == 1 }.trackId)
+        assertEquals("spotify:track:b", store.data.playlistTracks.single { it.trackSource == SourceType.SPOTIFY && it.position == 1 }.trackId)
     }
 
     @Test fun stateChecksIntegrityAndAppendsWarningsWhenSkippingUnknownAndInvalidPairs() = runTest {
