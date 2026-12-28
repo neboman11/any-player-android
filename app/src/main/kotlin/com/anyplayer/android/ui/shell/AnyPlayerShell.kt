@@ -49,6 +49,7 @@ import com.anyplayer.android.ui.components.Artwork
 import com.anyplayer.android.ui.components.LocalSnackbarHostState
 import com.anyplayer.android.ui.nav.AnyPlayerNavigation
 import com.anyplayer.android.ui.nav.MainDestination
+import com.anyplayer.android.ui.nav.YOUR_YEAR_ROUTE
 import kotlinx.coroutines.flow.first
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -57,6 +58,7 @@ fun AnyPlayerShell(viewModel: ShellViewModel = hiltViewModel()) {
     val controller = rememberNavController()
     val entry by controller.currentBackStackEntryAsState()
     val route = entry?.destination?.route
+    val fullScreen = route == YOUR_YEAR_ROUTE
     val mini by viewModel.miniPlayer.collectAsStateWithLifecycle()
     val startup by viewModel.startupBanner.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
@@ -80,7 +82,7 @@ fun AnyPlayerShell(viewModel: ShellViewModel = hiltViewModel()) {
     CompositionLocalProvider(LocalSnackbarHostState provides snackbar) {
         Scaffold(
             topBar = {
-                TopAppBar(
+                if (!fullScreen) TopAppBar(
                     title = { Text("Any Player") },
                     navigationIcon = {
                         if (route?.startsWith("playlists/") == true) {
@@ -92,7 +94,7 @@ fun AnyPlayerShell(viewModel: ShellViewModel = hiltViewModel()) {
                 )
             },
             bottomBar = {
-                Column {
+                if (!fullScreen) Column {
                     if (route != MainDestination.NOW_PLAYING.route && mini.visible) {
                         MiniPlayer(mini, { navigate(MainDestination.NOW_PLAYING) }, viewModel::togglePlayback, viewModel::next)
                     }
@@ -122,8 +124,9 @@ fun AnyPlayerShell(viewModel: ShellViewModel = hiltViewModel()) {
             },
             snackbarHost = { SnackbarHost(snackbar) },
         ) { padding ->
-            Column(Modifier.fillMaxSize().padding(padding)) {
-                if (startup.visible) StartupBanner(startup, viewModel::retryStartup)
+            // The full-screen route draws behind the system bars and applies their insets itself.
+            Column(Modifier.fillMaxSize().then(if (fullScreen) Modifier else Modifier.padding(padding))) {
+                if (startup.visible && !fullScreen) StartupBanner(startup, viewModel::retryStartup)
                 AnyPlayerNavigation(controller, Modifier.weight(1f))
             }
         }

@@ -52,6 +52,17 @@
             </intent-filter>
         </activity>
 
+        <!-- Shares the Your Year summary image; exposes only the cache folder it is written to. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.share"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/share_paths" />
+        </provider>
+
         <!-- Declared here (not in :playback) so the Android Auto lint checks, which only read the
              app manifest next to the car meta-data, see the browser service and voice-search filter.
              FQN kept from the legacy app: Android Auto / controllers bind to it by name. -->

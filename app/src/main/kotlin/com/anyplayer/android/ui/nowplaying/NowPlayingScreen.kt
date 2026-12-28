@@ -69,6 +69,7 @@ import com.anyplayer.android.ui.components.ScreenPadding
 import com.anyplayer.android.ui.components.SectionTitle
 import com.anyplayer.android.ui.components.SourceBadge
 import com.anyplayer.android.ui.components.formatDuration
+import com.anyplayer.android.ui.year.YourYearPrompt
 import kotlinx.coroutines.delay
 
 private const val POSITION_TICK_MS = 250L
@@ -89,7 +90,7 @@ class NowPlayingActions(
 )
 
 @Composable
-fun NowPlayingRoute(viewModel: NowPlayingViewModel = hiltViewModel()) {
+fun NowPlayingRoute(viewModel: NowPlayingViewModel = hiltViewModel(), onOpenYourYear: () -> Unit = {}) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val actions = remember(viewModel) {
         NowPlayingActions(
@@ -106,7 +107,10 @@ fun NowPlayingRoute(viewModel: NowPlayingViewModel = hiltViewModel()) {
             onEditVocalStart = viewModel::openVocalStart,
         )
     }
-    NowPlayingScreen(state, actions)
+    Column(Modifier.fillMaxSize()) {
+        YourYearPrompt(onOpenYourYear, Modifier.padding(horizontal = ScreenPadding, vertical = 8.dp))
+        NowPlayingScreen(state, actions)
+    }
     val vocalStart by viewModel.vocalStart.collectAsStateWithLifecycle()
     vocalStart?.let { ui ->
         VocalStartDialog(ui, onSave = viewModel::saveVocalStart, onClear = viewModel::clearVocalStart,

@@ -27,7 +27,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
  * General sync fields persist on IME Done/focus loss; SAF metadata and file work run on IO.
  */
 @Composable
-fun SettingsScreen(modifier: Modifier = Modifier) {
+fun SettingsScreen(modifier: Modifier = Modifier, onOpenYourYear: () -> Unit = {}) {
     val general: GeneralSettingsViewModel = hiltViewModel()
     val providers: ProvidersSettingsViewModel = hiltViewModel()
     val dj: AiDjSettingsViewModel = hiltViewModel()
@@ -45,7 +45,11 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
             when (selectedTab) {
                 "PROVIDERS" -> ProvidersSettingsTab(providers)
                 "AI_DJ" -> AiDjSettingsTab(dj)
-                else -> GeneralSettingsTab(general)
+                else -> {
+                    GeneralSettingsTab(general)
+                    HorizontalDivider()
+                    YourYearSettings(onOpenYourYear)
+                }
             }
         }
     }

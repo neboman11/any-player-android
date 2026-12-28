@@ -67,6 +67,17 @@ class MigrationTest {
     }
 
     @Test
+    fun migrate3To4_addsPlayOutboxAndKeepsQueue() {
+        helper.createDatabase(DB, 3).use { db ->
+            db.execSQL("INSERT INTO queue_entries(uid, seq, trackJson) VALUES(1, 0, '{}')")
+        }
+        helper.runMigrationsAndValidate(DB, 4, true, AppDatabase.MIGRATION_3_4).use { db ->
+            db.query("SELECT COUNT(*) FROM queue_entries").use { c -> c.moveToFirst(); assertEquals(1, c.getInt(0)) }
+            assertTrue(tableExists(db, "play_outbox"))
+        }
+    }
+
+    @Test
     fun migratedDatabase_opensWithRoomBuilder() {
         helper.createDatabase(DB, 2).use { db ->
             insertPlaylist(db, "p1", "Std", "STANDARD", withDistinct = true)
