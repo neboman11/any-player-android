@@ -76,6 +76,39 @@ class SongLinksTest {
         assertEquals(listOf(l("b", "c")), SongLinks.add(listOf(l("a", "c")), tracks, l("b", "c")))
     }
 
+    @Test fun spotifyLinksMatchTracksAndReturnCanonicalKeys() {
+        val id = "1234567890123456789012"
+        val uri = "spotify:track:$id"
+        val track = t(id).copy(source = SourceType.SPOTIFY)
+        val b = t("b")
+        val raw = SongLink(SongKey(SourceType.SPOTIFY, uri), b.songKey())
+        val canonical = SongLink(track.songKey(), b.songKey())
+        val tracks = listOf(track, b)
+        assertEquals(CheckedLinks(listOf(canonical), emptyList()), SongLinks.check(listOf(raw, canonical)))
+        assertEquals(listOf(canonical), SongLinks.active(listOf(raw), tracks))
+        assertEquals(mapOf(0 to 1), SongLinks.occurrences(tracks, listOf(raw)))
+        assertEquals(ArrangedTracks(listOf(0, 1), setOf(0)), SongLinks.arrange(tracks, listOf(raw)))
+        assertEquals(listOf(canonical), SongLinks.forDistinct(tracks, tracks, listOf(raw)))
+        assertEquals(listOf(canonical), SongLinks.add(emptyList(), tracks, raw))
+    }
+
+    @Test fun spotifyUriAndIdConflictAndSelfLink() {
+        val id = "1234567890123456789012"
+        val bare = SongKey(SourceType.SPOTIFY, id)
+        val uri = SongKey(SourceType.SPOTIFY, "spotify:track:$id")
+        val self = SongLink(uri, bare)
+        assertEquals(CheckedLinks(emptyList(), listOf(SongLink(bare, bare))), SongLinks.check(listOf(self)))
+        val tracks = listOf(t(id).copy(source = SourceType.SPOTIFY), t("b"), t("c"))
+        val existing = SongLink(uri, t("b").songKey())
+        assertNull(SongLinks.add(listOf(existing), tracks, SongLink(bare, t("c").songKey())))
+        assertNull(SongLinks.add(emptyList(), tracks, self))
+    }
+
+    @Test fun joiningChainsRejectsCycleAndRetainsOtherChains() {
+        val links = listOf(l("a", "b"), l("b", "c"), l("c", "d"), l("d", "a"), l("e", "f"), l("f", "g"))
+        assertEquals(CheckedLinks(links.filterNot { it == l("d", "a") }, listOf(l("d", "a"))), SongLinks.check(links))
+    }
+
     @Test fun spotifyUriAndIdAreTheSameSong() {
         val id = "1234567890123456789012"
         val track = t(id).copy(source = SourceType.SPOTIFY)

@@ -6,10 +6,15 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class SongKey(val source: SourceType, val id: String)
 
-fun Track.songKey(): SongKey = SongKey(source, if (source == SourceType.SPOTIFY) normalizeSpotifyTrackId(id) else id)
+private fun SongKey.canonical(): SongKey =
+    if (source == SourceType.SPOTIFY) copy(id = normalizeSpotifyTrackId(id)) else this
+
+fun Track.songKey(): SongKey = SongKey(source, id).canonical()
 
 @Serializable
 data class SongLink(val first: SongKey, val second: SongKey)
+
+private fun SongLink.canonical(): SongLink = SongLink(first.canonical(), second.canonical())
 
 data class CheckedLinks(val kept: List<SongLink>, val rejected: List<SongLink>)
 
@@ -25,36 +30,20 @@ object SongLinks {
     private class Validator {
         private val outgoing = HashSet<SongKey>()
         private val incoming = HashSet<SongKey>()
-        private val parent = HashMap<SongKey, SongKey>()
-        private val rank = HashMap<SongKey, Int>()
+        private val startByEnd = HashMap<SongKey, SongKey>()
+        private val endByStart = HashMap<SongKey, SongKey>()
         private val accepted = HashSet<SongLink>()
-
-        private fun root(key: SongKey): SongKey {
-            var current = key
-            while (parent[current] != null) current = parent.getValue(current)
-            var node = key
-            while (parent[node] != null) {
-                val next = parent.getValue(node)
-                parent[node] = current
-                node = next
-            }
-            return current
-        }
 
         fun accept(link: SongLink): Boolean {
             if (link in accepted) return true
             if (link.first == link.second || link.first in outgoing || link.second in incoming) return false
-            val firstRoot = root(link.first)
-            val secondRoot = root(link.second)
-            if (firstRoot == secondRoot) return false
-            val firstRank = rank[firstRoot] ?: 0
-            val secondRank = rank[secondRoot] ?: 0
-            if (firstRank < secondRank) {
-                parent[firstRoot] = secondRoot
-            } else {
-                parent[secondRoot] = firstRoot
-                if (firstRank == secondRank) rank[firstRoot] = firstRank + 1
-            }
+            val start = startByEnd[link.first] ?: link.first
+            if (start == link.second) return false
+            val end = endByStart[link.second] ?: link.second
+            startByEnd.remove(link.first)
+            endByStart.remove(link.second)
+            startByEnd[end] = start
+            endByStart[start] = end
             outgoing.add(link.first)
             incoming.add(link.second)
             accepted.add(link)
@@ -66,7 +55,7 @@ object SongLinks {
         val validator = Validator()
         val kept = mutableListOf<SongLink>()
         val rejected = mutableListOf<SongLink>()
-        for (link in links.distinct().sortedWith(ORDER)) {
+        for (link in links.map { it.canonical() }.distinct().sortedWith(ORDER)) {
             if (validator.accept(link)) kept.add(link) else rejected.add(link)
         }
         return CheckedLinks(kept, rejected)
@@ -74,14 +63,14 @@ object SongLinks {
 
     fun active(links: List<SongLink>, tracks: List<Track>): List<SongLink> {
         val keys = tracks.mapTo(HashSet()) { it.songKey() }
-        return links.filter { it.first in keys && it.second in keys }
+        return links.map { it.canonical() }.filter { it.first in keys && it.second in keys }.distinct()
     }
 
     fun occurrences(tracks: List<Track>, links: List<SongLink>): Map<Int, Int> {
         val indices = HashMap<SongKey, MutableList<Int>>()
         tracks.forEachIndexed { index, track -> indices.getOrPut(track.songKey()) { mutableListOf() }.add(index) }
         val result = HashMap<Int, Int>()
-        val activeLinks = links.filter { it.first in indices && it.second in indices }
+        val activeLinks = links.map { it.canonical() }.filter { it.first in indices && it.second in indices }
         for (link in check(activeLinks).kept) {
             val first = indices[link.first] ?: continue
             val second = indices[link.second] ?: continue
@@ -115,7 +104,7 @@ object SongLinks {
             val target = keptByDedupe[Dedupe.key(track.title, track.artist)] ?: continue
             mapped.putIfAbsent(track.songKey(), target)
         }
-        return check(links.mapNotNull { link ->
+        return check(links.map { it.canonical() }.mapNotNull { link ->
             val first = mapped[link.first] ?: return@mapNotNull null
             val second = mapped[link.second] ?: return@mapNotNull null
             SongLink(first, second)
@@ -123,16 +112,18 @@ object SongLinks {
     }
 
     fun add(links: List<SongLink>, tracks: List<Track>, link: SongLink): List<SongLink>? {
-        val visible = active(links, tracks)
+        val canonicalLinks = links.map { it.canonical() }
+        val canonicalLink = link.canonical()
+        val visible = active(canonicalLinks, tracks)
         val validator = Validator()
         val kept = mutableSetOf<SongLink>()
         for (existing in visible.distinct().sortedWith(ORDER)) {
             if (validator.accept(existing)) kept.add(existing)
         }
-        if (!validator.accept(link)) return null
-        kept.add(link)
+        if (!validator.accept(canonicalLink)) return null
+        kept.add(canonicalLink)
         val visibleSet = visible.toHashSet()
-        for (ignored in links.asSequence().filterNot { it in visibleSet }.distinct().sortedWith(ORDER)) {
+        for (ignored in canonicalLinks.asSequence().filterNot { it in visibleSet }.distinct().sortedWith(ORDER)) {
             if (validator.accept(ignored)) kept.add(ignored)
         }
         return kept.sortedWith(ORDER)
