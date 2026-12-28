@@ -1589,26 +1589,33 @@ class DefaultSyncEngineTest {
         assertEquals(2, server.requestCount)
     }
 
-    @Test fun reconnectToOldClientCopyOfPlayingPairDoesNotSeekBack() = runTest {
+    @Test fun reconnectToOldClientCopyOfPlayingPairDoesNotSeekBack() = assertReconnectDoesNotSeekBack { it }
+
+    @Test fun reconnectToOldClientQueueWithoutItsCurrentSongDoesNotSeekBack() = assertReconnectDoesNotSeekBack { state ->
+        JsonObject(state + ("queue" to JsonArray(state.getValue("queue").jsonArray.drop(1))))
+    }
+
+    /** [stored] turns what this device pushed into how an older app stores it, besides leaving out the links. */
+    private fun assertReconnectDoesNotSeekBack(stored: (JsonObject) -> JsonObject) = runTest {
         val f = Fixture(this, online = true)
-        val stored = java.util.concurrent.atomic.AtomicReference(JsonObject(emptyMap()))
+        val serverState = java.util.concurrent.atomic.AtomicReference(JsonObject(emptyMap()))
         server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
             override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse = when {
                 request.path == "/v1/ws" -> MockResponse().withWebSocketUpgrade(object : WebSocketListener() {})
                 request.path == "/v1/state/app-state" && request.method == "PUT" -> {
-                    stored.set(JsonObject(json(request.body.readUtf8())["data"]!!.jsonObject - "queue_links" + ("position" to JsonPrimitive(3_000))))
+                    serverState.set(stored(JsonObject(json(request.body.readUtf8())["data"]!!.jsonObject - "queue_links" + ("position" to JsonPrimitive(3_000)))))
                     f.engine.player.value = f.engine.player.value.copy(anchorPositionMs = 23_000)
                     MockResponse().setBody("{}")
                 }
-                else -> MockResponse().setBody(buildJsonObject { put("version", 1); put("app_state", stored.get()) }.toString())
+                else -> MockResponse().setBody(buildJsonObject { put("version", 1); put("app_state", serverState.get()) }.toString())
             }
         }
-        f.engine.setQueue(listOf(song, secondSong), links = setOf(0), origin = ChangeOrigin.RESTORE)
+        f.engine.setQueue(listOf(song, secondSong, thirdSong), links = setOf(0, 1), origin = ChangeOrigin.RESTORE)
         f.engine.player.value = f.engine.player.value.copy(status = PlaybackStateType.PLAYING, playRequested = true)
         f.sync.start()
         f.sync.state.first { it.realtimeConnected }
         assertEquals("seeked back while playing: ${f.engine.calls}", 23_000L, f.engine.positionMs())
-        assertEquals(setOf(0), f.engine.queue.value.links)
+        assertEquals(setOf(0, 1), f.engine.queue.value.links)
     }
 
     private fun pair(first: String, second: String) = buildJsonObject {
@@ -1803,17 +1810,53 @@ class DefaultSyncEngineTest {
         val f = Fixture(this, playlistPreferences(), pairsRestored = false)
         f.startWithoutPlaylists(); runCurrent()
         f.syncedByOlderApp()
-        val marked = CompletableDeferred<Unit>()
+        val restored = CompletableDeferred<Unit>()
         val proceed = CompletableDeferred<Unit>()
-        f.base.onPairsRestored = { marked.complete(Unit); proceed.await() }
+        f.config.onCommit = { restored.complete(Unit); proceed.await() }
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {}))
         server.enqueue(playlistSnapshot(pairedPlaylists("Base", pairAB)))
         f.network.value = true
-        marked.await()
+        restored.await()
         f.network.value = false; runCurrent()
         proceed.complete(Unit)
-        f.config.transaction.withLock { assertEquals(pairedPlaylists("Base", pairAB), f.config.playlists) }
+        f.base.restoredTargets.first { f.target in it }
+        assertEquals(pairedPlaylists("Base", pairAB), f.config.playlists)
+    }
+
+    @Test fun failedCommitLeavesPairsUnmarkedAndTheNextSyncRestoresThem() = runTest {
+        val f = Fixture(this, playlistPreferences(), pairsRestored = false)
+        f.syncedByOlderApp()
+        f.config.onCommit = { error("disk full") }
+        server.enqueue(playlistSnapshot(pairedPlaylists("Base", pairAB)))
+        f.pullPlaylists()
+        assertEquals("Rolled back", playlistsJson("Base"), f.config.playlists)
+        assertFalse(f.base.pairsRestored(f.target))
+        f.config.onCommit = {}
+        server.enqueue(playlistSnapshot(pairedPlaylists("Base", pairAB)))
+        f.pullPlaylists()
+        assertEquals(pairedPlaylists("Base", pairAB), f.config.playlists)
         assertTrue(f.base.pairsRestored(f.target))
+        assertFalse(f.sync.state.value.playlistConfirmationRequired)
+        assertEquals("Nothing is uploaded", 2, server.requestCount)
+    }
+
+    @Test fun repeatedRestoreAfterCrashBeforeTheMarkChangesNothing() = runTest {
+        val f = Fixture(this, playlistPreferences(), pairsRestored = false)
+        f.syncedByOlderApp()
+        f.base.onMarkPairsRestored = { error("process killed") }
+        server.enqueue(playlistSnapshot(pairedPlaylists("Base", pairAB)))
+        f.pullPlaylists()
+        assertEquals("Committed", pairedPlaylists("Base", pairAB), f.config.playlists)
+        assertFalse(f.base.pairsRestored(f.target))
+        val agreed = f.base.get(SyncBase.PLAYLISTS, f.target)
+        f.base.onMarkPairsRestored = {}
+        server.enqueue(playlistSnapshot(pairedPlaylists("Base", pairAB)))
+        f.pullPlaylists()
+        assertEquals(pairedPlaylists("Base", pairAB), f.config.playlists)
+        assertEquals(agreed, f.base.get(SyncBase.PLAYLISTS, f.target))
+        assertTrue(f.base.pairsRestored(f.target))
+        assertFalse(f.sync.state.value.playlistConfirmationRequired)
+        assertEquals("Nothing is uploaded", 2, server.requestCount)
     }
 
     @Test fun failedImportAfterRestoreKeepsRestoredPairs() = runTest {

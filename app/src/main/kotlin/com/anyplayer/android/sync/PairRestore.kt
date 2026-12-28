@@ -4,12 +4,12 @@ import com.anyplayer.android.data.transfer.ConfigFiles
 import kotlinx.serialization.json.*
 
 /**
- * App versions without song pairs imported playlists without their pairs, yet recorded them as in sync. Once
- * per account, copies those pairs from [snapshot] before a merge or upload could erase them there. Runs in the
- * caller's playlist transaction, so that no edit can land between the two signatures.
+ * App versions without song pairs imported playlists without their pairs, yet recorded them as in sync.
+ * Copies those pairs from [snapshot], so that no merge or upload can erase them there. Runs in the caller's
+ * playlist transaction, so that no edit can land between the two signatures. The caller marks [target] as
+ * restored once that transaction is committed; until then repeating this is safe.
  */
 internal suspend fun restorePairs(snapshot: JsonObject, target: String, base: SyncBaseStore, config: ConfigFiles) {
-    if (base.pairsRestored(target)) return
     val before = playlistsSignature(config.exportPlaylistsJson())
     config.importMissingPairs(snapshot["playlists"] ?: JsonArray(emptyList()))
     val agreed = base.get(SyncBase.PLAYLISTS, target)
@@ -17,5 +17,4 @@ internal suspend fun restorePairs(snapshot: JsonObject, target: String, base: Sy
     if (agreed != null && before == agreed.local) {
         base.set(SyncBase.PLAYLISTS, target, agreed.remote, playlistsSignature(config.exportPlaylistsJson()))
     }
-    base.markPairsRestored(target)
 }

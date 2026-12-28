@@ -67,8 +67,8 @@ internal class FakeSyncBase : SyncBaseStore {
     val values = MutableStateFlow<Map<Pair<SyncBase, String>, String>>(emptyMap())
     private val versions = mutableMapOf<String, Long>()
     private val localValues = mutableMapOf<Pair<SyncBase, String>, String>()
-    private val restoredTargets = mutableSetOf<String>()
-    var onPairsRestored: suspend () -> Unit = {}
+    val restoredTargets = MutableStateFlow(emptySet<String>())
+    var onMarkPairsRestored: suspend () -> Unit = {}
     override suspend fun get(domain: SyncBase, target: String) = values.value[domain to target]?.let {
         SyncSignatures(it, localValues[domain to target] ?: it)
     }
@@ -84,10 +84,10 @@ internal class FakeSyncBase : SyncBaseStore {
         versions.remove(target)
     }
     override suspend fun legacyTargets() = values.value.keys.map { it.second }.filterNot { '#' in it }.toSet()
-    override suspend fun pairsRestored(target: String) = target in restoredTargets
+    override suspend fun pairsRestored(target: String) = target in restoredTargets.value
     override suspend fun markPairsRestored(target: String) {
-        restoredTargets += target
-        onPairsRestored()
+        onMarkPairsRestored()
+        restoredTargets.value += target
     }
 }
 
@@ -112,9 +112,11 @@ internal class FakeConfig : ConfigFiles {
     var summary = ImportSummary()
     var onImport: suspend () -> Unit = {}
     var onImportPairs: suspend () -> Unit = {}
+    /** Runs once the block of a transaction has finished; throwing fails the commit. */
+    var onCommit: suspend () -> Unit = {}
     suspend fun inTransaction(block: suspend () -> Unit) = transaction.withLock {
         val before = playlists
-        try { block() } catch (e: Throwable) { playlists = before; throw e }
+        try { block(); onCommit() } catch (e: Throwable) { playlists = before; throw e }
     }
     override suspend fun importMissingPairs(playlists: JsonElement) {
         val remote = playlists.jsonArray.associate { it.jsonObject.getValue("playlist").jsonObject.string("id") to it.jsonObject["pairs"] }

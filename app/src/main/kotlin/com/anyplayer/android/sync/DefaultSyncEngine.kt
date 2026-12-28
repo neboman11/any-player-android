@@ -285,10 +285,16 @@ class DefaultSyncEngine internal constructor(
         return appStateSignature(q.current?.track, q.entries.map { it.track }, q.shuffle, q.repeat.name.lowercase(), q.links.toList())
     }
 
+    /** [missingLinks] stand in for links the sender left out; they index the queue as applied, current track included. */
     private fun remoteSignature(data: JsonObject, missingLinks: Set<Int> = emptySet()): String {
+        val current = decodeTrack(data["current_track"])
         val queue = (data["queue"] as? JsonArray)?.mapNotNull(::decodeTrack).orEmpty()
-        return appStateSignature(decodeTrack(data["current_track"]), queue, data.boolean("shuffle"), remoteRepeat(data).name.lowercase(),
-            (decodeQueueLinks(data, queue) ?: missingLinks).toList())
+        val links = decodeQueueLinks(data, queue)?.toList() ?: run {
+            // appStateSignature counts a prepended current track itself.
+            val offset = if (current != null && queue.none { sameTrack(it, current) }) 1 else 0
+            missingLinks.map { it - offset }
+        }
+        return appStateSignature(current, queue, data.boolean("shuffle"), remoteRepeat(data).name.lowercase(), links)
     }
 
     /** All playback commands execute together on Main, preserving the legacy ordering. False when nothing was applied. */
@@ -419,11 +425,14 @@ class DefaultSyncEngine internal constructor(
     }
 
     /**
-     * Uses a transaction of its own that cannot be cancelled: a failed import or a dropped connection must
-     * not roll the pairs back once the target is marked as restored.
+     * Restores pairs once per account, in a transaction of its own that a failed import cannot roll back. The
+     * mark follows the commit: marked but unsaved pairs would be erased on the server by the next upload.
+     * Not cancellable, so that a dropped connection does not interrupt it halfway.
      */
     private suspend fun restorePairsOnce(snapshot: JsonObject, target: String) = withContext(NonCancellable) {
+        if (base.pairsRestored(target)) return@withContext
         playlistTransaction { restorePairs(snapshot, target, base, config) }
+        base.markPairsRestored(target)
     }
 
     private suspend fun adoptLegacyBases(snapshot: JsonObject, preferences: SyncPreferences) {
