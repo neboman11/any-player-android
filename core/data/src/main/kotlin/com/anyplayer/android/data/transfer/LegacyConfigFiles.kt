@@ -64,13 +64,12 @@ class LegacyConfigFiles @Inject constructor(
         }
         val links = config.customPlaylists.flatMap { entry ->
             entry.pairs.mapNotNull { pair ->
-                val first = pair.firstSource.toConfigSourceTypeOrNull()
-                val second = pair.secondSource.toConfigSourceTypeOrNull()
-                if (first == null || second == null) {
+                val link = pair.toSongLinkOrNull()
+                if (link == null) {
                     warnings += "Unknown source in song pair; skipped"
                     null
                 } else {
-                    PlaylistSongLink(entry.playlist.id, first, pair.firstTrackId, second, pair.secondTrackId)
+                    PlaylistSongLink(entry.playlist.id, link.first.source, link.first.id, link.second.source, link.second.id)
                 }
             }
         }
@@ -87,6 +86,18 @@ class LegacyConfigFiles @Inject constructor(
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) { warnings += "Provider connection import error (playlists were still imported): ${error.message ?: "unknown"}" }
         return summary.copy(connectionsImported = imported, warnings = summary.warnings + warnings)
+    }
+
+    override suspend fun importMissingPairs(playlists: JsonElement) = withContext(Dispatchers.IO) {
+        // Read only ids and pairs, so that one malformed entry cannot hold back the others.
+        val links = (playlists as? JsonArray).orEmpty().filterIsInstance<JsonObject>().mapNotNull { entry ->
+            val id = ((entry["playlist"] as? JsonObject)?.get("id") as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+            id to (entry["pairs"] as? JsonArray).orEmpty().mapNotNull { pair ->
+                try { syncJson.decodeFromJsonElement<ConfigSongPair>(pair).toSongLinkOrNull() }
+                catch (_: IllegalArgumentException) { null }
+            }
+        }.filter { it.second.isNotEmpty() }.toMap()
+        if (links.isNotEmpty()) importer.importMissingLinks(links)
     }
 
     override suspend fun exportPlaylistsJson(): JsonElement = withContext(Dispatchers.IO) {
@@ -111,6 +122,11 @@ class LegacyConfigFiles @Inject constructor(
         syncJson.encodeToJsonElement(ConfigProviderConfigs(
             jellyfin = stored[SourceType.JELLYFIN]?.serverUrl?.takeIf { it.isNotBlank() }?.let { ConfigJellyfin(it) },
             plex = stored[SourceType.PLEX]?.serverUrl?.takeIf { it.isNotBlank() }?.let { ConfigPlex(it) }))
+    }
+    private fun ConfigSongPair.toSongLinkOrNull(): SongLink? {
+        val first = firstSource.toConfigSourceTypeOrNull() ?: return null
+        val second = secondSource.toConfigSourceTypeOrNull() ?: return null
+        return SongLink(SongKey(first, firstTrackId), SongKey(second, secondTrackId))
     }
     private fun stableId(key: String) = UUID.nameUUIDFromBytes(key.toByteArray(Charsets.UTF_8)).toString()
     private fun iso(seconds: Long) = Instant.ofEpochSecond(seconds).toString()

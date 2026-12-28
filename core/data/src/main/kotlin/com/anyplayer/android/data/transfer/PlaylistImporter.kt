@@ -97,6 +97,8 @@ internal interface PlaylistTransferStore {
     suspend fun <T> transaction(block: suspend () -> T): T
     suspend fun snapshot(): AnyPlayerStateData
     suspend fun apply(data: AnyPlayerStateData, replaceAll: Boolean)
+    /** Adds links to a playlist that has none, leaving its other rows alone. */
+    suspend fun addLinks(playlistId: String, links: List<SongLink>)
 }
 
 internal class RoomPlaylistTransferStore(private val db: AppDatabase) : PlaylistTransferStore {
@@ -136,6 +138,8 @@ internal class RoomPlaylistTransferStore(private val db: AppDatabase) : Playlist
         dao.insertSources(data.unionPlaylistSources.map { it.toEntity() })
         dao.putColumns(data.columnPreferences.values.map { ColumnPreferenceEntity(it.key, it.visible, it.position) })
     }
+    override suspend fun addLinks(playlistId: String, links: List<SongLink>) =
+        db.customPlaylistDao().insertLinks(links.map { it.toEntity(playlistId) })
 }
 
 @Singleton
@@ -151,5 +155,19 @@ class PlaylistImporter internal constructor(private val store: PlaylistTransferS
             policy, suffix, validateCustomReferences, existingLinks = existing.playlistLinks)
         if (!dryRun) store.apply(plan.data, policy == MergePolicy.REPLACE_ALL)
         plan.summary
+    }
+
+    /** [links] by playlist id; see [ConfigFiles.importMissingPairs]. */
+    internal suspend fun importMissingLinks(links: Map<String, List<SongLink>>) = store.transaction {
+        val local = store.snapshot()
+        val paired = local.playlistLinks.mapTo(HashSet()) { it.playlistId }
+        for (playlist in local.customPlaylists) {
+            if (playlist.id in paired) continue
+            val incoming = links[playlist.id] ?: continue
+            val candidates = if (playlist.playlistType != PlaylistType.STANDARD) incoming else
+                SongLinks.active(incoming, local.playlistTracks.filter { it.playlistId == playlist.id }.map { it.toEntity().toTrack() })
+            val kept = SongLinks.check(candidates).kept
+            if (kept.isNotEmpty()) store.addLinks(playlist.id, kept)
+        }
     }
 }

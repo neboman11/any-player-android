@@ -111,6 +111,30 @@ class RoomTransferTest {
         assertTrue(dao.links("p").isEmpty())
     }
 
+    @Test fun missingPairsAreRestoredWithoutTouchingPlaylists() = runBlocking {
+        val importer = PlaylistImporter(db)
+        val dao = db.customPlaylistDao()
+        val union = playlist.copy(id = "u", trackCount = 0, playlistType = PlaylistType.UNION)
+        val c = track.copy(id = "c", trackId = "C", position = 2)
+        LegacyStateTransfer(importer, Connections(), "test").import(signed(AnyPlayerStateData(listOf(playlist.copy(trackCount = 2), union),
+            listOf(track.copy(id = "a", trackId = "A"), track.copy(id = "b", trackId = "B", position = 1)))).byteInputStream(),
+            MergePolicy.REPLACE_ALL, null, false)
+        val before = importer.snapshot()
+        fun pair(first: String, second: String) =
+            """{"first_source":"plex","first_track_id":"$first","second_source":"plex","second_track_id":"$second"}"""
+        val payload = AppJson.parseToJsonElement("""[{"playlist":{"id":"p"},"pairs":[${pair("A", "B")},${pair("B", "C")}]},
+            {"playlist":{"id":"u"},"pairs":[${pair("A", "C")}]},{"playlist":{"id":"gone"},"pairs":[${pair("A", "B")}]}]""")
+        val files = LegacyConfigFiles(importer, Connections())
+        files.importMissingPairs(payload)
+        assertEquals(before, importer.snapshot().copy(playlistLinks = emptyList()))
+        assertEquals(listOf(SongLinkEntity("p", SourceType.PLEX, "A", SourceType.PLEX, "B")), dao.links("p"))
+        assertEquals(listOf(SongLinkEntity("u", SourceType.PLEX, "A", SourceType.PLEX, "C")), dao.links("u"))
+
+        dao.append(c.toEntity(), time)
+        files.importMissingPairs(payload)
+        assertEquals("Adding the song back brings no pair", listOf("A"), dao.links("p").map { it.firstTrackId })
+    }
+
     @Test fun dryRunDoesNotMutateRoomOrConnections() = runBlocking {
         val connections = Connections()
         val transfer = LegacyStateTransfer(PlaylistImporter(db), connections, "test")

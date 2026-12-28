@@ -39,6 +39,8 @@ class DefaultSyncEngineTest {
     private inner class Fixture(
         scope: TestScope, preferences: SyncPreferences = preferences(), online: Boolean = false,
         playlistSource: com.anyplayer.android.data.playlists.PlaylistRepository? = null,
+        /** False for a device whose first sync after the update to song pairs is still to come. */
+        pairsRestored: Boolean = true,
     ) {
         val engine = FakeEngine()
         val settings = FakeSyncSettings(preferences)
@@ -54,8 +56,9 @@ class DefaultSyncEngineTest {
         val sync = DefaultSyncEngine(engine, settings, playerSettings, playlistSource ?: playlists, config, SyncClient(http),
             object : SyncNetwork { override val available = network }, scope.backgroundScope, StandardTestDispatcher(scope.testScheduler),
             { scope.testScheduler.currentTime }, { backoffs += it; it }, imports, base,
-            { block -> config.transaction.withLock { block() } }, (playlistSource ?: playlists).customPlaylists)
+            config::inTransaction, (playlistSource ?: playlists).customPlaylists)
         val target = syncBaseTarget(preferences)
+        init { if (pairsRestored) runBlocking { base.markPairsRestored(target) } }
         suspend fun start() {
             server.enqueue(MockResponse().setBody("{\"version\":1,\"app_state\":{}}"))
             sync.start()
@@ -1497,6 +1500,332 @@ class DefaultSyncEngineTest {
         edit.join()
         assertEquals(playlistsJson("Racing local edit"), f.config.playlists)
         assertEquals(playlistsSignature(playlistsJson("Remote")), f.base.get(SyncBase.PLAYLISTS, f.target)?.local)
+    }
+
+    private fun linked(first: Track, second: Track, index: Int = 0) = encodeQueueLinks(QueueState(entries = listOf(
+        QueueEntry(1, first, linkedToNext = true), QueueEntry(2, second)))).map { JsonObject(it.jsonObject + ("index" to JsonPrimitive(index))) }
+    /** What another device stores; [links] is left out by a client that does not know song pairs. */
+    private fun pairedState(current: Track, queue: List<Track>, links: List<JsonElement>?) = buildJsonObject {
+        put("state", "paused"); put("shuffle", false); put("repeat_mode", "off")
+        put("current_track", AppJson.encodeToJsonElement(Track.serializer(), current))
+        put("queue", JsonArray(queue.map { AppJson.encodeToJsonElement(Track.serializer(), it) }))
+        links?.let { put("queue_links", JsonArray(it)) }
+    }
+    private val thirdSong = song.copy(id = "three", title = "Three")
+
+    @Test fun emptyQueueLinksAreSentForUnpairedQueue() = runTest {
+        val f = Fixture(this)
+        assertFalse("queue_links" in AppStateSyncPayload.capture(f.engine).toJson())
+        f.engine.setQueue(listOf(song, secondSong))
+        val payload = AppStateSyncPayload.capture(f.engine)
+        assertEquals(JsonArray(emptyList()), payload.toJson()["queue_links"])
+        assertFalse("queue_links" in payload.toJson(includeQueue = false))
+        f.engine.setQueue(listOf(song, secondSong), links = setOf(0))
+        val paired = AppStateSyncPayload.capture(f.engine)
+        assertEquals(JsonArray(linked(song, secondSong)), paired.toJson()["queue_links"])
+        assertEquals(appStateSignature(song, listOf(song, secondSong), false, "off", listOf(0)), paired.signature())
+    }
+
+    @Test fun remoteQueueWithLinksIsAppliedAsBlocks() = runTest {
+        val f = Fixture(this)
+        val queue = listOf(song, secondSong, thirdSong)
+        f.sync.applyAppState(pairedState(secondSong, queue, linked(song, secondSong)))
+        assertEquals(setOf(0), f.engine.queue.value.links)
+        assertEquals("A song later in a block is resumed, not restarted from the head", 1, f.engine.queue.value.cursor)
+        // The current song is not in the queue: it goes first and the links move with their songs.
+        f.sync.applyAppState(pairedState(thirdSong, listOf(song, secondSong), linked(song, secondSong)))
+        assertEquals(listOf(thirdSong, song, secondSong), f.engine.queue.value.entries.map { it.track })
+        assertEquals(setOf(1), f.engine.queue.value.links)
+        assertEquals(thirdSong, f.engine.queue.value.current?.track)
+    }
+
+    @Test fun oldClientQueueWithSameTracksKeepsLocalLinks() = runTest {
+        val f = Fixture(this); f.start(); request(); runCurrent()
+        val queue = listOf(song, secondSong, thirdSong)
+        server.enqueue(MockResponse().setBody("{}"))
+        f.engine.setQueue(queue, autoPlay = false, links = setOf(0)); runCurrent()
+        request()
+        f.base.values.first { it[SyncBase.APP_STATE to f.target] != null }
+        f.engine.calls.clear()
+        suspend fun receive(version: Long, current: Track) {
+            server.enqueue(MockResponse().setBody(buildJsonObject { put("version", version); put("data", pairedState(current, queue, null)) }.toString()))
+            f.sync.receiveUpdate(f.settings.preferences.value, SyncUpdate("app_state", version, "other"))
+            assertEquals("/v1/state/app-state", request().path)
+            assertEquals(setOf(0), f.engine.queue.value.links)
+            assertEquals(current, f.engine.queue.value.current?.track)
+        }
+        receive(5, song)
+        assertFalse(f.engine.calls.any { it.startsWith("queue:") })
+        receive(6, song)
+        receive(7, thirdSong)
+        runCurrent(); advanceTimeBy(120_000); runCurrent()
+        assertEquals("Nothing is pushed back", 5, server.requestCount)
+    }
+
+    @Test fun emptyLinksForSameTracksRemovesLocalLinks() = runTest {
+        val f = Fixture(this)
+        val queue = listOf(song, secondSong)
+        f.engine.setQueue(queue, links = setOf(0), origin = ChangeOrigin.RESTORE)
+        f.sync.applyAppState(pairedState(song, queue, emptyList()))
+        assertEquals(emptySet<Int>(), f.engine.queue.value.links)
+        assertEquals(queue, f.engine.queue.value.entries.map { it.track })
+    }
+
+    @Test fun applyingLinkedQueueIsNotPushedBack() = runTest {
+        val f = Fixture(this)
+        val state = pairedState(secondSong, listOf(song, secondSong), linked(song, secondSong))
+        server.enqueue(remote(state))
+        f.sync.start()
+        f.sync.state.first { it.status == "Sync pull complete." }
+        request(); runCurrent()
+        assertEquals(setOf(0), f.engine.queue.value.links)
+        val signature = appStateSignature(secondSong, listOf(song, secondSong), false, "off", listOf(0))
+        assertEquals(SyncSignatures(signature, signature), f.base.get(SyncBase.APP_STATE, f.target))
+        f.engine.calls.clear()
+        server.enqueue(MockResponse().setBody(buildJsonObject { put("version", 10); put("data", state) }.toString()))
+        f.sync.receiveUpdate(f.settings.preferences.value, SyncUpdate("app_state", 10, "other"))
+        assertFalse(f.engine.calls.any { it.startsWith("queue:") })
+        runCurrent(); advanceTimeBy(120_000); runCurrent()
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun reconnectToOldClientCopyOfPlayingPairDoesNotSeekBack() = runTest {
+        val f = Fixture(this, online = true)
+        val stored = java.util.concurrent.atomic.AtomicReference(JsonObject(emptyMap()))
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse = when {
+                request.path == "/v1/ws" -> MockResponse().withWebSocketUpgrade(object : WebSocketListener() {})
+                request.path == "/v1/state/app-state" && request.method == "PUT" -> {
+                    stored.set(JsonObject(json(request.body.readUtf8())["data"]!!.jsonObject - "queue_links" + ("position" to JsonPrimitive(3_000))))
+                    f.engine.player.value = f.engine.player.value.copy(anchorPositionMs = 23_000)
+                    MockResponse().setBody("{}")
+                }
+                else -> MockResponse().setBody(buildJsonObject { put("version", 1); put("app_state", stored.get()) }.toString())
+            }
+        }
+        f.engine.setQueue(listOf(song, secondSong), links = setOf(0), origin = ChangeOrigin.RESTORE)
+        f.engine.player.value = f.engine.player.value.copy(status = PlaybackStateType.PLAYING, playRequested = true)
+        f.sync.start()
+        f.sync.state.first { it.realtimeConnected }
+        assertEquals("seeked back while playing: ${f.engine.calls}", 23_000L, f.engine.positionMs())
+        assertEquals(setOf(0), f.engine.queue.value.links)
+    }
+
+    private fun pair(first: String, second: String) = buildJsonObject {
+        put("first_source", "jellyfin"); put("first_track_id", first); put("second_source", "jellyfin"); put("second_track_id", second)
+    }
+    private fun pairedPlaylists(name: String, vararg pairs: JsonObject) = JsonArray(playlistsJson(name).map {
+        JsonObject(it.jsonObject + ("pairs" to JsonArray(pairs.toList())))
+    })
+    private val pairAB = pair("a", "b")
+    /** The older app imported [remote] but dropped its pairs, and recorded both copies as in sync. */
+    private suspend fun Fixture.syncedByOlderApp(remote: JsonElement = pairedPlaylists("Base", pairAB)) {
+        base.set(SyncBase.PLAYLISTS, target, playlistsSignature(remote), playlistsSignature(playlistsJson("Base")))
+        editLocalPlaylists("Base")
+    }
+    /** Sync is confirmed before playlists are selected, so an upload can come before any playlist pull. */
+    private suspend fun Fixture.startWithoutPlaylists() {
+        settings.update { it.copy(syncPlaylists = false) }
+        server.enqueue(MockResponse().setBody("{\"version\":1}"))
+        sync.start()
+        sync.state.first { it.status == "Sync completed with no selected domains." && !it.inProgress }
+        request()
+        settings.update { it.copy(syncPlaylists = true) }
+    }
+    private suspend fun Fixture.pullPlaylists(confirm: Boolean = false) {
+        sync.pull(confirm)
+        sync.state.first { it.inProgress }
+        sync.state.first { !it.inProgress }
+    }
+
+    @Test fun pairEditIsPushed() = runTest {
+        val f = Fixture(this, playlistPreferences())
+        f.editLocalPlaylists("Base"); f.connectToEmptyServer(); runCurrent()
+        server.enqueue(MockResponse().setBody("{}"))
+        f.config.playlists = pairedPlaylists("Base", pairAB)
+        f.playlists.customPlaylists.value = listOf(localPlaylist.copy(name = "Paired"))
+        advanceTimeBy(2_001); runCurrent()
+        assertEquals(pairedPlaylists("Base", pairAB), json(request().body.readUtf8())["data"])
+    }
+
+    @Test fun updatedDeviceRestoresDroppedPairs() = runTest {
+        val f = Fixture(this, playlistPreferences(), pairsRestored = false)
+        f.syncedByOlderApp()
+        server.enqueue(playlistSnapshot(pairedPlaylists("Base", pairAB)))
+        f.sync.start()
+        f.sync.state.first { it.status == "Sync pull complete." }
+        assertEquals(pairedPlaylists("Base", pairAB), f.config.playlists)
+        assertTrue(f.config.imports.isEmpty())
+        assertFalse(f.sync.state.value.playlistConfirmationRequired)
+        assertTrue(f.base.pairsRestored(f.target))
+        // Room re-emits after the restore.
+        f.playlists.customPlaylists.value = listOf(localPlaylist.copy(name = "Restored"))
+        runCurrent(); advanceTimeBy(120_000); runCurrent()
+        assertEquals("Nothing is pushed", 1, server.requestCount)
+    }
+
+    @Test fun updatedDeviceWithLocalEditsRestoresPairsAndPushesBoth() = runTest {
+        val f = Fixture(this, playlistPreferences(), pairsRestored = false)
+        f.syncedByOlderApp()
+        f.editLocalPlaylists("Renamed offline")
+        server.enqueue(playlistSnapshot(pairedPlaylists("Base", pairAB)))
+        server.enqueue(MockResponse().setBody("{}"))
+        f.sync.start()
+        f.sync.state.first { it.status == "Sync pull complete." }
+        assertEquals("/v1/snapshot", request().path)
+        val push = request()
+        assertEquals("/v1/state/playlists", push.path)
+        assertEquals(pairedPlaylists("Renamed offline", pairAB), json(push.body.readUtf8())["data"])
+        assertEquals(playlistsSignature(pairedPlaylists("Renamed offline", pairAB)), f.playlistBase())
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun updatedDeviceWithEditsOnBothSidesStillAsks() = runTest {
+        val f = Fixture(this, playlistPreferences(), pairsRestored = false)
+        f.syncedByOlderApp()
+        f.editLocalPlaylists("Phone")
+        server.enqueue(playlistSnapshot(pairedPlaylists("Desktop", pairAB)))
+        f.sync.start()
+        f.sync.state.first { it.playlistConfirmationRequired }
+        assertEquals(pairedPlaylists("Phone", pairAB), f.config.playlists)
+        assertTrue(f.config.imports.isEmpty())
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test fun restoreRunsOnceSoUnpairingSticks() = runTest {
+        val f = Fixture(this, playlistPreferences(), pairsRestored = false)
+        f.syncedByOlderApp()
+        server.enqueue(playlistSnapshot(pairedPlaylists("Base", pairAB)))
+        f.pullPlaylists(); request()
+        assertEquals(pairedPlaylists("Base", pairAB), f.config.playlists)
+        f.config.playlists = playlistsJson("Base")
+        server.enqueue(playlistSnapshot(pairedPlaylists("Base", pairAB)))
+        server.enqueue(MockResponse().setBody("{}"))
+        f.pullPlaylists(); request()
+        assertEquals(playlistsJson("Base"), f.config.playlists)
+        assertEquals("The unpaired playlist is uploaded", playlistsJson("Base"), json(request().body.readUtf8())["data"])
+    }
+
+    @Test fun restoreKeepsPairsTheUserAlreadyMade() = runTest {
+        val f = Fixture(this, playlistPreferences(), pairsRestored = false)
+        f.syncedByOlderApp()
+        val own = pairedPlaylists("Base", pair("b", "c"))
+        f.config.playlists = own
+        server.enqueue(playlistSnapshot(pairedPlaylists("Base", pairAB)))
+        server.enqueue(MockResponse().setBody("{}"))
+        f.pullPlaylists(); request()
+        assertEquals(own, f.config.playlists)
+        assertEquals(own, json(request().body.readUtf8())["data"])
+    }
+
+    @Test fun firstUploadAfterUpdateRestoresBeforePushing() = runTest {
+        val f = Fixture(this, playlistPreferences(), pairsRestored = false)
+        f.startWithoutPlaylists()
+        assertFalse(f.base.pairsRestored(f.target))
+        f.syncedByOlderApp()
+        val available = java.util.concurrent.atomic.AtomicBoolean(false)
+        val uploads = kotlinx.coroutines.channels.Channel<JsonElement?>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse = when {
+                request.method == "PUT" -> { uploads.trySend(json(request.body.readUtf8())["data"]); MockResponse().setBody("{}") }
+                available.get() -> playlistSnapshot(pairedPlaylists("Base", pairAB))
+                else -> MockResponse().setResponseCode(503)
+            }
+        }
+        f.editLocalPlaylists("Edited"); runCurrent()
+        // The first attempt and two retries.
+        awaitRequestCount(4)
+        assertTrue("Nothing is pushed without a snapshot", uploads.tryReceive().isFailure)
+        assertFalse(f.base.pairsRestored(f.target))
+        assertEquals(playlistsJson("Edited"), f.config.playlists)
+
+        available.set(true)
+        val upload = async { uploads.receive() }
+        withContext(Dispatchers.Default) {
+            withTimeout(5_000) { while (!upload.isCompleted) { testScheduler.advanceTimeBy(2_001); testScheduler.runCurrent(); delay(10) } }
+        }
+        assertEquals(pairedPlaylists("Edited", pairAB), upload.await())
+        assertTrue(f.base.pairsRestored(f.target))
+    }
+
+    @Test fun restoreRunsForEachAccountOnTheSameServer() = runTest {
+        val f = Fixture(this, playlistPreferences(), pairsRestored = false)
+        val accountA = f.settings.preferences.value
+        f.settings.update { it.copy(authToken = "account B") }
+        server.enqueue(playlistSnapshot(JsonArray(emptyList())))
+        f.pullPlaylists(); request()
+        assertTrue(f.base.pairsRestored(syncBaseTarget(f.settings.preferences.value)))
+        assertFalse(f.base.pairsRestored(f.target))
+
+        f.settings.update { accountA }
+        f.startWithoutPlaylists()
+        f.syncedByOlderApp()
+        server.enqueue(playlistSnapshot(pairedPlaylists("Base", pairAB)))
+        server.enqueue(MockResponse().setBody("{}"))
+        f.editLocalPlaylists("Edited"); runCurrent()
+        assertEquals("/v1/snapshot", request().path)
+        val push = request()
+        assertEquals("/v1/state/playlists", push.path)
+        assertEquals("Bearer secret", push.getHeader("Authorization"))
+        assertEquals(pairedPlaylists("Edited", pairAB), json(push.body.readUtf8())["data"])
+    }
+
+    @Test fun uploadExportedBeforeTheRestoreIsNotSent() = runTest {
+        val f = Fixture(this, playlistPreferences(), pairsRestored = false)
+        f.startWithoutPlaylists()
+        f.syncedByOlderApp()
+        server.enqueue(playlistSnapshot(pairedPlaylists("Base", pairAB)))
+        server.enqueue(MockResponse().setBody("{}"))
+        f.editLocalPlaylists("Edited"); runCurrent()
+        assertEquals("/v1/snapshot", request().path)
+        assertEquals(pairedPlaylists("Edited", pairAB), json(request().body.readUtf8())["data"])
+    }
+
+    @Test fun failedRestoreIsNotMarkedAndRunsAgain() = runTest {
+        val f = Fixture(this, playlistPreferences(), pairsRestored = false)
+        f.syncedByOlderApp()
+        val before = f.base.get(SyncBase.PLAYLISTS, f.target)
+        f.config.onImportPairs = { error("disk full") }
+        server.enqueue(playlistSnapshot(pairedPlaylists("Base", pairAB)))
+        f.pullPlaylists()
+        assertFalse(f.base.pairsRestored(f.target))
+        assertEquals(before, f.base.get(SyncBase.PLAYLISTS, f.target))
+        assertEquals(playlistsJson("Base"), f.config.playlists)
+        f.config.onImportPairs = {}
+        server.enqueue(playlistSnapshot(pairedPlaylists("Base", pairAB)))
+        f.pullPlaylists()
+        assertEquals(pairedPlaylists("Base", pairAB), f.config.playlists)
+        assertTrue(f.base.pairsRestored(f.target))
+        assertEquals("Never pushed", 2, server.requestCount)
+    }
+
+    @Test fun lostConnectionDuringRestoreDoesNotUndoMarkedPairs() = runTest {
+        val f = Fixture(this, playlistPreferences(), pairsRestored = false)
+        f.startWithoutPlaylists(); runCurrent()
+        f.syncedByOlderApp()
+        val marked = CompletableDeferred<Unit>()
+        val proceed = CompletableDeferred<Unit>()
+        f.base.onPairsRestored = { marked.complete(Unit); proceed.await() }
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {}))
+        server.enqueue(playlistSnapshot(pairedPlaylists("Base", pairAB)))
+        f.network.value = true
+        marked.await()
+        f.network.value = false; runCurrent()
+        proceed.complete(Unit)
+        f.config.transaction.withLock { assertEquals(pairedPlaylists("Base", pairAB), f.config.playlists) }
+        assertTrue(f.base.pairsRestored(f.target))
+    }
+
+    @Test fun failedImportAfterRestoreKeepsRestoredPairs() = runTest {
+        val f = Fixture(this, playlistPreferences(), pairsRestored = false)
+        f.syncedByOlderApp()
+        f.config.onImport = { error("disk full") }
+        server.enqueue(playlistSnapshot(pairedPlaylists("Desktop", pairAB)))
+        f.pullPlaylists()
+        assertTrue(f.base.pairsRestored(f.target))
+        assertEquals("Marked, so the pairs must have been kept", pairedPlaylists("Base", pairAB), f.config.playlists)
+        assertEquals(playlistsSignature(f.config.playlists), f.base.get(SyncBase.PLAYLISTS, f.target)?.local)
+        assertEquals(1, server.requestCount)
     }
 
     @Test fun `playlist signature ignores exporter formatting but not content`() {

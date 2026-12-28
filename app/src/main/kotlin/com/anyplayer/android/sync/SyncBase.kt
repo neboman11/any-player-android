@@ -38,6 +38,9 @@ interface SyncBaseStore {
     suspend fun recordVersion(target: String, version: Long)
     suspend fun clear(target: String)
     suspend fun legacyTargets(): Set<String>
+    /** Whether [restorePairs] has finished for this account. Survives [clear]. */
+    suspend fun pairsRestored(target: String): Boolean
+    suspend fun markPairsRestored(target: String)
 }
 
 @Singleton
@@ -73,6 +76,12 @@ class SharedPreferencesSyncBaseStore @Inject constructor(@ApplicationContext pri
     override suspend fun legacyTargets(): Set<String> = withContext(Dispatchers.IO) {
         SyncBase.entries.mapNotNull { prefs.getString(it.keyPrefix + KEY_TARGET, null) }
             .filterNot { '#' in it }.toSet()
+    }
+    override suspend fun pairsRestored(target: String): Boolean = withContext(Dispatchers.IO) {
+        prefs.getBoolean("pairs_restored_$target", false)
+    }
+    override suspend fun markPairsRestored(target: String) = withContext(Dispatchers.IO) {
+        prefs.edit().putBoolean("pairs_restored_$target", true).apply()
     }
     private companion object {
         // Retain legacy storage so the first snapshot can verify and re-key old agreements.

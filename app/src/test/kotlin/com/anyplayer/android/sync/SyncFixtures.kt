@@ -9,6 +9,7 @@ import java.io.InputStream
 import java.lang.reflect.Proxy
 import kotlin.random.Random
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 
 internal inline fun <reified T> unused(): T = Proxy.newProxyInstance(T::class.java.classLoader, arrayOf(T::class.java)) { _, method, _ ->
@@ -66,6 +67,8 @@ internal class FakeSyncBase : SyncBaseStore {
     val values = MutableStateFlow<Map<Pair<SyncBase, String>, String>>(emptyMap())
     private val versions = mutableMapOf<String, Long>()
     private val localValues = mutableMapOf<Pair<SyncBase, String>, String>()
+    private val restoredTargets = mutableSetOf<String>()
+    var onPairsRestored: suspend () -> Unit = {}
     override suspend fun get(domain: SyncBase, target: String) = values.value[domain to target]?.let {
         SyncSignatures(it, localValues[domain to target] ?: it)
     }
@@ -81,6 +84,11 @@ internal class FakeSyncBase : SyncBaseStore {
         versions.remove(target)
     }
     override suspend fun legacyTargets() = values.value.keys.map { it.second }.filterNot { '#' in it }.toSet()
+    override suspend fun pairsRestored(target: String) = target in restoredTargets
+    override suspend fun markPairsRestored(target: String) {
+        restoredTargets += target
+        onPairsRestored()
+    }
 }
 
 internal class FakePlayerSettings : PlayerSettingsStore {
@@ -96,13 +104,26 @@ internal class FakePlaylists : PlaylistRepository by unused<PlaylistRepository>(
     override suspend fun unlinkSong(playlistId: String, song: SongKey) = Unit
 }
 
-/** [playlists] stands in for Room: REPLACE_ALL imports replace it and exports return it. */
+/** [playlists] stands in for Room: REPLACE_ALL imports replace it, exports return it and a failed [inTransaction] undoes it. */
 internal class FakeConfig : ConfigFiles {
     val imports = mutableListOf<Pair<JsonElement, MergePolicy>>()
     val transaction = kotlinx.coroutines.sync.Mutex()
     var playlists: JsonElement = JsonArray(emptyList())
     var summary = ImportSummary()
     var onImport: suspend () -> Unit = {}
+    var onImportPairs: suspend () -> Unit = {}
+    suspend fun inTransaction(block: suspend () -> Unit) = transaction.withLock {
+        val before = playlists
+        try { block() } catch (e: Throwable) { playlists = before; throw e }
+    }
+    override suspend fun importMissingPairs(playlists: JsonElement) {
+        val remote = playlists.jsonArray.associate { it.jsonObject.getValue("playlist").jsonObject.string("id") to it.jsonObject["pairs"] }
+        this.playlists = JsonArray(this.playlists.jsonArray.map { it.jsonObject }.map { entry ->
+            val pairs = remote[entry.getValue("playlist").jsonObject.string("id")]
+            if ("pairs" in entry || pairs == null) entry else JsonObject(entry + ("pairs" to pairs))
+        })
+        onImportPairs()
+    }
     override suspend fun importJson(config: JsonElement, policy: MergePolicy, dryRun: Boolean): ImportSummary {
         check(!dryRun); onImport(); imports += config to policy
         if (policy == MergePolicy.REPLACE_ALL) playlists = normalize(config.jsonObject.getValue("custom_playlists"))

@@ -64,7 +64,7 @@ class DefaultSyncEngine internal constructor(
         CoroutineScope(SupervisorJob() + Dispatchers.IO), Dispatchers.Main.immediate,
         { System.nanoTime() / 1_000_000 }, { jitterBase -> Random.nextLong((jitterBase * 3 / 4).coerceAtLeast(1), jitterBase + 1) },
         imports, base, { block -> database.withTransaction { block() } },
-        database.invalidationTracker.createFlow("custom_playlists", "playlist_tracks", "union_playlist_sources"))
+        database.invalidationTracker.createFlow("custom_playlists", "playlist_tracks", "union_playlist_sources", "playlist_song_links"))
 
     private val mutableState = MutableStateFlow(SyncUiState())
     override val state: StateFlow<SyncUiState> = mutableState.asStateFlow()
@@ -271,8 +271,9 @@ class DefaultSyncEngine internal constructor(
                 if (local != agreed?.local) pushAppState(preferences)
                 return
             }
-            if (reconnect && engine.player.value.playRequested && remoteSignature(data) == local) {
-                base.set(SyncBase.APP_STATE, target, local)
+            // A sender that does not know links leaves them out, but still holds this queue.
+            if (reconnect && engine.player.value.playRequested && remoteSignature(data, missingLinks = engine.queue.value.links) == local) {
+                base.set(SyncBase.APP_STATE, target, remoteSignature(data), local)
                 return
             }
         }
@@ -281,11 +282,14 @@ class DefaultSyncEngine internal constructor(
 
     private fun localSignature(): String {
         val q = engine.queue.value
-        return appStateSignature(q.current?.track, q.entries.map { it.track }, q.shuffle, q.repeat.name.lowercase())
+        return appStateSignature(q.current?.track, q.entries.map { it.track }, q.shuffle, q.repeat.name.lowercase(), q.links.toList())
     }
 
-    private fun remoteSignature(data: JsonObject) = appStateSignature(decodeTrack(data["current_track"]),
-        (data["queue"] as? JsonArray)?.mapNotNull(::decodeTrack).orEmpty(), data.boolean("shuffle"), remoteRepeat(data).name.lowercase())
+    private fun remoteSignature(data: JsonObject, missingLinks: Set<Int> = emptySet()): String {
+        val queue = (data["queue"] as? JsonArray)?.mapNotNull(::decodeTrack).orEmpty()
+        return appStateSignature(decodeTrack(data["current_track"]), queue, data.boolean("shuffle"), remoteRepeat(data).name.lowercase(),
+            (decodeQueueLinks(data, queue) ?: missingLinks).toList())
+    }
 
     /** All playback commands execute together on Main, preserving the legacy ordering. False when nothing was applied. */
     internal suspend fun applyAppState(data: JsonObject, preserveEmpty: Boolean = false): Boolean = withContext(Dispatchers.IO) {
@@ -293,15 +297,21 @@ class DefaultSyncEngine internal constructor(
         val remoteQueue = (data["queue"] as? JsonArray)?.mapNotNull(::decodeTrack).orEmpty()
         if (preserveEmpty && current == null && remoteQueue.isEmpty()) return@withContext false
         suppressUntil = now() + ECHO_WINDOW_MS
-        val tracks = if (current != null && remoteQueue.none { sameTrack(it, current) }) listOf(current) + remoteQueue else remoteQueue
+        val prepend = current != null && remoteQueue.none { sameTrack(it, current) }
+        val tracks = if (prepend) listOf(current) + remoteQueue else remoteQueue
+        val remoteLinks = decodeQueueLinks(data, remoteQueue)?.let { links -> if (prepend) links.mapTo(LinkedHashSet()) { it + 1 } else links }
         withContext(applyDispatcher) {
             data.number("volume")?.let { engine.setVolume(it.toInt(), ChangeOrigin.SYNC) }
             data.boolean("shuffle")?.takeIf { it != engine.queue.value.shuffle }?.let { engine.setShuffle(it, ChangeOrigin.SYNC) }
             engine.setRepeat(remoteRepeat(data), ChangeOrigin.SYNC)
             val local = engine.queue.value
             if (current != null) {
-                if (tracks != local.entries.map { it.track } || local.current?.track != current) {
-                    engine.setQueue(tracks, tracks.indexOfFirst { sameTrack(it, current) }.coerceAtLeast(0), autoPlay = false, origin = ChangeOrigin.SYNC)
+                val localTracks = local.entries.map { it.track }
+                // A sender that does not know links must not remove them from the same songs.
+                val links = remoteLinks ?: if (tracks.map { it.songKey() } == localTracks.map { it.songKey() }) local.links else emptySet()
+                if (tracks != localTracks || local.current?.track != current || links != local.links) {
+                    engine.setQueue(tracks, tracks.indexOfFirst { sameTrack(it, current) }.coerceAtLeast(0), autoPlay = false,
+                        origin = ChangeOrigin.SYNC, links = links)
                 }
             } else if (remoteQueue.isEmpty() && local.entries.isNotEmpty()) {
                 engine.setQueue(emptyList(), autoPlay = false, origin = ChangeOrigin.SYNC)
@@ -374,6 +384,7 @@ class DefaultSyncEngine internal constructor(
             var decision = PlaylistMerge.UNCHANGED
             applied = imports.apply {
                 var summary: ImportSummary? = null
+                if (preferences.syncPlaylists) restorePairsOnce(snapshot, target)
                 // Merge reads, REPLACE_ALL and the resulting local base share the importer's Room transaction.
                 // A concurrent writer therefore lands before the comparison or after the recorded import.
                 playlistTransaction {
@@ -405,6 +416,14 @@ class DefaultSyncEngine internal constructor(
         lastSyncVersion = maxOf(lastSyncVersion, snapshot.number("version") ?: lastSyncVersion)
         snapshot.number("version")?.let { base.recordVersion(target, it) }
         return applied
+    }
+
+    /**
+     * Uses a transaction of its own that cannot be cancelled: a failed import or a dropped connection must
+     * not roll the pairs back once the target is marked as restored.
+     */
+    private suspend fun restorePairsOnce(snapshot: JsonObject, target: String) = withContext(NonCancellable) {
+        playlistTransaction { restorePairs(snapshot, target, base, config) }
     }
 
     private suspend fun adoptLegacyBases(snapshot: JsonObject, preferences: SyncPreferences) {
@@ -634,13 +653,23 @@ class DefaultSyncEngine internal constructor(
 
         suspend fun push(preferences: SyncPreferences, data: JsonElement? = null): Boolean {
             throttle()
-            val payload = data ?: export()
-            pendingTarget = syncBaseTarget(preferences)
-            val success = domainPush { client.push(preferences, namespace, settings.clientId(), payload) }
+            val target = syncBaseTarget(preferences)
+            pendingTarget = target
+            var payload = data
+            val success = domainPush {
+                if (domain == SyncBase.PLAYLISTS && !base.pairsRestored(target)) {
+                    // Uploading first would erase the pairs an older version of this app did not import.
+                    val snapshot = client.snapshot(preferences) ?: return@domainPush false
+                    restorePairsOnce(snapshot, target)
+                    payload = null
+                }
+                val current = payload ?: export().also { payload = it }
+                client.push(preferences, namespace, settings.clientId(), current)
+            }
             // Even failed attempts are throttled: never burst on a failing server.
             lastPushAt = now()
             if (success) {
-                record(syncBaseTarget(preferences), payload)
+                record(target, checkNotNull(payload))
                 retryJob?.cancel()
                 retryJob = null
                 retryDelay = MIN_PUSH_INTERVAL_MS
@@ -800,14 +829,19 @@ internal data class AppStateSyncPayload(
     val duration: Long,
     val currentTrack: Track? = null,
     val queue: List<Track> = emptyList(),
+    val links: List<Int> = emptyList(),
+    val queueLinks: JsonArray = JsonArray(emptyList()),
 ) {
     fun toJson(includeQueue: Boolean = true): JsonObject = buildJsonObject {
         put("state", state); put("shuffle", shuffle); put("repeat_mode", repeatMode)
         put("volume", volume); put("position", position); put("duration", duration)
         currentTrack?.let { put("current_track", AppJson.encodeToJsonElement(Track.serializer(), it)) }
-        if (includeQueue && queue.isNotEmpty()) put("queue", JsonArray(queue.map { AppJson.encodeToJsonElement(Track.serializer(), it) }))
+        if (includeQueue && queue.isNotEmpty()) {
+            put("queue", JsonArray(queue.map { AppJson.encodeToJsonElement(Track.serializer(), it) }))
+            put("queue_links", queueLinks)
+        }
     }
-    fun signature() = appStateSignature(currentTrack, queue, shuffle, repeatMode)
+    fun signature() = appStateSignature(currentTrack, queue, shuffle, repeatMode, links)
     companion object {
         fun capture(engine: PlaybackEngine): AppStateSyncPayload {
             val queue = engine.queue.value
@@ -815,7 +849,7 @@ internal data class AppStateSyncPayload(
             return AppStateSyncPayload(
                 when (player.status) { PlaybackStateType.PLAYING -> "playing"; PlaybackStateType.PAUSED -> "paused"; else -> "stopped" },
                 queue.shuffle, queue.repeat.name.lowercase(), player.volume, engine.positionMs(), player.durationMs,
-                queue.current?.track, queue.entries.map { it.track },
+                queue.current?.track, queue.entries.map { it.track }, queue.links.toList(), encodeQueueLinks(queue),
             )
         }
     }

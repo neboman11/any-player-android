@@ -65,6 +65,7 @@ internal class FakeTransfer : StateTransfer, ConfigFiles {
     override suspend fun import(input: InputStream, policy: MergePolicy, passphrase: String?, dryRun: Boolean): ImportSummary { failure?.let { error(it) }; return summary }
     override suspend fun import(input: InputStream, policy: MergePolicy, dryRun: Boolean) = summary
     override suspend fun importJson(config: JsonElement, policy: MergePolicy, dryRun: Boolean) = summary
+    override suspend fun importMissingPairs(playlists: JsonElement): Unit = error("Not exercised")
     override suspend fun exportPlaylistsJson(): JsonElement = error("Not exercised")
     override suspend fun exportProviderConfigJson(): JsonElement = error("Not exercised")
 }

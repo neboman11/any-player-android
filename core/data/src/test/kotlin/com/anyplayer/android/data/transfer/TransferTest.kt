@@ -32,6 +32,10 @@ internal class MemoryTransferStore(var data: AnyPlayerStateData = AnyPlayerState
             columnPreferences = old.columnPreferences + data.columnPreferences,
             playlistLinks = old.playlistLinks.filter { it.playlistId !in ids } + data.playlistLinks)
     }
+    override suspend fun addLinks(playlistId: String, links: List<SongLink>) {
+        data = data.copy(playlistLinks = data.playlistLinks +
+            links.map { PlaylistSongLink(playlistId, it.first.source, it.first.id, it.second.source, it.second.id) })
+    }
 }
 internal class MemoryConnections(initial: Map<SourceType, StoredConnection> = emptyMap()) : ConnectionStore {
     override val connections = MutableStateFlow(initial)
@@ -155,6 +159,71 @@ class TransferTest {
         assertEquals(local.customPlaylists, store.data.customPlaylists)
         assertEquals(local.playlistLinks, store.data.playlistLinks)
         assertEquals(listOf("Skipped invalid song pair in playlist 'Local'"), summary.warnings)
+    }
+
+    private fun plexPair(first: String, second: String, playlist: String = "p") =
+        PlaylistSongLink(playlist, SourceType.PLEX, first, SourceType.PLEX, second)
+    private fun plexTracks(vararg ids: String) = ids.mapIndexed { i, id -> track().copy(id = id, trackId = id, position = i) }
+    private suspend fun payload(vararg pairs: PlaylistSongLink) = LegacyConfigFiles(PlaylistImporter(MemoryTransferStore(AnyPlayerStateData(
+        pairs.map { it.playlistId }.distinct().map { playlist("Remote", it) }, playlistLinks = pairs.toList()))), MemoryConnections()).exportPlaylistsJson()
+    private suspend fun MemoryTransferStore.importMissing(playlists: JsonElement) =
+        LegacyConfigFiles(PlaylistImporter(this), MemoryConnections()).importMissingPairs(playlists)
+
+    @Test fun missingPairsAreCopiedOnlyIntoUnpairedLocalPlaylists() = runTest {
+        val own = plexPair("b", "a", "kept")
+        val store = MemoryTransferStore(AnyPlayerStateData(listOf(playlist(), playlist(id = "kept")),
+            plexTracks("a", "b") + plexTracks("a", "b").map { it.copy(id = "kept-${it.id}", playlistId = "kept") }, playlistLinks = listOf(own)))
+        val before = store.data
+        store.importMissing(payload(plexPair("a", "b"), plexPair("a", "b", "kept"), plexPair("a", "b", "remote-only")))
+        assertEquals(before.copy(playlistLinks = listOf(own, plexPair("a", "b"))), store.data)
+        assertEquals("Playlists are not rewritten", 0, store.writes)
+    }
+
+    @Test fun pairOfSongRemovedFromOwnPlaylistIsNotRestored() = runTest {
+        val store = MemoryTransferStore(AnyPlayerStateData(listOf(playlist()), plexTracks("a")))
+        store.importMissing(payload(plexPair("a", "b")))
+        assertTrue(store.data.playlistLinks.isEmpty())
+        store.data = store.data.copy(playlistTracks = plexTracks("a", "b"))
+        assertTrue(store.data.playlistLinks.isEmpty())
+    }
+
+    @Test fun combinedPlaylistKeepsHiddenPairWhenRestored() = runTest {
+        val store = MemoryTransferStore(AnyPlayerStateData(listOf(playlist(type = PlaylistType.UNION))))
+        store.importMissing(payload(plexPair("a", "missing")))
+        assertEquals(listOf(plexPair("a", "missing")), store.data.playlistLinks)
+    }
+
+    @Test fun restoredChainKeepsThePartStillInOwnPlaylist() = runTest {
+        val store = MemoryTransferStore(AnyPlayerStateData(listOf(playlist()), plexTracks("a", "b")))
+        store.importMissing(payload(plexPair("a", "b"), plexPair("b", "c")))
+        assertEquals(listOf(plexPair("a", "b")), store.data.playlistLinks)
+    }
+
+    @Test fun restoreMatchesSongsByKeyAndSkipsInvalidPairs() = runTest {
+        val store = MemoryTransferStore(AnyPlayerStateData(listOf(playlist()),
+            plexTracks("a", "c") + track().copy(id = "s", trackSource = SourceType.SPOTIFY, trackId = "spotify:track:b", position = 2)))
+        store.importMissing(Json.parseToJsonElement("""[{"playlist":{"id":"p"},"pairs":[
+            {"first_source":"tidal","first_track_id":"a","second_source":"plex","second_track_id":"c"},
+            {"first_source":"plex","first_track_id":"a"},
+            "broken",
+            {"first_source":"plex","first_track_id":"a","second_source":"plex","second_track_id":"a"},
+            {"first_source":"plex","first_track_id":"a","second_source":"plex","second_track_id":"0-removed"},
+            {"first_source":"plex","first_track_id":"a","second_source":"spotify","second_track_id":"b"},
+            {"first_source":"spotify","first_track_id":"b","second_source":"plex","second_track_id":"a"}
+        ]}, {"playlist":{"id":"other"}}, null]"""))
+        // The pair with a removed song would win over a → b if it were not dropped first.
+        assertEquals(listOf(PlaylistSongLink("p", SourceType.PLEX, "a", SourceType.SPOTIFY, "b")), store.data.playlistLinks)
+    }
+
+    @Test fun unreadablePlaylistsDoNotFailTheRestore() = runTest {
+        val store = MemoryTransferStore(AnyPlayerStateData(listOf(playlist()), plexTracks("a", "b")))
+        val before = store.data
+        for (raw in listOf("null", "{}", "\"text\"", """[1, {}, {"playlist":[]}, {"playlist":{"id":{}},"pairs":[]}, {"playlist":{"id":"p"},"pairs":{}}]"""))
+            store.importMissing(Json.parseToJsonElement(raw))
+        assertEquals(before, store.data)
+        val pairs = payload(plexPair("a", "b")).jsonArray.single().jsonObject.getValue("pairs")
+        store.importMissing(buildJsonArray { add("broken"); addJsonObject { putJsonObject("playlist") { put("id", "p") }; put("pairs", pairs) } })
+        assertEquals("Only the id and pairs are needed", listOf(plexPair("a", "b")), store.data.playlistLinks)
     }
 
     @Test fun unpairedSpotifyImportPreservesPlaylistSignatureInput() = runTest {

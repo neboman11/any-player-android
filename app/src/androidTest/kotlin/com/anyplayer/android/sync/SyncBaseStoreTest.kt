@@ -1,0 +1,38 @@
+package com.anyplayer.android.sync
+
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class SyncBaseStoreTest {
+    /** Keeps the app's own preferences out of the test. */
+    private val context = object : ContextWrapper(InstrumentationRegistry.getInstrumentation().targetContext) {
+        override fun getSharedPreferences(name: String, mode: Int) = super.getSharedPreferences(TEST_FILE, mode)
+    }
+
+    @After fun tearDown() { context.deleteSharedPreferences(TEST_FILE) }
+
+    @Test fun restoredPairsAreMarkedPerAccountAndSurviveClearingTheBase() = runBlocking {
+        val a = "http://server#a"
+        val b = "http://server#b"
+        val store = SharedPreferencesSyncBaseStore(context)
+        store.markPairsRestored(b)
+        assertTrue(store.pairsRestored(b))
+        assertFalse(store.pairsRestored(a))
+        assertTrue(context.getSharedPreferences("", Context.MODE_PRIVATE).getBoolean("pairs_restored_$b", false))
+        assertTrue("A mark is not a legacy base", store.legacyTargets().isEmpty())
+        store.set(SyncBase.PLAYLISTS, b, "signature")
+        store.clear(b)
+        assertNull(store.get(SyncBase.PLAYLISTS, b))
+        assertTrue(SharedPreferencesSyncBaseStore(context).pairsRestored(b))
+    }
+
+    private companion object { const val TEST_FILE = "sync_base_store_test" }
+}

@@ -46,6 +46,13 @@ interface ConfigFiles {
     /** Sync pull: `{export_version, provider_configs, custom_playlists}` as JSON. */
     suspend fun importJson(config: JsonElement, policy: MergePolicy, dryRun: Boolean): ImportSummary
 
+    /**
+     * Copies song pairs from a sync `playlists` payload into the local playlists with the same id that have
+     * none. An own playlist only gets pairs whose songs it still contains; a combined playlist gets all of
+     * them, since its songs can return. Changes nothing else, `updatedAt` included.
+     */
+    suspend fun importMissingPairs(playlists: JsonElement)
+
     /** Sync push payloads (legacy encoding with explicit nulls). */
     suspend fun exportPlaylistsJson(): JsonElement
     suspend fun exportProviderConfigJson(): JsonElement
