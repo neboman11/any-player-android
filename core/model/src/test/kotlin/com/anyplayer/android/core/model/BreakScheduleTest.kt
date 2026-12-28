@@ -89,6 +89,48 @@ class BreakScheduleTest {
         assertEquals(s.targetUid, forward.targetUid)
         assertEquals(s.songsUntilBreak - 1, forward.songsUntilBreak)
     }
+    private fun assertPreviousBlockBounce(backPos: Int) {
+        val original = queue(8)
+        val q = original.copy(entries = original.entries.mapIndexed { i, entry ->
+            entry.copy(linkedToNext = i in 1..2)
+        })
+        val initial = BreakSchedule(enabled = true, songsUntilBreak = 4, anchorOrderPos = 0, orderVersion = q.contentVersion)
+        val atY = move(initial, q, 4)
+        assertEquals(2, atY.songsUntilBreak)
+        assertEquals(q.entryAt(7).uid, atY.targetUid)
+        val back = move(atY, q, backPos)
+        assertEquals(atY.targetUid, back.targetUid)
+        assertEquals(atY.anchorOrderPos, back.anchorOrderPos)
+        assertEquals(atY.songsUntilBreak, back.songsUntilBreak)
+        assertEquals(atY, move(back, q, 4))
+    }
+
+    @Test fun `backward bounce to middle of previous block preserves countdown`() = assertPreviousBlockBounce(2)
+
+    @Test fun `backward bounce to start of previous block preserves countdown`() = assertPreviousBlockBounce(1)
+
+    @Test fun `backward two blocks reanchors without counting`() {
+        val original = queue(8)
+        val q = original.copy(entries = original.entries.mapIndexed { i, entry ->
+            entry.copy(linkedToNext = i in 1..2)
+        })
+        val atY = move(BreakSchedule(enabled = true, songsUntilBreak = 4, anchorOrderPos = 0, orderVersion = q.contentVersion), q, 4)
+        val back = move(atY, q, 0)
+        assertEquals(0, back.anchorOrderPos)
+        assertEquals(atY.songsUntilBreak, back.songsUntilBreak)
+        assertEquals(q.entryAt(5).uid, back.targetUid)
+    }
+
+    @Test fun `backward inside anchored block preserves schedule`() {
+        val q = pairedQueue()
+        val initial = BreakSchedule(enabled = true, songsUntilBreak = 2, anchorOrderPos = 0, orderVersion = q.contentVersion)
+        val atC = move(initial, q, 3)
+        val atB = move(atC, q, 2)
+        val atA = move(atC, q, 1)
+        assertEquals(atC, atB)
+        assertEquals(atC, atA)
+    }
+
     @Test fun `content edits reanchor without counting`() {
         val q = queue(); val s = enabled(q)
         val edited = q.copy(cursor = 2, contentVersion = q.contentVersion + 1)

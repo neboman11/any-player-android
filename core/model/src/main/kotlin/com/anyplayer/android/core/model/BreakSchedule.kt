@@ -47,7 +47,10 @@ fun reduce(s: BreakSchedule, event: ScheduleEvent, queue: QueueState, random: Ra
         next = next.copy(songsUntilBreak = 3, anchorOrderPos = queue.cursor,
             orderVersion = queue.contentVersion, failedOnCurrent = true)
     } else if (!reset) {
-        val reanchor = next.orderVersion != queue.contentVersion || next.anchorOrderPos < 0 || queue.cursor < next.anchorOrderPos - 1
+        val reanchor = next.orderVersion != queue.contentVersion || next.anchorOrderPos < 0 || run {
+            val anchorBlock = queue.blockStart(next.anchorOrderPos)
+            anchorBlock > 0 && queue.cursor < queue.blockStart(anchorBlock - 1)
+        }
         val delta = if (reanchor || queue.cursor < 0) 0 else
             (next.anchorOrderPos + 1..queue.cursor).count { queue.isBlockStart(it) && !queue.entryAt(it).track.isDjFiller }
         val remaining = next.songsUntilBreak - delta
