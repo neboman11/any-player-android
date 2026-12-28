@@ -20,6 +20,34 @@ class PlaylistImporterTest {
         assertEquals(1, first.summary.tracksAdded)
     }
 
+    @Test fun renamedCopyKeepsItsPairs() {
+        val link = PlaylistSongLink("p", SourceType.PLEX, "song", SourceType.PLEX, "next")
+        val incoming = AnyPlayerStateData(
+            listOf(playlist("incoming").copy(trackCount = 2)),
+            listOf(track(), track().copy(id = "row2", trackId = "next", position = 1)),
+            playlistLinks = listOf(link),
+        )
+        val plan = planPlaylistImport(incoming, listOf(playlist()), listOf(track()), emptyList(), MergePolicy.MERGE_KEEP_LOCAL, "import")
+        val newId = plan.data.customPlaylists.single().id
+        assertNotEquals("p", newId)
+        assertEquals(listOf(link.copy(playlistId = newId)), plan.data.playlistLinks)
+    }
+
+    @Test fun pairCannotReferenceAPlaylistOutsideTheFile() {
+        val incoming = AnyPlayerStateData(playlistLinks = listOf(PlaylistSongLink("p", SourceType.PLEX, "a", SourceType.PLEX, "b")))
+        assertThrows(IllegalArgumentException::class.java) {
+            planPlaylistImport(incoming, listOf(playlist()), emptyList(), emptyList(), MergePolicy.MERGE_PREFER_IMPORT, "import")
+        }
+        val local = listOf(playlist())
+        val renamed = AnyPlayerStateData(customPlaylists = listOf(playlist("renamed")))
+        val newId = planPlaylistImport(renamed, local, emptyList(), emptyList(), MergePolicy.MERGE_KEEP_LOCAL, "import")
+            .data.customPlaylists.single().id
+        val misdirected = renamed.copy(playlistLinks = listOf(incoming.playlistLinks.single().copy(playlistId = newId)))
+        assertThrows(IllegalArgumentException::class.java) {
+            planPlaylistImport(misdirected, local, emptyList(), emptyList(), MergePolicy.MERGE_KEEP_LOCAL, "import")
+        }
+    }
+
     @Test fun preferImportKeepsIdentityAndCountsUpdates() {
         val plan = planPlaylistImport(AnyPlayerStateData(listOf(playlist("incoming")), listOf(track())), listOf(playlist()), listOf(track()), emptyList(), MergePolicy.MERGE_PREFER_IMPORT, "import")
         assertEquals("p", plan.data.customPlaylists.single().id)

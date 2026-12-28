@@ -62,7 +62,19 @@ class LegacyConfigFiles @Inject constructor(
                 UnionPlaylistSource(stableId(if (occurrence == 0) key else "$key:occurrence:$occurrence"), s.unionPlaylistId, source, s.sourcePlaylistId, s.position, iso(s.addedAt))
             }
         }
-        val summary = importer.import(AnyPlayerStateData(playlists, tracks, sources), policy, dryRun, "cfg", validateCustomReferences = false)
+        val links = config.customPlaylists.flatMap { entry ->
+            entry.pairs.mapNotNull { pair ->
+                val first = pair.firstSource.toConfigSourceTypeOrNull()
+                val second = pair.secondSource.toConfigSourceTypeOrNull()
+                if (first == null || second == null) {
+                    warnings += "Unknown source in song pair; skipped"
+                    null
+                } else {
+                    PlaylistSongLink(entry.playlist.id, first, pair.firstTrackId, second, pair.secondTrackId)
+                }
+            }
+        }
+        val summary = importer.import(AnyPlayerStateData(playlists, tracks, sources, playlistLinks = links), policy, dryRun, "cfg", validateCustomReferences = false)
         var imported = 0
         if (config.providerConfigs.spotify?.clientId != null || config.providerConfigs.spotify?.redirectUri != null)
             warnings += "Spotify client_id/redirect_uri in config are app build settings — skipped"
@@ -74,19 +86,23 @@ class LegacyConfigFiles @Inject constructor(
             }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) { warnings += "Provider connection import error (playlists were still imported): ${error.message ?: "unknown"}" }
-        return summary.copy(connectionsImported = imported, warnings = warnings)
+        return summary.copy(connectionsImported = imported, warnings = summary.warnings + warnings)
     }
 
     override suspend fun exportPlaylistsJson(): JsonElement = withContext(Dispatchers.IO) {
         val data = importer.snapshot()
         val tracks = data.playlistTracks.groupBy { it.playlistId }
         val sources = data.unionPlaylistSources.groupBy { it.unionPlaylistId }
+        val links = data.playlistLinks.groupBy({ it.playlistId }, { it.toSongLink() })
         var trackId = 0
         var sourceId = 0
         val entries = data.customPlaylists.map { p ->
             ConfigCustomPlaylist(ConfigPlaylistEntry(p.id, p.name, p.description, p.imageUrl, epoch(p.createdAt), epoch(p.updatedAt), p.trackCount, p.playlistType.name.lowercase(), p.isDistinct),
                 tracks[p.id].orEmpty().sortedBy { it.position }.map { t -> ConfigTrack(++trackId, t.playlistId, t.trackSource.name.lowercase(), t.trackId, t.position, epoch(t.addedAt), t.title, t.artist, t.album, t.durationMs, t.imageUrl) },
-                sources[p.id].orEmpty().sortedBy { it.position }.map { s -> ConfigUnionSource(++sourceId, s.unionPlaylistId, s.sourceType.name.lowercase(), s.sourcePlaylistId, s.position, epoch(s.addedAt)) })
+                sources[p.id].orEmpty().sortedBy { it.position }.map { s -> ConfigUnionSource(++sourceId, s.unionPlaylistId, s.sourceType.name.lowercase(), s.sourcePlaylistId, s.position, epoch(s.addedAt)) },
+                links[p.id].orEmpty().sortedWith(SongLinks.ORDER).map {
+                    ConfigSongPair(it.first.source.name.lowercase(), it.first.id, it.second.source.name.lowercase(), it.second.id)
+                })
         }
         syncJson.encodeToJsonElement(entries)
     }

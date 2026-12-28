@@ -91,6 +91,26 @@ class RoomTransferTest {
         assertEquals("other", db.customPlaylistDao().sources("u2").single().sourcePlaylistId)
     }
 
+    @Test fun importWithoutPairsClearsRetainedPlaylistLinks() = runBlocking {
+        val importer = PlaylistImporter(db)
+        val transfer = LegacyStateTransfer(importer, Connections(), "test")
+        val dao = db.customPlaylistDao()
+        val a = track.copy(id = "a", trackId = "A")
+        val b = track.copy(id = "b", trackId = "B", position = 1)
+        val link = PlaylistSongLink("p", SourceType.PLEX, "A", SourceType.PLEX, "B")
+        val original = AnyPlayerStateData(listOf(playlist.copy(trackCount = 2)), listOf(a, b), playlistLinks = listOf(link))
+        transfer.import(signed(original).byteInputStream(), MergePolicy.REPLACE_ALL, null, false)
+        assertEquals(listOf(SongLinkEntity("p", SourceType.PLEX, "A", SourceType.PLEX, "B")), dao.links("p"))
+        assertEquals(listOf(link), importer.snapshot().playlistLinks)
+
+        transfer.import(signed(AnyPlayerStateData(listOf(playlist), listOf(a))).byteInputStream(),
+            MergePolicy.MERGE_PREFER_IMPORT, null, false)
+        assertEquals(listOf("A"), dao.tracks("p").map { it.trackId })
+        dao.insertTracks(listOf(b.toEntity()))
+        assertEquals(listOf("A", "B"), dao.tracks("p").map { it.trackId })
+        assertTrue(dao.links("p").isEmpty())
+    }
+
     @Test fun dryRunDoesNotMutateRoomOrConnections() = runBlocking {
         val connections = Connections()
         val transfer = LegacyStateTransfer(PlaylistImporter(db), connections, "test")

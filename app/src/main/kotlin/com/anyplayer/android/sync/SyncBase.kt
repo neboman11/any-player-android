@@ -89,30 +89,54 @@ internal fun syncBaseTarget(preferences: SyncPreferences): String =
 internal fun sameTrack(a: Track, b: Track) = a.id == b.id && a.source == b.source
 
 /**
- * Queue content only (current track, queue, shuffle, repeat), normalized the way remote state is
+ * Queue content only (current track, queue, shuffle, repeat, links), normalized the way remote state is
  * applied: a current track missing from the queue is prepended. Transport (state, position, volume)
  * is excluded because it changes continuously.
  */
-internal fun appStateSignature(current: Track?, queue: List<Track>, shuffle: Boolean?, repeat: String): String {
-    val tracks = if (current != null && queue.none { sameTrack(it, current) }) listOf(current) + queue else queue
-    val parts = listOf(shuffle.toString(), repeat, current?.let { "${it.source}:${it.id}" }.orEmpty()) +
-        tracks.map { "${it.source}:${it.id}" }
-    return sha256(parts.joinToString("\u0000"))
+internal fun appStateSignature(current: Track?, queue: List<Track>, shuffle: Boolean?, repeat: String, links: List<Int> = emptyList()): String {
+    val prepended = current?.takeIf { track -> queue.none { sameTrack(it, track) } }
+    return sha256(buildString {
+        append(shuffle).append('\u0000').append(repeat).append('\u0000')
+        if (current != null) append(current.source).append(':').append(current.id)
+        if (prepended != null) append('\u0000').append(prepended.source).append(':').append(prepended.id)
+        for (track in queue) append('\u0000').append(track.source).append(':').append(track.id)
+        if (links.isNotEmpty()) {
+            append("\u0000links:")
+            val offset = if (prepended == null) 0 else 1
+            links.forEachIndexed { index, link ->
+                if (index != 0) append(',')
+                append(link + offset)
+            }
+        }
+    })
 }
 
 /**
  * Playlists namespace content, independent of the exporting client's formatting: playlists ordered by id,
- * tracks and union sources by position, file-local row `id`s and null fields dropped, keys sorted. A
- * missing namespace is the empty list.
+ * tracks and union sources by position, song pairs by endpoint, file-local row `id`s and null fields
+ * dropped, keys sorted. Empty pairs are omitted. A missing namespace is the empty list.
  */
 internal fun playlistsSignature(playlists: JsonElement?): String {
     fun rows(element: JsonElement?) = JsonArray((element as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
         .sortedBy { it.number("position") }.map { JsonObject(it - "id") })
     val entries = (playlists as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
-        .map { JsonObject(it + mapOf("tracks" to rows(it["tracks"]), "union_sources" to rows(it["union_sources"]))) }
+        .map { entry ->
+            val pairs = (entry["pairs"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+            JsonObject(entry.toMutableMap().apply {
+                put("tracks", rows(entry["tracks"]))
+                put("union_sources", rows(entry["union_sources"]))
+                if (pairs.isEmpty()) remove("pairs") else put("pairs", JsonArray(pairs.sortedWith(pairOrder)))
+            })
+        }
         .sortedBy { (it["playlist"] as? JsonObject)?.string("id") }
     return sha256(canonical(JsonArray(entries)).toString())
 }
+
+// SongLinks.ORDER expressed on wire values so unrecognized sources can still be signed.
+private val pairOrder = compareBy<JsonObject>(
+    { it.string("first_source") }, { it.string("first_track_id") },
+    { it.string("second_source") }, { it.string("second_track_id") },
+)
 
 /** The settings namespace as this device pushes it. */
 internal fun settingsJson(normalizationEnabled: Boolean, normalizationStrict: Boolean) = buildJsonObject {

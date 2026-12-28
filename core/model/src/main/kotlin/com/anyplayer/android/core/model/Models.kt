@@ -61,6 +61,15 @@ data class PlaylistTrack(
 )
 
 @Serializable
+data class PlaylistSongLink(
+    val playlistId: String,
+    val firstSource: SourceType,
+    val firstTrackId: String,
+    val secondSource: SourceType,
+    val secondTrackId: String,
+)
+
+@Serializable
 data class UnionPlaylistSource(
     val id: String,
     val unionPlaylistId: String,

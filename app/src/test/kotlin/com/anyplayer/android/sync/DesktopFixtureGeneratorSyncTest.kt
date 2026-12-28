@@ -17,7 +17,10 @@ class DesktopFixtureGeneratorSyncTest {
     private fun track(id: String, source: SourceType = SourceType.SPOTIFY, title: String = "Title $id", album: String? = null, url: String? = null) =
         Track(id = id, title = title, artist = "Artist", album = album, source = source, url = url)
 
-    private data class AppCase(val name: String, val current: Track?, val queue: List<Track>, val shuffle: Boolean?, val repeat: String)
+    private data class AppCase(
+        val name: String, val current: Track?, val queue: List<Track>, val shuffle: Boolean?, val repeat: String,
+        val links: List<Int> = emptyList(),
+    )
 
     private val appCases = listOf(
         AppCase("empty", null, emptyList(), null, "off"),
@@ -29,6 +32,8 @@ class DesktopFixtureGeneratorSyncTest {
         AppCase("no_current", null, listOf(track("x", SourceType.CUSTOM, url = "https://h/x.mp3"), track("y", SourceType.PLEX)), true, "off"),
         AppCase("unicode_ids", track("é🎵"), listOf(track("é🎵", title = "Café ☕"), track("曲-東京", SourceType.JELLYFIN), track("q\"uo\\te\n\t\u0001")), true, "one"),
         AppCase("metadata_ignored", track("a", album = "Album", title = "Other"), listOf(track("a")), false, "off"),
+        AppCase("linked_queue", track("a"), listOf(track("a"), track("b")), false, "off", listOf(0)),
+        AppCase("linked_queue_current_prepended", track("z"), listOf(track("a"), track("b")), false, "off", listOf(0)),
     )
 
     private val playlistCases: List<Pair<String, String?>> = listOf(
@@ -41,6 +46,8 @@ class DesktopFixtureGeneratorSyncTest {
         "unicode_and_escapes" to """[{"playlist":{"id":"ü","name":"Café 🎶 東京","description":"q\"uote\\back\nnl\u0001"},"tracks":[{"position":0,"title":"é","artist":"😀"}]}]""",
         "missing_playlist_id" to """[{"playlist":{"name":"no id"}},{"playlist":{"id":"a"}}]""",
         "numbers" to """[{"playlist":{"id":"n","n1":1.0,"n2":1e3,"n3":-0,"n4":12345678901234}}]""",
+        "unsorted_pairs" to """[{"playlist":{"id":"p"},"pairs":[{"first_source":"plex","first_track_id":"","second_source":"spotify","second_track_id":"c"},{"first_source":"plex","first_track_id":"𐀀","second_source":"spotify","second_track_id":"b"}]}]""",
+        "empty_pairs" to """[{"playlist":{"id":"p"},"pairs":[]}]""",
     )
 
     private val settingsCases: List<Pair<String, String>> = listOf(
@@ -73,7 +80,8 @@ class DesktopFixtureGeneratorSyncTest {
                 put("queue", JsonArray(c.queue.map { AppJson.encodeToJsonElement(Track.serializer(), it) }))
                 put("shuffle", c.shuffle)
                 put("repeat", c.repeat)
-                put("expected", appStateSignature(c.current, c.queue, c.shuffle, c.repeat))
+                if (c.links.isNotEmpty()) putJsonArray("links") { c.links.forEach { add(it) } }
+                put("expected", appStateSignature(c.current, c.queue, c.shuffle, c.repeat, c.links))
             }
         }
         val playlists = playlistCases.map { (name, input) ->

@@ -29,7 +29,8 @@ internal class MemoryTransferStore(var data: AnyPlayerStateData = AnyPlayerState
             customPlaylists = old.customPlaylists.filter { it.id !in ids } + data.customPlaylists,
             playlistTracks = old.playlistTracks.filter { it.playlistId !in ids } + data.playlistTracks,
             unionPlaylistSources = old.unionPlaylistSources.filter { it.unionPlaylistId !in ids } + data.unionPlaylistSources,
-            columnPreferences = old.columnPreferences + data.columnPreferences)
+            columnPreferences = old.columnPreferences + data.columnPreferences,
+            playlistLinks = old.playlistLinks.filter { it.playlistId !in ids } + data.playlistLinks)
     }
 }
 internal class MemoryConnections(initial: Map<SourceType, StoredConnection> = emptyMap()) : ConnectionStore {
@@ -62,6 +63,104 @@ class TransferTest {
         private val delegate = bytes.inputStream()
         override fun read(): Int { check(!store.inTransaction) { "stream read inside a transaction" }; return delegate.read() }
         override fun read(b: ByteArray, off: Int, len: Int): Int { check(!store.inTransaction) { "stream read inside a transaction" }; return delegate.read(b, off, len) }
+    }
+
+    @Test fun emptyPairsAreNotWritten() = runTest {
+        val store = MemoryTransferStore(data())
+        val files = LegacyConfigFiles(PlaylistImporter(store), MemoryConnections())
+        assertTrue(files.exportPlaylistsJson().jsonArray.none { "pairs" in it.jsonObject })
+        val output = ByteArrayOutputStream()
+        transferOf(store).export(output, ExportMode.PORTABLE, null, null)
+        val state = AppJson.parseToJsonElement(output.toString("UTF-8")).jsonObject.getValue("data").jsonObject
+        assertFalse("playlistLinks" in state)
+    }
+
+    @Test fun pairsRoundTripThroughConfigAndStateFile() = runTest {
+        val links = listOf(
+            PlaylistSongLink("p", SourceType.PLEX, "song", SourceType.SPOTIFY, "b"),
+            PlaylistSongLink("p", SourceType.SPOTIFY, "b", SourceType.PLEX, "c"),
+        )
+        val source = MemoryTransferStore(AnyPlayerStateData(
+            listOf(playlist().copy(trackCount = 3)),
+            listOf(track(), track().copy(id = "b", trackSource = SourceType.SPOTIFY, trackId = "b", position = 1),
+                track().copy(id = "c", trackId = "c", position = 2)),
+            playlistLinks = links.reversed(),
+        ))
+        val exported = LegacyConfigFiles(PlaylistImporter(source), MemoryConnections()).exportPlaylistsJson()
+        val playlist = exported.jsonArray.single().jsonObject
+        assertEquals(Json.parseToJsonElement("""[
+            {"first_source":"plex","first_track_id":"song","second_source":"spotify","second_track_id":"b"},
+            {"first_source":"spotify","first_track_id":"b","second_source":"plex","second_track_id":"c"}
+        ]"""), playlist.getValue("pairs"))
+
+        val configTarget = MemoryTransferStore()
+        val config = buildJsonObject {
+            put("export_version", 1)
+            put("provider_configs", buildJsonObject {})
+            put("custom_playlists", exported)
+        }
+        LegacyConfigFiles(PlaylistImporter(configTarget), MemoryConnections()).importJson(config, MergePolicy.REPLACE_ALL, false)
+        assertEquals(links, configTarget.data.playlistLinks)
+
+        val output = ByteArrayOutputStream()
+        transferOf(source).export(output, ExportMode.PORTABLE, null, null)
+        val state = AppJson.parseToJsonElement(output.toString("UTF-8")).jsonObject.getValue("data").jsonObject
+        assertEquals(Json.parseToJsonElement("""[
+            {"playlistId":"p","firstSource":"plex","firstTrackId":"song","secondSource":"spotify","secondTrackId":"b"},
+            {"playlistId":"p","firstSource":"spotify","firstTrackId":"b","secondSource":"plex","secondTrackId":"c"}
+        ]"""), state.getValue("playlistLinks"))
+        val stateTarget = MemoryTransferStore()
+        transferOf(stateTarget).import(output.toByteArray().inputStream(), MergePolicy.REPLACE_ALL, null, false)
+        assertEquals(links, stateTarget.data.playlistLinks)
+    }
+
+    @Test fun invalidPairsAreSkippedWithWarnings() = runTest {
+        val store = MemoryTransferStore()
+        val files = LegacyConfigFiles(PlaylistImporter(store), MemoryConnections())
+        val trackA = ConfigTrack(1, "p", "plex", "a", 0, 1700000000, "A", "Artist")
+        val tracks = listOf(trackA, trackA.copy(id = 2, trackSource = "spotify", trackId = "spotify:track:b", position = 1),
+            trackA.copy(id = 3, trackSource = "spotify", trackId = "c", position = 2))
+        val incoming = entry(tracks = tracks).copy(pairs = listOf(
+            ConfigSongPair("plex", "a", "spotify", "c"), // loses to a → b
+            ConfigSongPair("plex", "a", "spotify", "spotify:track:b"),
+            ConfigSongPair("spotify", "b", "plex", "a"), // cycle
+            ConfigSongPair("spotify", "c", "spotify", "c"),
+            ConfigSongPair("tidal", "a", "plex", "b"),
+        ))
+        val summary = files.importJson(config(incoming), MergePolicy.REPLACE_ALL, false)
+        val invalid = "Skipped invalid song pair in playlist 'Incoming'"
+        assertEquals(listOf(invalid, invalid, invalid, "Unknown source in song pair; skipped").sorted(), summary.warnings.sorted())
+        assertEquals(listOf(PlaylistSongLink("p", SourceType.PLEX, "a", SourceType.SPOTIFY, "b")), store.data.playlistLinks)
+        assertEquals("b", store.data.playlistTracks.single { it.trackSource == SourceType.SPOTIFY && it.position == 1 }.trackId)
+    }
+
+    @Test fun stateChecksIntegrityAndAppendsWarningsWhenSkippingUnknownAndInvalidPairs() = runTest {
+        val store = MemoryTransferStore()
+        val transfer = transferOf(store)
+        val aToB = PlaylistSongLink("p", SourceType.PLEX, "song", SourceType.SPOTIFY, "b")
+        val self = PlaylistSongLink("p", SourceType.PLEX, "song", SourceType.PLEX, "song")
+        val unknown = PlaylistSongLink("p", SourceType.CUSTOM, "x", SourceType.PLEX, "song")
+        val incoming = data().copy(
+            playlistTracks = listOf(track(), track().copy(id = "b", trackId = "b", trackSource = SourceType.SPOTIFY, position = 1)),
+            playlistLinks = listOf(aToB, self, unknown),
+            connections = mapOf(SourceType.SPOTIFY to ExportedConnection(SourceType.SPOTIFY, token = "raw")),
+        )
+        val seed = AnyPlayerStateEnvelope(createdAt = time, sourceApp = SourceAppInfo("android", "test"), data = incoming, integrity = Integrity(""))
+        val unsigned = AppJson.encodeToString(seed).replace("\"firstSource\":\"custom\"", "\"firstSource\":\"tidal\"")
+        val digest = StateTransferCrypto().sha256(unsigned)
+        val raw = unsigned.replace("\"sha256\":\"\"", "\"sha256\":\"$digest\"")
+        val summary = transfer.import(raw.byteInputStream(), MergePolicy.REPLACE_ALL, "pass", false)
+        assertEquals(listOf(aToB), store.data.playlistLinks)
+        assertEquals(listOf("Skipped invalid song pair in playlist 'Local'", "Unknown source in song pair; skipped",
+            "Spotify raw access token ignored by policy").sorted(), summary.warnings.sorted())
+
+        try {
+            transfer.import(raw.replace("\"tidal\"", "\"other\"").byteInputStream(), MergePolicy.REPLACE_ALL, "pass", false)
+            fail("Tampering with an unknown pair must still fail the integrity check")
+        } catch (error: IllegalArgumentException) {
+            assertEquals("Integrity check failed", error.message)
+        }
+        assertEquals(1, store.writes)
     }
 
     @Test fun statePortableRoundTripPreservesTracksColumnsAndEmptyUnion() = runTest {
