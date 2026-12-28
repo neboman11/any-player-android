@@ -124,7 +124,11 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
             Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> engine.previous()
             Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM -> engine.seekTo(position)
             else -> when (val uid = window.getOrNull(mediaItemIndex)?.uid) {
-                is Long -> { if (uid != engine.queue.value.current?.uid || engine.player.value.activeBreak != null) engine.playEntry(uid); engine.seekTo(position) }
+                is Long -> {
+                    val action = engine.queue.value.itemSeek(uid, position, engine.player.value.activeBreak != null)
+                    if (action != ItemSeek.SEEK) engine.playEntry(uid)
+                    if (action != ItemSeek.PLAY_ENTRY) engine.seekTo(position)
+                }
                 is String -> engine.seekTo(position)
             }
         }
@@ -135,8 +139,10 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
         val ids = QueueMediaIds(q)
         val resolved = mediaItems.mapNotNull { ids.resolve(it.mediaId) }
         if (resolved.isNotEmpty() && resolved.map { it.uid }.toSet() != q.entries.map { it.uid }.toSet()) {
-            engine.setQueue(resolved.map { it.track }, startIndex.coerceIn(resolved.indices), autoPlay = false)
-            if (startPositionMs != C.TIME_UNSET) engine.seekTo(startPositionMs)
+            val selection = q.withWholeBlocks(resolved, startIndex)
+            val position = selection.positionFor(resolved[startIndex.coerceIn(resolved.indices)], startPositionMs)
+            engine.setQueue(selection.entries.map { it.track }, selection.startIndex, autoPlay = false, links = selection.links)
+            if (position != C.TIME_UNSET) engine.seekTo(position)
         }
         return Futures.immediateVoidFuture()
     }
