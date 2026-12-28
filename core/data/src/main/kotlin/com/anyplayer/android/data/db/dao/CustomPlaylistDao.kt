@@ -2,6 +2,8 @@ package com.anyplayer.android.data.db.dao
 
 import androidx.room.*
 import com.anyplayer.android.core.model.PlaylistType
+import com.anyplayer.android.core.model.songKey
+import com.anyplayer.android.data.playlists.toTrack
 import com.anyplayer.android.data.db.entity.*
 import kotlinx.coroutines.flow.Flow
 
@@ -29,6 +31,23 @@ abstract class CustomPlaylistDao {
     abstract fun observeTracks(id: String): Flow<List<PlaylistTrackEntity>>
     @Query("SELECT * FROM playlist_tracks ORDER BY playlistId, position")
     abstract suspend fun allTracks(): List<PlaylistTrackEntity>
+    @Query("SELECT * FROM playlist_song_links WHERE playlistId = :id")
+    abstract suspend fun links(id: String): List<SongLinkEntity>
+    @Query("SELECT * FROM playlist_song_links")
+    abstract suspend fun allLinks(): List<SongLinkEntity>
+    @Query("SELECT * FROM playlist_song_links WHERE playlistId = :id")
+    abstract fun observeLinks(id: String): Flow<List<SongLinkEntity>>
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    abstract suspend fun insertLinks(links: List<SongLinkEntity>)
+    @Query("DELETE FROM playlist_song_links WHERE playlistId = :id")
+    abstract suspend fun clearLinks(id: String)
+
+    @Transaction
+    open suspend fun replaceLinks(id: String, links: List<SongLinkEntity>) {
+        clearLinks(id)
+        insertLinks(links.map { it.copy(playlistId = id) })
+    }
+
     @Query("SELECT * FROM union_playlist_sources WHERE unionPlaylistId = :id ORDER BY position")
     abstract suspend fun sources(id: String): List<UnionPlaylistSourceEntity>
     @Query("SELECT * FROM union_playlist_sources WHERE unionPlaylistId = :id ORDER BY position")
@@ -95,7 +114,13 @@ abstract class CustomPlaylistDao {
     open suspend fun removeAt(id: String, index: Int, now: String) {
         val rows = tracks(id).toMutableList()
         if (index !in rows.indices) return
-        rows.removeAt(index)
+        val removed = rows.removeAt(index).toTrack().songKey()
+        if (rows.none { it.toTrack().songKey() == removed }) {
+            replaceLinks(id, links(id).filterNot {
+                (it.firstSource == removed.source && it.firstTrackId == removed.id) ||
+                    (it.secondSource == removed.source && it.secondTrackId == removed.id)
+            })
+        }
         replaceTracks(id, rows)
         updateTrackCount(id, now)
     }

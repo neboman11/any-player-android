@@ -21,6 +21,7 @@ import com.anyplayer.android.data.db.entity.ProviderPlaylistPreferenceEntity
 import com.anyplayer.android.data.db.entity.QueueEntryEntity
 import com.anyplayer.android.data.db.entity.QueueMetaEntity
 import com.anyplayer.android.data.db.entity.UnionPlaylistSourceEntity
+import com.anyplayer.android.data.db.entity.SongLinkEntity
 
 @Database(
     entities = [
@@ -36,8 +37,9 @@ import com.anyplayer.android.data.db.entity.UnionPlaylistSourceEntity
         CachedTrackEntity::class,
         CachedTrackOwnerEntity::class,
         PlayOutboxEntity::class,
+        SongLinkEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 @TypeConverters(RoomTypeConverters::class)
@@ -54,7 +56,7 @@ abstract class AppDatabase : RoomDatabase() {
 
         fun create(context: Context, name: String = NAME): AppDatabase =
             Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, name)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .build()
 
         /**
@@ -77,6 +79,14 @@ abstract class AppDatabase : RoomDatabase() {
                     )
                     """.trimIndent()
                 )
+            }
+        }
+
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS `playlist_song_links` (`playlistId` TEXT NOT NULL, `firstSource` TEXT NOT NULL, `firstTrackId` TEXT NOT NULL, `secondSource` TEXT NOT NULL, `secondTrackId` TEXT NOT NULL, PRIMARY KEY(`playlistId`, `firstSource`, `firstTrackId`), FOREIGN KEY(`playlistId`) REFERENCES `custom_playlists`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_playlist_song_links_playlistId_secondSource_secondTrackId` ON `playlist_song_links` (`playlistId`, `secondSource`, `secondTrackId`)")
+                db.execSQL("ALTER TABLE `queue_entries` ADD COLUMN `linkedToNext` INTEGER NOT NULL DEFAULT 0")
             }
         }
 

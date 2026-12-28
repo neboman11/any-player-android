@@ -78,6 +78,24 @@ class MigrationTest {
     }
 
     @Test
+    fun migrate4To5KeepsQueueAndPlaylists() {
+        helper.createDatabase(DB, 4).use { db ->
+            insertPlaylist(db, "p1", "Std", "STANDARD", withDistinct = true)
+            insertTrack(db, "t1", "p1", 0)
+            db.execSQL("INSERT INTO queue_entries(uid, seq, trackJson) VALUES(1, 0, '{}'), (2, 1, '{\"id\":2}')")
+        }
+        helper.runMigrationsAndValidate(DB, 5, true, AppDatabase.MIGRATION_4_5).use { db ->
+            db.query("SELECT uid, seq, trackJson, linkedToNext FROM queue_entries ORDER BY seq").use { c ->
+                assertTrue(c.moveToNext()); assertEquals(1, c.getInt(0)); assertEquals(0, c.getInt(1)); assertEquals("{}", c.getString(2)); assertEquals(0, c.getInt(3))
+                assertTrue(c.moveToNext()); assertEquals(2, c.getInt(0)); assertEquals(1, c.getInt(1)); assertEquals("{\"id\":2}", c.getString(2)); assertEquals(0, c.getInt(3))
+                assertFalse(c.moveToNext())
+            }
+            db.query("SELECT id FROM custom_playlists").use { c -> assertTrue(c.moveToFirst()); assertEquals("p1", c.getString(0)) }
+            db.query("SELECT id FROM playlist_tracks").use { c -> assertTrue(c.moveToFirst()); assertEquals("t1", c.getString(0)) }
+        }
+    }
+
+    @Test
     fun migratedDatabase_opensWithRoomBuilder() {
         helper.createDatabase(DB, 2).use { db ->
             insertPlaylist(db, "p1", "Std", "STANDARD", withDistinct = true)

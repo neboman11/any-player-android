@@ -91,6 +91,9 @@ internal class FakePlayerSettings : PlayerSettingsStore {
 
 internal class FakePlaylists : PlaylistRepository by unused<PlaylistRepository>() {
     override val customPlaylists = MutableStateFlow<List<CustomPlaylist>>(emptyList())
+    override fun observeLinks(id: String) = flowOf(emptyList<SongLink>())
+    override suspend fun linkSongs(playlistId: String, first: SongKey, second: SongKey) = false
+    override suspend fun unlinkSong(playlistId: String, song: SongKey) = Unit
 }
 
 /** [playlists] stands in for Room: REPLACE_ALL imports replace it and exports return it. */

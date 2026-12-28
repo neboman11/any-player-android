@@ -4,11 +4,13 @@ import com.anyplayer.android.core.model.CustomPlaylist
 import com.anyplayer.android.core.model.PlaylistType
 import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.core.model.SongKey
+import com.anyplayer.android.core.model.SongLink
 import com.anyplayer.android.core.model.UnionPlaylistSource
 import kotlinx.coroutines.flow.Flow
 
 /** Tracks to hand to the playback engine (`setQueue(tracks, startIndex)`). */
-data class PlaybackSelection(val tracks: List<Track>, val startIndex: Int)
+data class PlaybackSelection(val tracks: List<Track>, val startIndex: Int, val links: Set<Int> = emptySet())
 
 /**
  * Custom STANDARD/UNION playlists (legacy CustomPlaylistEngine semantics, without any playback
@@ -22,6 +24,9 @@ interface PlaylistRepository {
     /** STANDARD: stored tracks. UNION: cached materialization (empty until materialized). */
     fun observeTracks(id: String): Flow<List<Track>>
     fun observeUnionSources(id: String): Flow<List<UnionPlaylistSource>>
+    fun observeLinks(id: String): Flow<List<SongLink>>
+    suspend fun linkSongs(playlistId: String, first: SongKey, second: SongKey): Boolean
+    suspend fun unlinkSong(playlistId: String, song: SongKey)
 
     suspend fun create(name: String, type: PlaylistType): CustomPlaylist
     suspend fun rename(id: String, name: String)

@@ -44,6 +44,33 @@ class RoomPlaylistRepository @Inject constructor(
         }
     }.flowOn(Dispatchers.Default)
     override fun observeUnionSources(id: String) = dao.observeSources(id).map { rows -> rows.map { it.toModel() } }
+    override fun observeLinks(id: String) = dao.observeLinks(id).map { rows -> rows.map { it.toModel() }.sortedWith(SongLinks.ORDER) }
+
+    override suspend fun linkSongs(playlistId: String, first: SongKey, second: SongKey): Boolean = locked(playlistId) {
+        db.withTransaction {
+            val playlist = dao.get(playlistId) ?: return@withTransaction false
+            val tracks = if (playlist.playlistType == PlaylistType.UNION) {
+                cache.tracks("u:$playlistId").map { AppJson.decodeFromString<Track>(it.trackJson) }
+            } else dao.tracks(playlistId).map { it.toTrack() }
+            val updated = SongLinks.add(dao.links(playlistId).map { it.toModel() }, tracks, SongLink(first, second))
+                ?: return@withTransaction false
+            dao.replaceLinks(playlistId, updated.map { it.toEntity(playlistId) })
+            dao.touch(playlistId, Instant.now().toString())
+            true
+        }
+    }
+
+    override suspend fun unlinkSong(playlistId: String, song: SongKey) = locked(playlistId) {
+        db.withTransaction {
+            val key = if (song.source == SourceType.SPOTIFY) song.copy(id = normalizeSpotifyTrackId(song.id)) else song
+            val links = dao.links(playlistId).map { it.toModel() }
+            val kept = links.filterNot { it.first == key || it.second == key }
+            if (kept.size != links.size) {
+                dao.replaceLinks(playlistId, kept.map { it.toEntity(playlistId) })
+                dao.touch(playlistId, Instant.now().toString())
+            }
+        }
+    }
 
     private fun observeUnionTracks(id: String): Flow<List<Track>> = flow {
         // Room invalidates the shared table on unrelated writes. Keep only a digest of
@@ -175,10 +202,6 @@ class RoomPlaylistRepository @Inject constructor(
     override suspend fun playbackSelection(id: String, fromIndex: Int?): PlaybackSelection = withContext(Dispatchers.Default) {
         val playlist = dao.get(id) ?: return@withContext PlaybackSelection(emptyList(), 0)
         val tracks = if (playlist.playlistType == PlaylistType.UNION) materializeUnion(id) else dao.tracks(id).map { it.toTrack() }
-        if (!playlist.isDistinct) return@withContext PlaybackSelection(tracks, (fromIndex ?: 0).takeIf { it in tracks.indices } ?: 0)
-        val distinct = Dedupe.deduplicateTracks(tracks).tracks
-        val key = fromIndex?.let { tracks.getOrNull(it) }?.let { Dedupe.key(it.title, it.artist) }
-        val index = if (key == null) 0 else distinct.indexOfFirst { Dedupe.key(it.title, it.artist) == key }.coerceAtLeast(0)
-        PlaybackSelection(distinct, index)
+        playbackSelection(tracks, playlist.isDistinct, dao.links(id).map { it.toModel() }, fromIndex)
     }
 }

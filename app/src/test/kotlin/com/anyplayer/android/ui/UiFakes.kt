@@ -60,6 +60,9 @@ internal class UiPlaylists : PlaylistRepository {
     override fun observePlaylist(id: String) = customPlaylists.map { list -> list.firstOrNull { it.id == id } }
     override fun observeTracks(id: String) = tracks
     override fun observeUnionSources(id: String) = sources
+    override fun observeLinks(id: String) = flowOf(emptyList<SongLink>())
+    override suspend fun linkSongs(playlistId: String, first: SongKey, second: SongKey) = false
+    override suspend fun unlinkSong(playlistId: String, song: SongKey) = Unit
     override suspend fun create(name: String, type: PlaylistType): CustomPlaylist {
         val item = CustomPlaylist("p${customPlaylists.value.size}", name.ifBlank { "Untitled Playlist" },
             createdAt = "2026-01-01T00:00:00Z", updatedAt = "2026-01-01T00:00:00Z", trackCount = 0, playlistType = type)

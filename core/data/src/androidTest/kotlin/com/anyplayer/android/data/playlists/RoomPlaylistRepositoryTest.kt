@@ -202,6 +202,121 @@ class RoomPlaylistRepositoryTest {
         assertNotEquals(old, db.customPlaylistDao().get(union.id)?.updatedAt)
     }
 
+    private suspend fun pairedPlaylist(vararg ids: String): CustomPlaylist {
+        val p = repo.create("Pairs", PlaylistType.STANDARD)
+        ids.forEach { repo.addTrack(p.id, song(it)) }
+        return p
+    }
+    private fun key(id: String) = song(id).songKey()
+    private fun link(first: String, second: String) = SongLink(key(first), key(second))
+
+    @Test fun linksSurviveReopen() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "links-reopen-test.db"
+        context.deleteDatabase(name)
+        val disk = AppDatabase.create(context, name)
+        val r = RoomPlaylistRepository(disk, catalog)
+        val p = r.create("Saved", PlaylistType.STANDARD)
+        r.addTrack(p.id, song("a")); r.addTrack(p.id, song("b"))
+        assertTrue(r.linkSongs(p.id, key("a"), key("b")))
+        disk.close()
+        val reopened = AppDatabase.create(context, name)
+        try {
+            assertEquals(listOf(link("a", "b")), RoomPlaylistRepository(reopened, catalog).observeLinks(p.id).first())
+        } finally { reopened.close(); context.deleteDatabase(name) }
+    }
+
+    @Test fun removingLastCopyDeletesLinks() = runBlocking {
+        val p = pairedPlaylist("a", "b")
+        assertTrue(repo.linkSongs(p.id, key("a"), key("b")))
+        repo.removeTrackAt(p.id, 0)
+        assertTrue(repo.observeLinks(p.id).first().isEmpty())
+    }
+
+    @Test fun removingOneOfTwoCopiesKeepsLinks() = runBlocking {
+        val p = pairedPlaylist("a", "a", "b")
+        assertTrue(repo.linkSongs(p.id, key("a"), key("b")))
+        repo.removeTrackAt(p.id, 0)
+        assertEquals(listOf(link("a", "b")), repo.observeLinks(p.id).first())
+    }
+
+    @Test fun removingMiddleOfChainDoesNotJoinNeighbours() = runBlocking {
+        val p = pairedPlaylist("a", "b", "c")
+        assertTrue(repo.linkSongs(p.id, key("a"), key("b")))
+        assertTrue(repo.linkSongs(p.id, key("b"), key("c")))
+        repo.removeTrackAt(p.id, 1)
+        assertTrue(repo.observeLinks(p.id).first().isEmpty())
+    }
+
+    @Test fun deletingPlaylistDeletesLinks() = runBlocking {
+        val p = pairedPlaylist("a", "b")
+        assertTrue(repo.linkSongs(p.id, key("a"), key("b")))
+        repo.delete(p.id)
+        assertTrue(db.customPlaylistDao().allLinks().isEmpty())
+    }
+
+    @Test fun unionLinkReturnsWhenSongReturns() = runBlocking {
+        val p = repo.create("Union", PlaylistType.UNION)
+        catalog.values[SourceType.PLEX to "source"] = listOf(song("a"), song("b"))
+        repo.replaceUnionSources(p.id, listOf(SourceType.PLEX to "source"))
+        assertTrue(repo.linkSongs(p.id, key("a"), key("b")))
+        catalog.values[SourceType.PLEX to "source"] = listOf(song("a"))
+        repo.materializeUnion(p.id, true)
+        assertEquals(listOf(link("a", "b")), repo.observeLinks(p.id).first())
+        assertTrue(repo.playbackSelection(p.id).links.isEmpty())
+        catalog.values[SourceType.PLEX to "source"] = listOf(song("a"), song("b"))
+        repo.materializeUnion(p.id, true)
+        assertEquals(setOf(0), repo.playbackSelection(p.id).links)
+    }
+
+    @Test fun linkSongsRejectsVisibleLoopAndAcceptsHiddenOne() = runBlocking {
+        val p = repo.create("Union", PlaylistType.UNION)
+        catalog.values[SourceType.PLEX to "source"] = listOf(song("a"), song("b"), song("c"))
+        repo.replaceUnionSources(p.id, listOf(SourceType.PLEX to "source"))
+        assertTrue(repo.linkSongs(p.id, key("a"), key("b")))
+        assertTrue(repo.linkSongs(p.id, key("b"), key("c")))
+        assertFalse(repo.linkSongs(p.id, key("c"), key("a")))
+        assertEquals(listOf(link("a", "b"), link("b", "c")), repo.observeLinks(p.id).first())
+        catalog.values[SourceType.PLEX to "source"] = listOf(song("a"), song("c"))
+        repo.materializeUnion(p.id, true)
+        assertTrue(repo.linkSongs(p.id, key("c"), key("a")))
+        assertEquals(listOf(link("a", "b"), link("c", "a")), repo.observeLinks(p.id).first())
+    }
+
+    @Test fun spotifyKeysAreNormalizedForLinksAndRemoval() = runBlocking {
+        val p = repo.create("Spotify", PlaylistType.STANDARD)
+        repo.addTrack(p.id, song("spotify:track:abc", source = SourceType.SPOTIFY))
+        repo.addTrack(p.id, song("abc", source = SourceType.SPOTIFY))
+        repo.addTrack(p.id, song("xyz", source = SourceType.SPOTIFY))
+        assertTrue(repo.linkSongs(p.id, SongKey(SourceType.SPOTIFY, "spotify:track:abc"), SongKey(SourceType.SPOTIFY, "xyz")))
+        assertEquals(listOf(SongLink(SongKey(SourceType.SPOTIFY, "abc"), SongKey(SourceType.SPOTIFY, "xyz"))), repo.observeLinks(p.id).first())
+        repo.removeTrackAt(p.id, 0)
+        assertEquals(1, repo.observeLinks(p.id).first().size)
+        repo.unlinkSong(p.id, SongKey(SourceType.SPOTIFY, "spotify:track:abc"))
+        assertTrue(repo.observeLinks(p.id).first().isEmpty())
+    }
+
+    @Test fun samePairInTwoPlaylistsIsIndependent() = runBlocking {
+        val p = pairedPlaylist("a", "b")
+        val q = pairedPlaylist("a", "b")
+        assertTrue(repo.linkSongs(p.id, key("a"), key("b")))
+        assertTrue(repo.linkSongs(q.id, key("a"), key("b")))
+        repo.unlinkSong(p.id, key("a"))
+        assertTrue(repo.observeLinks(p.id).first().isEmpty())
+        assertEquals(listOf(link("a", "b")), repo.observeLinks(q.id).first())
+    }
+
+    @Test fun linkingUpdatesUpdatedAt() = runBlocking {
+        val p = pairedPlaylist("a", "b")
+        val old = "2020-01-01T00:00:00Z"
+        db.customPlaylistDao().upsert(db.customPlaylistDao().get(p.id)!!.copy(updatedAt = old))
+        assertTrue(repo.linkSongs(p.id, key("a"), key("b")))
+        assertNotEquals(old, db.customPlaylistDao().get(p.id)?.updatedAt)
+        db.customPlaylistDao().upsert(db.customPlaylistDao().get(p.id)!!.copy(updatedAt = old))
+        repo.unlinkSong(p.id, key("a"))
+        assertNotEquals(old, db.customPlaylistDao().get(p.id)?.updatedAt)
+    }
+
     private class FakeCatalog : CatalogRepository {
         val values = java.util.concurrent.ConcurrentHashMap<Pair<SourceType, String>, List<Track>>()
         val requests = java.util.Collections.synchronizedList(mutableListOf<Triple<SourceType, String, Boolean>>())
