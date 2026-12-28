@@ -52,7 +52,10 @@ class RoomPlaylistRepository @Inject constructor(
             val tracks = if (playlist.playlistType == PlaylistType.UNION) {
                 cache.tracks("u:$playlistId").map { AppJson.decodeFromString<Track>(it.trackJson) }
             } else dao.tracks(playlistId).map { it.toTrack() }
-            val updated = SongLinks.add(dao.links(playlistId).map { it.toModel() }, tracks, SongLink(first, second))
+            val keys = tracks.mapTo(HashSet()) { it.songKey() }
+            val candidate = SongLink(first.normalized(), second.normalized())
+            if (candidate.first !in keys || candidate.second !in keys) return@withTransaction false
+            val updated = SongLinks.add(dao.links(playlistId).map { it.toModel() }, tracks, candidate)
                 ?: return@withTransaction false
             dao.replaceLinks(playlistId, updated.map { it.toEntity(playlistId) })
             dao.touch(playlistId, Instant.now().toString())
@@ -62,15 +65,15 @@ class RoomPlaylistRepository @Inject constructor(
 
     override suspend fun unlinkSong(playlistId: String, song: SongKey) = locked(playlistId) {
         db.withTransaction {
-            val key = if (song.source == SourceType.SPOTIFY) song.copy(id = normalizeSpotifyTrackId(song.id)) else song
-            val links = dao.links(playlistId).map { it.toModel() }
-            val kept = links.filterNot { it.first == key || it.second == key }
-            if (kept.size != links.size) {
-                dao.replaceLinks(playlistId, kept.map { it.toEntity(playlistId) })
+            val key = song.normalized()
+            if (dao.deleteLinksForSong(playlistId, key.source, key.id) > 0) {
                 dao.touch(playlistId, Instant.now().toString())
             }
         }
     }
+
+    private fun SongKey.normalized() =
+        if (source == SourceType.SPOTIFY) copy(id = normalizeSpotifyTrackId(id)) else this
 
     private fun observeUnionTracks(id: String): Flow<List<Track>> = flow {
         // Room invalidates the shared table on unrelated writes. Keep only a digest of
@@ -200,8 +203,13 @@ class RoomPlaylistRepository @Inject constructor(
     }
 
     override suspend fun playbackSelection(id: String, fromIndex: Int?): PlaybackSelection = withContext(Dispatchers.Default) {
-        val playlist = dao.get(id) ?: return@withContext PlaybackSelection(emptyList(), 0)
-        val tracks = if (playlist.playlistType == PlaylistType.UNION) materializeUnion(id) else dao.tracks(id).map { it.toTrack() }
-        playbackSelection(tracks, playlist.isDistinct, dao.links(id).map { it.toModel() }, fromIndex)
+        if (dao.get(id)?.playlistType == PlaylistType.UNION) materializeUnion(id)
+        db.withTransaction {
+            val playlist = dao.get(id) ?: return@withTransaction PlaybackSelection(emptyList(), 0)
+            val tracks = if (playlist.playlistType == PlaylistType.UNION) {
+                cache.tracks("u:$id").map { AppJson.decodeFromString<Track>(it.trackJson) }
+            } else dao.tracks(id).map { it.toTrack() }
+            playbackSelection(tracks, playlist.isDistinct, dao.links(id).map { it.toModel() }, fromIndex)
+        }
     }
 }

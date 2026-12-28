@@ -283,6 +283,33 @@ class RoomPlaylistRepositoryTest {
         assertEquals(listOf(link("a", "b"), link("c", "a")), repo.observeLinks(p.id).first())
     }
 
+    @Test fun staleUnionPairCannotEvictHiddenLink() = runBlocking {
+        val p = repo.create("Union", PlaylistType.UNION)
+        catalog.values[SourceType.PLEX to "source"] = listOf(song("a"), song("b"))
+        repo.replaceUnionSources(p.id, listOf(SourceType.PLEX to "source"))
+        assertTrue(repo.linkSongs(p.id, key("a"), key("b")))
+        catalog.values[SourceType.PLEX to "source"] = listOf(song("a"))
+        repo.materializeUnion(p.id, true)
+        val old = "2020-01-01T00:00:00Z"
+        db.customPlaylistDao().upsert(db.customPlaylistDao().get(p.id)!!.copy(updatedAt = old))
+        assertFalse(repo.linkSongs(p.id, key("a"), key("c")))
+        assertEquals(listOf(link("a", "b")), repo.observeLinks(p.id).first())
+        assertEquals(old, db.customPlaylistDao().get(p.id)?.updatedAt)
+    }
+
+    @Test fun unlinkPreservesUnrelatedLinksAndMissingSongDoesNotTouchPlaylist() = runBlocking {
+        val p = pairedPlaylist("a", "b", "c", "d")
+        assertTrue(repo.linkSongs(p.id, key("a"), key("b")))
+        assertTrue(repo.linkSongs(p.id, key("c"), key("d")))
+        repo.unlinkSong(p.id, key("a"))
+        assertEquals(listOf(link("c", "d")), repo.observeLinks(p.id).first())
+        val old = "2020-01-01T00:00:00Z"
+        db.customPlaylistDao().upsert(db.customPlaylistDao().get(p.id)!!.copy(updatedAt = old))
+        repo.unlinkSong(p.id, key("a"))
+        assertEquals(old, db.customPlaylistDao().get(p.id)?.updatedAt)
+        assertEquals(listOf(link("c", "d")), repo.observeLinks(p.id).first())
+    }
+
     @Test fun spotifyKeysAreNormalizedForLinksAndRemoval() = runBlocking {
         val p = repo.create("Spotify", PlaylistType.STANDARD)
         repo.addTrack(p.id, song("spotify:track:abc", source = SourceType.SPOTIFY))

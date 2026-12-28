@@ -2,6 +2,7 @@ package com.anyplayer.android.data.db.dao
 
 import androidx.room.*
 import com.anyplayer.android.core.model.PlaylistType
+import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.songKey
 import com.anyplayer.android.data.playlists.toTrack
 import com.anyplayer.android.data.db.entity.*
@@ -41,6 +42,8 @@ abstract class CustomPlaylistDao {
     abstract suspend fun insertLinks(links: List<SongLinkEntity>)
     @Query("DELETE FROM playlist_song_links WHERE playlistId = :id")
     abstract suspend fun clearLinks(id: String)
+    @Query("DELETE FROM playlist_song_links WHERE playlistId = :id AND ((firstSource = :source AND firstTrackId = :trackId) OR (secondSource = :source AND secondTrackId = :trackId))")
+    abstract suspend fun deleteLinksForSong(id: String, source: SourceType, trackId: String): Int
 
     @Transaction
     open suspend fun replaceLinks(id: String, links: List<SongLinkEntity>) {
@@ -116,10 +119,7 @@ abstract class CustomPlaylistDao {
         if (index !in rows.indices) return
         val removed = rows.removeAt(index).toTrack().songKey()
         if (rows.none { it.toTrack().songKey() == removed }) {
-            replaceLinks(id, links(id).filterNot {
-                (it.firstSource == removed.source && it.firstTrackId == removed.id) ||
-                    (it.secondSource == removed.source && it.secondTrackId == removed.id)
-            })
+            deleteLinksForSong(id, removed.source, removed.id)
         }
         replaceTracks(id, rows)
         updateTrackCount(id, now)
