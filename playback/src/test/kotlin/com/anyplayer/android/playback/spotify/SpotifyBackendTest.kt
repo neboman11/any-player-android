@@ -3,9 +3,11 @@ package com.anyplayer.android.playback.spotify
 import com.anyplayer.android.core.model.BackendKind
 import com.anyplayer.android.core.model.PlanItem
 import com.anyplayer.android.core.model.QueueEntry
+import com.anyplayer.android.core.model.QueueState
 import com.anyplayer.android.core.model.Run
 import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.core.model.planRun
 import com.anyplayer.android.playback.backend.BackendEvent
 import com.anyplayer.android.playback.backend.ItemKey
 import kotlinx.coroutines.CompletableDeferred
@@ -57,6 +59,10 @@ class SpotifyBackendTest {
 
     private fun run(vararg entries: QueueEntry) =
         Run(BackendKind.SPOTIFY, entries.mapIndexed { i, e -> PlanItem.Song(e, i) })
+
+    /** The run the engine plans when [cursor] is current. */
+    private fun planned(cursor: Int, vararg entries: QueueEntry): Run =
+        planRun(QueueState(entries.toList(), entries.indices.toList(), cursor), cursor, null)!!
 
     private fun TestScope.advance(ms: Long) {
         advanceTimeBy(ms)
@@ -189,6 +195,34 @@ class SpotifyBackendTest {
         val position = parts[3].toLong()
         assertTrue("resumes mid-track, was $position", position in 10_500L..12_000L)
         assertEquals(listOf(1L), e.started())
+    }
+
+    @Test
+    fun updateUpcoming_songAddedAfterNextOne_reloadsAtTransitionOnlyWhenUnpaired() = runTest {
+        for (paired in listOf(true, false)) {
+            val e = env()
+            val a = e.entry(1, durationMs = 10_000).copy(linkedToNext = paired)
+            val b = e.entry(2, durationMs = 10_000)
+            val c = e.entry(3, durationMs = 10_000)
+            val x = e.entry(4, durationMs = 10_000)
+            e.backend.load(1, planned(0, a, b, c), 0, 0, playWhenReady = true)
+            advance(3_000)
+            e.backend.updateUpcoming(1, planned(0, a, b, x, c), ItemKey.Song(1))
+            advance(9_000)
+            assertEquals(listOf(1L, 2L), e.started())
+            assertEquals(1, e.api.startCalls().size)
+
+            e.backend.updateUpcoming(1, planned(1, a, b, x, c), ItemKey.Song(2))
+            advance(1_000)
+            assertEquals(if (paired) 1 else 2, e.api.startCalls().size)
+            if (paired) {
+                assertFalse(e.runEnded())
+                advance(7_000)
+                assertTrue(e.runEnded())
+                assertEquals("device never advanced into c", id(2), e.api.currentTrack())
+                assertEquals(1, e.api.startCalls().size)
+            }
+        }
     }
 
     @Test

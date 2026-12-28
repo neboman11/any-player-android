@@ -200,7 +200,8 @@ class SpotifyBackend internal constructor(
                 stopIndex = items.lastIndex
             }
             // The next item within the loaded window changed (play next, shuffle): reload.
-            common == 0 && newTail.isNotEmpty() -> {
+            // Not at the end of a block: that would restart its last song, so the run ends there.
+            common == 0 && newTail.isNotEmpty() && run.blockEndUid != uid -> {
                 stopIndex = current
                 scheduleReload(songs, uid)
             }

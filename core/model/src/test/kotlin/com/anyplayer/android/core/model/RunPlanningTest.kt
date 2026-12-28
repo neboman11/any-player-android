@@ -36,6 +36,16 @@ class RunPlanningTest {
         assertEquals(listOf("x@0", "a@1", "b@2", "y@3"), planRun(s.copy(entries = s.entries.map { it.copy(linkedToNext = false) }), 0, null).describe())
     }
 
+    @Test fun runKnowsWhereItsFirstBlockEnds() {
+        val s = QueueOps.replace(QueueState(), listOf(jf("a"), jf("b"), dead("c"), jf("d"), sp("e")), 0, Random(1), links = setOf(0, 1, 3))
+        fun endFrom(pos: Int) = planRun(s, pos, null)!!.blockEndUid?.let { uid -> s.entries.first { it.uid == uid }.track.label }
+        assertEquals("b", endFrom(0))
+        assertEquals("b", endFrom(1))
+        assertEquals("d", endFrom(3))
+        assertEquals("e", endFrom(4))
+        assertNull(planRun(q(jf("a"), jf("b")), 0, null)!!.blockEndUid)
+    }
+
     @Test
     fun backendFor_classifiesBySourceAndScheme() {
         assertEquals(BackendKind.SPOTIFY, backendFor(sp("s")))

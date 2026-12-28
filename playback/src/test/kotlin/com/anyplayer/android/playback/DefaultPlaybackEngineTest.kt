@@ -5,6 +5,7 @@ import com.anyplayer.android.data.auth.AuthRepository
 import com.anyplayer.android.data.settings.*
 import com.anyplayer.android.playback.backend.*
 import com.anyplayer.android.playback.persistence.PlaybackPersistence
+import com.anyplayer.android.playback.spotify.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
@@ -62,11 +63,11 @@ class DefaultPlaybackEngineTest {
         override fun positionMs() = position
         override fun durationMs() = 10_000L
     }
-    private class Fixture(val test: TestScope, saved: QueueState = QueueState(), spotify: Boolean = true) {
+    private class Fixture(val test: TestScope, saved: QueueState = QueueState(), spotify: Boolean = true, realSpotify: PlaybackBackend? = null) {
         val exo = Backend(BackendKind.EXO); val remote = Backend(BackendKind.SPOTIFY)
         val auth = Auth(); val store = Store(); val persistence = Persistence(saved)
         val changes = mutableListOf<EngineChange>(); val events = mutableListOf<EngineEvent>()
-        val engine = DefaultPlaybackEngine(if (spotify) mapOf(BackendKind.EXO to exo, BackendKind.SPOTIFY to remote) else mapOf(BackendKind.EXO to exo),
+        val engine = DefaultPlaybackEngine(if (spotify) mapOf(BackendKind.EXO to exo, BackendKind.SPOTIFY to (realSpotify ?: remote)) else mapOf(BackendKind.EXO to exo),
             auth, persistence, store, test.backgroundScope, { test.testScheduler.currentTime }, {})
         init {
             test.backgroundScope.launch(UnconfinedTestDispatcher(test.testScheduler)) { engine.changes.toList(changes) }
@@ -567,5 +568,144 @@ class DefaultPlaybackEngineTest {
         val continuing = pair(tracks)
         advanceTimeBy(60_000); runCurrent()
         assertEquals(1, continuing.remote.prepares)
+    }
+
+    private fun spotifyId(name: String) = name.padEnd(22, '0')
+    private fun spotifySongs(vararg names: String) = names.map { song(spotifyId(it), SourceType.SPOTIFY) }
+    /** The engine on the real Spotify backend, with 10 s songs on a simulated device. */
+    private fun TestScope.realSpotify(saved: QueueState = QueueState()): Pair<Fixture, FakeSpotifyPlayerApi> {
+        val clock = { testScheduler.currentTime }
+        val api = FakeSpotifyPlayerApi(clock).apply { defaultDurationMs = 10_000 }
+        val scope = CoroutineScope(backgroundScope.coroutineContext + SupervisorJob(backgroundScope.coroutineContext.job))
+        val backend = SpotifyBackend(api, SpotifyDeviceResolver(api, FakeSpotifyAppLauncher(), FakeSpotifyDevicePreferenceStore(), clock), scope, clock)
+        val f = Fixture(this, saved, realSpotify = backend); runCurrent()
+        return f to api
+    }
+    private fun TestScope.advance(ms: Long) { advanceTimeBy(ms); runCurrent() }
+    private fun FakeSpotifyPlayerApi.lastStarted() = startCalls().last().split(":").let { it[4].split(",")[it[2].toInt()] }
+
+    @Test fun editDuringSpotifyBlockNeverRestartsIt() = runTest {
+        for (editAt in listOf(3_000L, 13_000L, 23_000L)) {
+            val (f, api) = realSpotify()
+            f.engine.setQueue(spotifySongs("a", "b", "c", "d"), links = setOf(0, 1)); runCurrent()
+            advance(editAt)
+            f.engine.playNext(spotifySongs("x").single())
+            advance(29_000 - editAt)
+            assertEquals("edit at $editAt", spotifyId("c"), f.current)
+            assertEquals("edit at $editAt", 1, api.startCalls().size)
+            advance(3_000)
+            assertEquals("edit at $editAt", spotifyId("x"), f.current)
+            assertEquals(2, api.startCalls().size)
+            assertEquals(spotifyId("x"), api.lastStarted())
+        }
+    }
+    @Test fun shuffleDuringSpotifyPairNeverRestartsIt() = runTest {
+        for (editAt in listOf(3_000L, 13_000L)) {
+            val (f, api) = realSpotify()
+            f.engine.setQueue(spotifySongs("a", "b", "c", "d", "e", "f", "g", "h", "i", "j"), links = setOf(0)); runCurrent()
+            advance(editAt)
+            f.engine.setShuffle(true)
+            advance(19_000 - editAt)
+            assertEquals(spotifyId("b"), f.current)
+            assertEquals(1, api.startCalls().size)
+            val next = f.engine.queue.value.upcoming().first().track.id
+            advance(3_000)
+            assertEquals(next, f.current)
+        }
+    }
+    @Test fun editAfterResumingInsideSpotifyPairDoesNotRestartSong() = runTest {
+        val saved = QueueOps.replace(QueueState(), spotifySongs("a", "b", "c"), 1, kotlin.random.Random(0),
+            links = setOf(0), startAtBlockHead = false)
+        val (f, api) = realSpotify(saved)
+        f.engine.play(); runCurrent()
+        advance(3_000)
+        f.engine.playNext(spotifySongs("x").single())
+        advance(5_000)
+        assertEquals(1, api.startCalls().size)
+        advance(4_000)
+        assertEquals(spotifyId("x"), f.current)
+        assertEquals(spotifyId("x"), api.lastStarted())
+    }
+    @Test fun editAfterUnpairedSpotifySongStillReloads() = runTest {
+        val (f, api) = realSpotify()
+        f.engine.setQueue(spotifySongs("a", "b", "c")); runCurrent()
+        advance(13_000)
+        f.engine.playNext(spotifySongs("x").single())
+        advance(1_000)
+        assertEquals(spotifyId("b"), f.current)
+        assertEquals(2, api.startCalls().size)
+        assertEquals(spotifyId("b"), api.lastStarted())
+    }
+
+    @Test fun playAfterFinishedPairStartsItsFirstSong() = runTest {
+        for (command in listOf<(PlaybackEngine) -> Unit>({ it.play() }, { it.togglePlayPause() })) {
+            val f = pair(listOf(song("x"), unplayable("bad"), song("a"), song("b")), links = setOf(1, 2))
+            startItem(f, 4)
+            f.exo.position = 10_000
+            endRun(f.exo)
+            assertFalse(f.engine.player.value.playRequested)
+            assertEquals("b", f.current)
+            command(f.engine); runCurrent()
+            assertEquals("a", f.current)
+            assertEquals(listOf("a", "b"), f.exo.songs)
+            assertEquals(0L, f.exo.position)
+            assertTrue(f.engine.player.value.playRequested)
+            // Only the first play after the end is a new start.
+            startItem(f, 4)
+            f.engine.pause(); runCurrent(); f.engine.play(); runCurrent()
+            assertEquals("b", f.current)
+            assertEquals(2, f.exo.loads)
+        }
+    }
+    @Test fun playAfterFinishedSingleSongReplaysIt() = runTest {
+        val f = pair(listOf(song("a"), song("b")), links = emptySet())
+        startItem(f, 2)
+        endRun(f.exo)
+        f.engine.play(); runCurrent()
+        assertEquals("b", f.current)
+        assertEquals(listOf("a", "b"), f.exo.loadedFirst)
+        assertEquals(0L, f.exo.position)
+    }
+    @Test fun playAfterFailedSecondSongRetriesIt() = runTest {
+        val f = pair(listOf(song("a"), song("b")))
+        startItem(f, 2)
+        fail(f.exo, 2)
+        assertEquals(PlaybackStateType.ERROR, f.engine.player.value.status)
+        f.engine.play(); runCurrent()
+        assertEquals("b", f.current)
+        assertEquals(listOf("a", "b"), f.exo.loadedFirst)
+    }
+    @Test fun failureAfterRestartingFinishedPairIsRetriedInPlace() = runTest {
+        val f = pair(listOf(song("a"), song("b")))
+        startItem(f, 2)
+        endRun(f.exo)
+        f.engine.play(); runCurrent()
+        startItem(f, 2)
+        fail(f.exo, 2)
+        f.engine.play(); runCurrent()
+        assertEquals("b", f.current)
+    }
+    @Test fun syncedQueueAfterFinishedPairKeepsExactStart() = runTest {
+        val f = pair(listOf(song("a"), song("b")))
+        startItem(f, 2)
+        endRun(f.exo)
+        f.engine.setQueue(listOf(song("a"), song("b")), startIndex = 1, autoPlay = false,
+            origin = ChangeOrigin.SYNC, links = setOf(0))
+        f.engine.play(); runCurrent()
+        assertEquals("b", f.current)
+    }
+    @Test fun syncedPlayAfterFinishedPairKeepsCurrentSong() = runTest {
+        val f = pair(listOf(song("a"), song("b")))
+        startItem(f, 2)
+        endRun(f.exo)
+        f.engine.play(ChangeOrigin.SYNC); runCurrent()
+        assertEquals("b", f.current)
+    }
+    @Test fun songAddedAfterFinishedPairClearsFinishedState() = runTest {
+        val f = pair(listOf(song("a"), song("b")))
+        startItem(f, 2)
+        endRun(f.exo)
+        f.engine.playNext(song("x")); f.engine.play(); runCurrent()
+        assertEquals("b", f.current)
     }
 }

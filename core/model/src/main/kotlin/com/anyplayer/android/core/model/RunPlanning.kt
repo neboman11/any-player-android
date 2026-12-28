@@ -59,8 +59,11 @@ sealed interface PlanItem {
 /**
  * A play-order slice owned by one backend: [kind] is EXO or SPOTIFY, never UNPLAYABLE.
  * Break items only appear in EXO runs.
+ *
+ * [blockEndUid] is the run's last song of the block it starts in, or null when that block is a
+ * single song. A run can start at a block's last song, where the items alone no longer show it.
  */
-data class Run(val kind: BackendKind, val items: List<PlanItem>)
+data class Run(val kind: BackendKind, val items: List<PlanItem>, val blockEndUid: Long? = null)
 
 /** The single-item EXO run that plays [pendingBreak] at a SPOTIFY run boundary. */
 fun breakRun(pendingBreak: PendingBreak): Run =
@@ -109,5 +112,17 @@ fun planRun(
         items.add(PlanItem.Song(entry, pos))
         pos++
     }
-    return kind?.let { Run(it, items) }
+    return kind?.let { Run(it, items, blockEndUid(state, items)) }
+}
+
+private fun blockEndUid(state: QueueState, items: List<PlanItem>): Long? {
+    val first = items.firstNotNullOfOrNull { it as? PlanItem.Song } ?: return null
+    val end = state.blockEnd(first.orderPos)
+    if (state.blockStart(first.orderPos) == end) return null
+    var last = first
+    for (item in items) if (item is PlanItem.Song) {
+        if (item.orderPos > end) break
+        last = item
+    }
+    return last.entry.uid
 }

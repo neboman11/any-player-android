@@ -79,6 +79,8 @@ class DefaultPlaybackEngine internal constructor(
     private var warmedUid: Long? = null
     /** Why playback moves on: the user skipped, the song played to its end, or it could not be played. */
     private enum class Advance { SKIP, ENDED, FAILED }
+    /** The queue whose last song played to its end; not set by a failure. See [isFinished]. */
+    private var finishedQueue: QueueState? = null
     private data class Applied(val id: Long, val backend: PlaybackBackend, var run: Run,
         var key: ItemKey, var playing: Boolean, var seek: Long, var volume: Int = -1, var repeat: Boolean = false,
         var ended: Boolean = false)
@@ -148,7 +150,7 @@ class DefaultPlaybackEngine internal constructor(
         }
         return uidPositions[uid] ?: -1
     }
-    private fun invalidateLoad() { generation++; seekSerial++; requestReconcile() }
+    private fun invalidateLoad() { finishedQueue = null; generation++; seekSerial++; requestReconcile() }
     private fun changed(origin: ChangeOrigin, content: Boolean = false) {
         changeMessages.trySend(EngineChange(origin, content))
         if (origin != ChangeOrigin.RESTORE) persist(content)
@@ -259,18 +261,37 @@ class DefaultPlaybackEngine internal constructor(
             validateBreak(); selectCurrent(0); invalidateLoad(); transport(true, ChangeOrigin.USER)
         }
     }
-    override fun play(origin: ChangeOrigin) = command { transport(true, origin) }
+    override fun play(origin: ChangeOrigin) = command { if (origin == ChangeOrigin.USER) userPlay() else transport(true, origin) }
     override fun pause(origin: ChangeOrigin) = command { transport(false, origin) }
-    override fun togglePlayPause() = command { transport(!player.value.playRequested, ChangeOrigin.USER) }
+    override fun togglePlayPause() = command {
+        if (player.value.playRequested) transport(false, ChangeOrigin.USER) else userPlay()
+    }
+    /** Play after the queue has finished is a new start, so it begins at the first song of the last block. */
+    private fun userPlay() {
+        if (isFinished() && returnToBlockStart()) { selectCurrent(0); invalidateLoad() }
+        transport(true, ChangeOrigin.USER)
+    }
+    /** Whether the queue played to its end and neither its content nor the current song changed since. */
+    private fun isFinished(): Boolean {
+        val q = queue.value
+        return finishedQueue?.let { it.contentVersion == q.contentVersion && it.cursor == q.cursor } == true
+    }
+    /** Moves to the first playable song of the current block; false when it is already current. */
+    private fun returnToBlockStart(): Boolean {
+        val q = queue.value
+        // Past the restart threshold, "previous" never leaves the block.
+        val position = QueueOps.previous(q, Long.MAX_VALUE) ?: return false
+        mutableQueue.value = QueueOps.moveTo(q, position)
+        return true
+    }
     override fun next() = command { advance(Advance.SKIP) }
     override fun previous() = command {
-        val q = queue.value
         if (breakItem != null) {
             dropBreak()
-            // The block before the break has played: past the restart threshold, "previous" stays inside it.
-            QueueOps.previous(q, Long.MAX_VALUE)?.let { mutableQueue.value = QueueOps.moveTo(q, it) }
+            returnToBlockStart()
             selectCurrent(0); invalidateLoad(); transport(true, ChangeOrigin.USER)
         } else {
+            val q = queue.value
             val position = QueueOps.previous(q, positionMs())
             if (position == null) seek(0, ChangeOrigin.USER)
             else {
@@ -309,6 +330,7 @@ class DefaultPlaybackEngine internal constructor(
             anchor(active?.backend?.positionMs() ?: positionMs())
             mutablePlayer.value = player.value.copy(playRequested = false, status = PlaybackStateType.PAUSED)
             active?.ended = true
+            finishedQueue = queue.value
             requestReconcile(); changed(ChangeOrigin.USER); return
         }
         mutableQueue.value = target
