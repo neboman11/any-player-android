@@ -208,6 +208,16 @@ class QueueBlocksTest {
         }
     }
 
+    @Test fun spreadChoosesDifferentTailWhenDominantHeadsTie() {
+        val songs = listOf(jf("x", artist = "X"), jf("p", artist = "P"),
+            jf("a", artist = "P"), jf("b", artist = "Q"))
+        repeat(100) { seed ->
+            val s = QueueOps.replace(QueueState(shuffle = true), songs, 0, Random(seed),
+                spreadArtists = true, links = setOf(2))
+            assertEquals("seed=$seed", listOf("X", "P", "Q", "P"), s.order.map { s.entries[it].track.artist })
+        }
+    }
+
     @Test fun unpairedShuffleMatchesPlainShuffle() {
         val start = 2
         val random = Random(7)

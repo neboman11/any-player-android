@@ -303,9 +303,10 @@ object QueueOps {
      * boundaries, including from [previous] to the first block. Blank
      * artists never conflict. Artists compare trimmed and case-insensitively.
      *
-     * Greedy with a feasibility guard: with `n` tracks left, an artist holding more than `n / 2`
-     * of them must play now or adjacency becomes unavoidable; otherwise a uniformly random
-     * remaining track by a different artist than the last one is taken. O(n) expected.
+     * Greedily favors an artist that heads more than half of the remaining blocks, provided it
+     * differs from the last artist played. In that group, prefer a block that ends with a
+     * different artist. Otherwise, pick a random block with a nonconflicting head if possible.
+     * O(n) expected.
      */
     internal fun spreadShuffle(entries: List<QueueEntry>, indices: List<Int>, previous: Int?, random: Random): List<Int> {
         val size = indices.size
@@ -319,6 +320,32 @@ object QueueOps {
         val members = Array(groups) { IntArray(groupSize[it]) }
         val posInGroup = IntArray(size)
         IntArray(groups).let { fill -> for (i in 0 until size) { val g = groupOf[i]; posInGroup[i] = fill[g]; members[g][fill[g]++] = i } }
+
+        fun swapGroupMembers(g: Int, a: Int, b: Int) {
+            val first = members[g][a]
+            val second = members[g][b]
+            members[g][a] = second
+            members[g][b] = first
+            posInGroup[first] = b
+            posInGroup[second] = a
+        }
+
+        // Each group's live prefix begins with blocks that end with a different artist.
+        var preferredCounts: IntArray? = null
+        var tailGroups: IntArray? = null
+        for (i in 0 until size) {
+            val head = indices[i]
+            if (!entries[head].linkedToNext) continue
+            val g = groupOf[i]
+            val tailArtist = artistKey(entries[lastEntry(entries, head)].track)
+            val tailGroup = if (tailArtist == null && g >= groupIds.size) g else groupIds[tailArtist] ?: -1
+            if (tailGroup == g) continue
+            val tails = tailGroups ?: groupOf.copyOf().also { tailGroups = it }
+            val counts = preferredCounts ?: IntArray(groups).also { preferredCounts = it }
+            tails[i] = tailGroup
+            swapGroupMembers(g, posInGroup[i], counts[g]++)
+        }
+
         val pool = IntArray(size) { it }
         val posInPool = IntArray(size) { it }
         var remaining = size
@@ -332,21 +359,27 @@ object QueueOps {
         fun take(i: Int) {
             val g = groupOf[i]
             val pp = posInPool[i]; val movedP = pool[remaining - 1]; pool[pp] = movedP; posInPool[movedP] = pp; remaining--
+            val counts = preferredCounts
+            if (counts != null && posInGroup[i] < counts[g]) {
+                swapGroupMembers(g, posInGroup[i], --counts[g])
+            }
             val gp = posInGroup[i]; val movedG = members[g][groupSize[g] - 1]; members[g][gp] = movedG; posInGroup[movedG] = gp
             freq[groupSize[g]]--; groupSize[g]--; freq[groupSize[g]]++
             if (freq[maxCount] == 0) maxCount--
-            val head = indices[i]
-            out += head
-            last = if (entries[head].linkedToNext) {
-                artistKey(entries[lastEntry(entries, head)].track)?.let(groupIds::get) ?: -1
-            } else g
+            out += indices[i]
+            last = tailGroups?.get(i) ?: g
         }
 
         while (remaining > 0) {
             if (maxCount > remaining / 2) {
                 // At most one group can hold more than half of what is left.
                 if (top < 0 || groupSize[top] != maxCount) top = (0 until groups).first { groupSize[it] == maxCount }
-                if (top != last) { take(members[top][random.nextInt(groupSize[top])]); continue }
+                if (top != last) {
+                    val preferred = preferredCounts?.get(top) ?: 0
+                    val choices = if (preferred > 0) preferred else groupSize[top]
+                    take(members[top][random.nextInt(choices)])
+                    continue
+                }
             }
             var pick = -1
             repeat(16) { if (pick < 0) pool[random.nextInt(remaining)].let { if (groupOf[it] != last) pick = it } }
