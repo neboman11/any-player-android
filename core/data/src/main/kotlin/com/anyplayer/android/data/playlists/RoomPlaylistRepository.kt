@@ -203,12 +203,12 @@ class RoomPlaylistRepository @Inject constructor(
     }
 
     override suspend fun playbackSelection(id: String, fromIndex: Int?): PlaybackSelection = withContext(Dispatchers.Default) {
-        if (dao.get(id)?.playlistType == PlaylistType.UNION) materializeUnion(id)
+        val initial = dao.get(id) ?: return@withContext PlaybackSelection(emptyList(), 0)
+        // Union source edits can clear the cache after refresh; keep the materialized tracks.
+        val unionTracks = if (initial.playlistType == PlaylistType.UNION) materializeUnion(id) else null
         db.withTransaction {
             val playlist = dao.get(id) ?: return@withTransaction PlaybackSelection(emptyList(), 0)
-            val tracks = if (playlist.playlistType == PlaylistType.UNION) {
-                cache.tracks("u:$id").map { AppJson.decodeFromString<Track>(it.trackJson) }
-            } else dao.tracks(id).map { it.toTrack() }
+            val tracks = unionTracks ?: dao.tracks(id).map { it.toTrack() }
             playbackSelection(tracks, playlist.isDistinct, dao.links(id).map { it.toModel() }, fromIndex)
         }
     }
