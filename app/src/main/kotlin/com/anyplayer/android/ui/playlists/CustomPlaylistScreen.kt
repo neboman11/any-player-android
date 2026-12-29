@@ -24,6 +24,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,7 +38,9 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.anyplayer.android.core.model.PlaylistType
+import com.anyplayer.android.core.model.SongKey
 import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.core.model.songKey
 import com.anyplayer.android.ui.components.AddToPlaylistDialog
 import com.anyplayer.android.ui.components.ConfirmDialog
 import com.anyplayer.android.ui.components.MessagesEffect
@@ -57,6 +60,15 @@ private val StandardRowActions = listOf(
     TrackRowAction.REMOVE,
 )
 private val UnionRowActions = listOf(TrackRowAction.PLAY, TrackRowAction.ADD_TO_QUEUE, TrackRowAction.ADD_TO_PLAYLIST)
+private val PlayAfterOnly = listOf(TrackRowAction.PLAY_AFTER)
+private val UnpairOnly = listOf(TrackRowAction.UNPAIR)
+private val PlayAfterAndUnpair = PlayAfterOnly + UnpairOnly
+
+private fun PairsUi.actionsFor(index: Int): List<TrackRowAction> = when {
+    index in canLink -> if (index in linked) PlayAfterAndUnpair else PlayAfterOnly
+    index in linked -> UnpairOnly
+    else -> emptyList()
+}
 
 @Composable
 fun CustomPlaylistRoute(viewModel: CustomPlaylistViewModel = hiltViewModel()) {
@@ -72,6 +84,9 @@ fun CustomPlaylistRoute(viewModel: CustomPlaylistViewModel = hiltViewModel()) {
             onAddToQueue = viewModel::addToQueue,
             onAddToPlaylist = viewModel::addToPlaylist,
             onRemoveAt = viewModel::removeTrackAt,
+            pairChoices = viewModel::pairChoices,
+            onPair = viewModel::pair,
+            onUnpair = viewModel::unpair,
             onDistinctChange = viewModel::setDistinct,
             onMaterialize = viewModel::materialize,
             onSaveSources = viewModel::saveUnionSources,
@@ -90,6 +105,9 @@ class CustomPlaylistActions(
     val onAddToQueue: (Track) -> Unit,
     val onAddToPlaylist: (PlaylistChoice, Track) -> Unit,
     val onRemoveAt: (Int) -> Unit,
+    val pairChoices: suspend (SongKey) -> List<PairChoice>,
+    val onPair: (SongKey, PairChoice) -> Unit,
+    val onUnpair: (SongKey) -> Unit,
     val onDistinctChange: (Boolean) -> Unit,
     val onMaterialize: () -> Unit,
     val onSaveSources: (List<String>) -> Unit,
@@ -104,6 +122,7 @@ fun CustomPlaylistScreen(state: CustomDetailUi, filter: String, actions: CustomP
     }
     val isUnion = state.type == PlaylistType.UNION
     var pickerTrack by remember { mutableStateOf<Track?>(null) }
+    var pairTrack by remember { mutableStateOf<Track?>(null) }
     var pendingTrackRemoval by rememberSaveable { mutableStateOf<Int?>(null) }
     var pendingDuplicateRemoval by rememberSaveable { mutableStateOf<Int?>(null) }
     var editingSources by rememberSaveable { mutableStateOf(false) }
@@ -116,6 +135,8 @@ fun CustomPlaylistScreen(state: CustomDetailUi, filter: String, actions: CustomP
                 TrackRowAction.PLAY -> actions.onPlayFrom(row.originalIndex)
                 TrackRowAction.ADD_TO_QUEUE -> actions.onAddToQueue(row.track)
                 TrackRowAction.ADD_TO_PLAYLIST -> pickerTrack = row.track
+                TrackRowAction.PLAY_AFTER -> pairTrack = row.track
+                TrackRowAction.UNPAIR -> actions.onUnpair(row.track.songKey())
                 TrackRowAction.REMOVE -> pendingTrackRemoval = row.originalIndex
             }
         },
@@ -123,6 +144,8 @@ fun CustomPlaylistScreen(state: CustomDetailUi, filter: String, actions: CustomP
         filter = filter,
         onFilterChange = actions.onFilterChange,
         emptyText = if (state.loaded) "No tracks found for this playlist" else null,
+        notes = state.pairs.notes,
+        extraActions = { row -> state.pairs.actionsFor(row.originalIndex) },
         modifier = Modifier.fillMaxSize(),
     ) {
         item(key = "title", contentType = "title") {
@@ -181,6 +204,20 @@ fun CustomPlaylistScreen(state: CustomDetailUi, filter: String, actions: CustomP
             onPick = { actions.onAddToPlaylist(it, track) },
             onDismiss = { pickerTrack = null },
         )
+    }
+    pairTrack?.let { track ->
+        val song = remember(track) { track.songKey() }
+        var choices by remember(song) { mutableStateOf<List<PairChoice>?>(null) }
+        // Reloaded when the playlist or its pairs change while the picker is open.
+        LaunchedEffect(song, state.pairs) { choices = actions.pairChoices(song) }
+        choices?.let {
+            PairSongDialog(
+                songTitle = track.title,
+                choices = it,
+                onPick = { choice -> actions.onPair(song, choice) },
+                onDismiss = { pairTrack = null },
+            )
+        }
     }
     pendingTrackRemoval?.let { index ->
         ConfirmDialog(

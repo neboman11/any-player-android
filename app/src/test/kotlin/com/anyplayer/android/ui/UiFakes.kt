@@ -60,9 +60,21 @@ internal class UiPlaylists : PlaylistRepository {
     override fun observePlaylist(id: String) = customPlaylists.map { list -> list.firstOrNull { it.id == id } }
     override fun observeTracks(id: String) = tracks
     override fun observeUnionSources(id: String) = sources
-    override fun observeLinks(id: String) = flowOf(emptyList<SongLink>())
-    override suspend fun linkSongs(playlistId: String, first: SongKey, second: SongKey) = false
-    override suspend fun unlinkSong(playlistId: String, song: SongKey) = Unit
+    val links = MutableStateFlow<List<SongLink>>(emptyList())
+    val linkCalls = mutableListOf<Triple<String, SongKey, SongKey>>()
+    val unlinkCalls = mutableListOf<Pair<String, SongKey>>()
+    override fun observeLinks(id: String) = links
+    override suspend fun linkSongs(playlistId: String, first: SongKey, second: SongKey): Boolean {
+        linkCalls += Triple(playlistId, first, second)
+        val keys = tracks.value.map { it.songKey() }
+        if (first !in keys || second !in keys) return false
+        links.value = SongLinks.add(links.value, tracks.value, SongLink(first, second)) ?: return false
+        return true
+    }
+    override suspend fun unlinkSong(playlistId: String, song: SongKey) {
+        unlinkCalls += playlistId to song
+        links.value = links.value.filterNot { it.first == song || it.second == song }
+    }
     override suspend fun create(name: String, type: PlaylistType): CustomPlaylist {
         val item = CustomPlaylist("p${customPlaylists.value.size}", name.ifBlank { "Untitled Playlist" },
             createdAt = "2026-01-01T00:00:00Z", updatedAt = "2026-01-01T00:00:00Z", trackCount = 0, playlistType = type)

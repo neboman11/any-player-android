@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import com.anyplayer.android.core.model.CustomPlaylist
 import com.anyplayer.android.core.model.Playlist
 import com.anyplayer.android.core.model.PlaylistType
+import com.anyplayer.android.core.model.SongKey
+import com.anyplayer.android.core.model.SongLink
 import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.Track
 import com.anyplayer.android.core.model.UnionPlaylistSource
@@ -32,6 +34,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
@@ -56,6 +59,7 @@ data class CustomDetailUi(
     val distinct: Boolean = false,
     val duplicates: List<DuplicateGroupUi> = emptyList(),
     val table: TrackTableUi = TrackTableUi(),
+    val pairs: PairsUi = PairsUi(),
     val refresh: RefreshUi = RefreshUi(),
     /** UNION only: "name (source)" per source, in source order. */
     val sourceLabels: List<String> = emptyList(),
@@ -103,6 +107,23 @@ class CustomPlaylistViewModel @Inject constructor(
     )
     val filter: StateFlow<String> = tableController.filter
 
+    private class BuiltPairs(val tracks: List<Track>, val ui: PairsUi)
+
+    private val links: StateFlow<List<SongLink>> = playlists.observeLinks(playlistId)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** Rows and marks are built separately; only emitted once both describe the same tracks. */
+    private val markedTable: Flow<Pair<TrackTableUi, PairsUi>> = combine(
+        tableController.table,
+        combine(tracks, links) { list, l -> BuiltPairs(list, PairsUiBuilder.build(list, l)) },
+        ::Pair,
+    )
+        .filter { (table, pairs) ->
+            table.totalCount == pairs.tracks.size && table.rows.all { it.track == pairs.tracks[it.originalIndex] }
+        }
+        .map { (table, pairs) -> table to pairs.ui }
+        .flowOn(computeDispatcher)
+
     private val distinct: Flow<Boolean> = header.map { it.playlist?.isDistinct == true }.distinctUntilChanged()
 
     private val duplicates: Flow<List<DuplicateGroupUi>> = combine(tracks, distinct) { list, d -> list to d }
@@ -130,10 +151,10 @@ class CustomPlaylistViewModel @Inject constructor(
 
     val state: StateFlow<CustomDetailUi> = combine(
         combine(header, duplicates, refresh, ::Triple),
-        tableController.table,
+        markedTable,
         union,
         choices,
-    ) { (h, dups, r), table, u, c ->
+    ) { (h, dups, r), (table, pairs), u, c ->
         val playlist = h.playlist
         CustomDetailUi(
             loaded = h.loaded,
@@ -143,6 +164,7 @@ class CustomPlaylistViewModel @Inject constructor(
             distinct = playlist?.isDistinct == true,
             duplicates = dups,
             table = table,
+            pairs = pairs,
             refresh = r,
             sourceLabels = u.labels,
             selectedSourceKeys = u.selectedKeys,
@@ -180,6 +202,23 @@ class CustomPlaylistViewModel @Inject constructor(
     /** STANDARD only; [originalIndex] is the stored position (also used for duplicate removal). */
     fun removeTrackAt(originalIndex: Int) = launchCatching("Could not remove track") {
         playlists.removeTrackAt(playlistId, originalIndex)
+    }
+
+    /** Songs that can play right after [song]. */
+    suspend fun pairChoices(song: SongKey): List<PairChoice> {
+        val list = tracks.value
+        val current = links.value
+        return withContext(computeDispatcher) { PairsUiBuilder.choices(list, current, song) }
+    }
+
+    /** Takes songs, not positions: the playlist may have changed since the picker was opened. */
+    fun pair(song: SongKey, choice: PairChoice) = launchCatching(COULD_NOT_PAIR) {
+        if (!playlists.linkSongs(playlistId, song, choice.song)) _messages.send(COULD_NOT_PAIR)
+    }
+
+    /** Removes the links into and out of [song]. */
+    fun unpair(song: SongKey) = launchCatching("Could not unpair this song") {
+        playlists.unlinkSong(playlistId, song)
     }
 
     /** UNION: materializes the sources with progress feedback. */
@@ -258,6 +297,7 @@ class CustomPlaylistViewModel @Inject constructor(
 
     companion object {
         const val ARG_ID = "id"
+        private const val COULD_NOT_PAIR = "Could not pair these songs"
 
         fun sourceKey(source: SourceType, id: String): String = "${source.name}:${normalizePlaylistId(source, id)}"
     }

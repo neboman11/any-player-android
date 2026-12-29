@@ -81,7 +81,7 @@ fun ProviderPlaylistScreen(
                 TrackRowAction.PLAY -> onPlayFrom(row.originalIndex)
                 TrackRowAction.ADD_TO_QUEUE -> onAddToQueue(row.track)
                 TrackRowAction.ADD_TO_PLAYLIST -> pickerTrack = row.track
-                TrackRowAction.REMOVE -> Unit
+                TrackRowAction.PLAY_AFTER, TrackRowAction.UNPAIR, TrackRowAction.REMOVE -> Unit
             }
         },
         onSortClick = onSortClick,

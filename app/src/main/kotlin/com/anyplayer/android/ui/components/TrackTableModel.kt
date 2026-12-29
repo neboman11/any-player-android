@@ -40,10 +40,13 @@ data class TrackTableUi(
     val totalCount: Int = 0,
 )
 
+/** Row menu entries, in menu order. */
 enum class TrackRowAction(val label: String) {
     PLAY("Play"),
     ADD_TO_QUEUE("Add to Queue"),
     ADD_TO_PLAYLIST("Add to Playlist"),
+    PLAY_AFTER("Play right after this…"),
+    UNPAIR("Unpair"),
     REMOVE("Remove"),
 }
 
