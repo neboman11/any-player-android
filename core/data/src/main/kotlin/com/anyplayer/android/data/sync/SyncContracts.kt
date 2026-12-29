@@ -16,6 +16,8 @@ data class SyncUiState(
     /** Remains visible after dismissing the dialog; only an explicit choice resumes playlist pushes. */
     val playlistSyncPaused: Boolean = false,
     val realtimeConnected: Boolean = false,
+    /** An explicit Force Pull is still running or waiting to retry. */
+    val pullPending: Boolean = false,
 ) {
     /** Connect found data on the server: user must choose which side to keep. */
     val conflictPending: Boolean get() = conflictQuestion != null

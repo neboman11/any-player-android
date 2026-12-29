@@ -4,7 +4,7 @@ package com.anyplayer.android.sync
 enum class PlaylistChoice { LOCAL, SERVER, DISMISSED }
 
 /** [choice] was made for exactly these two copies, given as [playlistsSignature]s. It says nothing about others. */
-data class PlaylistAnswer(val local: String, val remote: String, val choice: PlaylistChoice)
+data class PlaylistAnswer(val local: String, val remote: String, val choice: PlaylistChoice, val importVersion: Long? = null)
 
 /** Where a decision comes from: the user's Force Pull or Connect, the merge at start and reconnect, or an update or upload. */
 internal enum class PlaylistTrigger { PULL, CONNECT, START, REALTIME }
@@ -42,6 +42,7 @@ internal class PlaylistFacts(
     val uncertain: Boolean = false,
     /** The server had playlists of this device before, although there is no agreement (any more). */
     val known: Boolean = false,
+    val rolledBack: Boolean = false,
 )
 
 /**
@@ -63,6 +64,7 @@ internal fun decidePlaylists(facts: PlaylistFacts, trigger: PlaylistTrigger): Pl
         PlaylistChoice.SERVER -> PlaylistStep.TAKE_SERVER
         PlaylistChoice.DISMISSED -> if (trigger == PlaylistTrigger.PULL) PlaylistStep.ASK else PlaylistStep.WAIT
     }
+    if (rolledBack) return PlaylistStep.ASK
     val arrived = remote == sent
     if (!agreed && !arrived) return when {
         localEmpty -> PlaylistStep.TAKE_SERVER

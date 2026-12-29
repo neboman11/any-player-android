@@ -1,5 +1,6 @@
 package com.anyplayer.android.core.model
 
+import java.net.URI
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -31,9 +32,9 @@ private val HARMLESS_PARAMETERS = setOf(
 /** Without a sign for a user name, a further parameter or something still encoded. */
 private val HARMLESS_VALUE = Regex("[\\p{L}\\p{N} ,._:/|+*~()-]*")
 /** A user name or a parameter inside the path, as in the address of a proxy that names another address. */
-private val CREDENTIAL_IN_PATH = Regex("""https?:[/\\]*[^/\\]*@|[?;&][^/=]*=""", RegexOption.IGNORE_CASE)
+private val CREDENTIAL_IN_PATH = Regex("""(?:https?:[/\\]*|[a-z][a-z0-9+.-]*:[/\\]{2,})[^/\\]*@|[?;&][^/=]*=""", RegexOption.IGNORE_CASE)
 private val WEB_SCHEME = Regex("https?:", RegexOption.IGNORE_CASE)
-private val LOCAL_SCHEMES = setOf("content", "file", "android.resource", "data")
+private val LOCAL_SCHEMES = setOf("content", "file", "android.resource")
 private val ENCODED = Regex("%([0-9A-Fa-f]{2})")
 private const val MAX_ENCODINGS = 5
 
@@ -42,8 +43,7 @@ private const val MAX_ENCODINGS = 5
  * nothing to remove, the same text. Null when it cannot be read, or may hold a credential that cannot be removed.
  */
 fun withoutCredentials(url: String): String? {
-    val address = url.toHttpUrlOrNull()
-        ?: return url.takeIf { it.isBlank() || it.trim().substringBefore(':', "").lowercase() in LOCAL_SCHEMES }
+    val address = url.toHttpUrlOrNull() ?: return cleanLocalAddress(url)
     val path = decoded(address.encodedPath)
     if (path == null || ('@' in path || '=' in path) && CREDENTIAL_IN_PATH.containsMatchIn(path)) return null
     val parameters = address.encodedQuery?.split('&').orEmpty()
@@ -51,6 +51,26 @@ fun withoutCredentials(url: String): String? {
     if (kept.size == parameters.size && !address.hasUser() && address.encodedFragment == null) return url
     return address.withoutUser().fragment(null)
         .encodedQuery(kept.takeIf { it.isNotEmpty() }?.joinToString("&")).build().toString()
+}
+
+private fun cleanLocalAddress(url: String): String? {
+    if (url.isBlank()) return url
+    val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return null
+    // Inline/opaque addresses can contain arbitrary data and have no safe split into host, path and query.
+    if (uri.isOpaque || uri.scheme?.lowercase() !in LOCAL_SCHEMES) return null
+    val authority = decoded(uri.rawAuthority.orEmpty()) ?: return null
+    val path = decoded(uri.rawPath.orEmpty()) ?: return null
+    // Never reinterpret who owns a local content URI by removing its user or authority.
+    if (authority.any { it == '@' || it == '%' } || authority.isNotEmpty() && uri.host == null ||
+        CREDENTIAL_IN_PATH.containsMatchIn(path)) return null
+    val parameters = uri.rawQuery?.split('&').orEmpty()
+    val kept = parameters.filter { parameter ->
+        val name = decoded(parameter.substringBefore('=')) ?: return@filter false
+        isHarmless(name, parameter.substringAfter('=', ""))
+    }
+    if (kept.size == parameters.size && uri.rawFragment == null) return url
+    val base = url.trim().substringBefore('#').substringBefore('?')
+    return if (kept.isEmpty()) base else "$base?${kept.joinToString("&")}"
 }
 
 private fun isHarmless(name: String, value: String?) =

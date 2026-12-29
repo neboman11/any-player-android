@@ -22,6 +22,7 @@ import com.anyplayer.android.data.db.entity.QueueEntryEntity
 import com.anyplayer.android.data.db.entity.QueueMetaEntity
 import com.anyplayer.android.data.db.entity.UnionPlaylistSourceEntity
 import com.anyplayer.android.data.db.entity.SongLinkEntity
+import com.anyplayer.android.data.db.entity.PlaylistImportReceipt
 
 @Database(
     entities = [
@@ -38,8 +39,9 @@ import com.anyplayer.android.data.db.entity.SongLinkEntity
         CachedTrackOwnerEntity::class,
         PlayOutboxEntity::class,
         SongLinkEntity::class,
+        PlaylistImportReceipt::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = true,
 )
 @TypeConverters(RoomTypeConverters::class)
@@ -56,7 +58,7 @@ abstract class AppDatabase : RoomDatabase() {
 
         fun create(context: Context, name: String = NAME): AppDatabase =
             Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, name)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .build()
 
         /**
@@ -79,6 +81,12 @@ abstract class AppDatabase : RoomDatabase() {
                     )
                     """.trimIndent()
                 )
+            }
+        }
+
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS `playlist_import_receipts` (`target` TEXT NOT NULL, `remote` TEXT NOT NULL, `local` TEXT NOT NULL, `pairs` INTEGER NOT NULL, `version` INTEGER, PRIMARY KEY(`target`))")
             }
         }
 

@@ -445,6 +445,28 @@ class TransferTest {
         assertEquals("only the copy with its own time is still the same", listOf(first[2]), first.filter { it in second })
     }
 
+    @Test fun reorderedMixedCaseCopiesNeverReuseADisplayedRowId() = runTest {
+        val song = ConfigTrack(1, "p", "plex", "song", 0, 1700000000, "First", "Artist")
+        val other = song.copy(trackSource = "PLEX", position = 1, title = "Second")
+        val store = MemoryTransferStore()
+        val files = LegacyConfigFiles(PlaylistImporter(store), MemoryConnections())
+        suspend fun import(rows: List<ConfigTrack>): List<PlaylistTrack> {
+            files.importJson(config(entry(tracks = rows.mapIndexed { i, row -> row.copy(position = i) })), MergePolicy.REPLACE_ALL, false)
+            return store.data.playlistTracks
+        }
+        val before = import(listOf(song, other))
+        val reversed = import(listOf(other, song))
+        assertEquals(listOf("Second", "First"), reversed.map { it.title })
+        assertTrue(before.map { it.id }.intersect(reversed.map { it.id }.toSet()).isEmpty())
+        val single = import(listOf(song))
+        assertTrue(reversed.none { it.id == single.single().id })
+        // Old applications could persist the natural-key id on a mixed-case same-second copy.
+        // A later single-row payload still cannot tell which one survived.
+        val legacy = single.single()
+        store.data = store.data.copy(playlistTracks = listOf(legacy, legacy.copy(id = "old-other", position = 1, title = "Second")))
+        assertNotEquals(legacy.id, import(listOf(other)).single().id)
+    }
+
     @Test fun privateStateFileKeepsPairsThereAndBack() = runTest {
         val source = MemoryTransferStore(AnyPlayerStateData(listOf(playlist()), plexTracks("a", "b", "c"),
             playlistLinks = listOf(plexPair("a", "b"), plexPair("b", "c"))))

@@ -135,6 +135,7 @@ class DjCoordinator internal constructor(
             }
             is EngineEvent.TrackStarted -> Unit // queue cursor is the single counting source
             is EngineEvent.BreakVoice -> diagnostics.log("Playback", event.note)
+            is EngineEvent.Notice -> Unit
         }
     }
     private suspend fun prepare() {

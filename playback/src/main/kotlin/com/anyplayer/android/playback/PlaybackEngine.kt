@@ -43,6 +43,7 @@ sealed interface EngineEvent {
     data class BreakDropped(val breakId: String) : EngineEvent
     /** What a break's voice did (started, finished, stopped early and why), for the AI DJ log. */
     data class BreakVoice(val note: String) : EngineEvent
+    data class Notice(val message: String) : EngineEvent
     data object QueueReplaced : EngineEvent
 }
 

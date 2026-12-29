@@ -32,6 +32,24 @@ abstract class ProviderDataModule {
         // No request logging: Plex addresses contain the access token.
         fun http(): OkHttpClient = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS).writeTimeout(30, TimeUnit.SECONDS).pingInterval(30, TimeUnit.SECONDS)
+            .addNetworkInterceptor { chain ->
+                val request = chain.request()
+                val original = chain.call().request().url
+                val url = request.url
+                if (url.scheme == original.scheme && url.host == original.host && url.port == original.port) {
+                    chain.proceed(request)
+                } else {
+                    val safe = request.newBuilder()
+                    for (header in request.headers.names()) {
+                        if (header.lowercase() !in REDIRECT_HEADERS) safe.removeHeader(header)
+                    }
+                    chain.proceed(safe.build())
+                }
+            }
             .build()
+
+        // Provider-specific credentials can use arbitrary headers. Only forward known transport headers.
+        private val REDIRECT_HEADERS = setOf("accept", "accept-encoding", "connection", "content-length", "content-type",
+            "host", "if-modified-since", "if-none-match", "if-range", "range", "transfer-encoding", "user-agent")
     }
 }

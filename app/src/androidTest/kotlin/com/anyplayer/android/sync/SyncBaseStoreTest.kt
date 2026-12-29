@@ -64,7 +64,10 @@ class SyncBaseStoreTest {
         assertEquals("three", store.get(SyncBase.PLAYLISTS, a)?.remote)
         assertNull(store.version("http://server#b"))
         store.recordVersion(a, 2)
+        assertEquals("never lowered by an enclosing snapshot", 7L, store.version(a))
+        store.recordRollback(a, 2)
         assertEquals("a restored server counts from its own version", 2L, store.version(a))
+        assertEquals(LOST_AGREEMENT, store.get(SyncBase.PLAYLISTS, a)?.remote)
     }
 
     @Test fun aRestoreInProgressIsKnownAfterARestartUntilItIsDone() = runBlocking {

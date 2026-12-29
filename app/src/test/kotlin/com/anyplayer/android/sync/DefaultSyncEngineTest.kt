@@ -1,5 +1,7 @@
 package com.anyplayer.android.sync
 
+import androidx.lifecycle.viewModelScope
+
 import com.anyplayer.android.core.model.*
 import com.anyplayer.android.data.settings.SyncPreferences
 import com.anyplayer.android.data.transfer.MergePolicy
@@ -58,7 +60,9 @@ class DefaultSyncEngineTest {
         val sync = DefaultSyncEngine(engine, settings, playerSettings, playlistSource ?: playlists, config, SyncClient(http),
             object : SyncNetwork { override val available = network }, scope.backgroundScope + scopeJob, StandardTestDispatcher(scope.testScheduler),
             { scope.testScheduler.currentTime }, { backoffs += it; it }, imports, base,
-            config::inTransaction, (playlistSource ?: playlists).customPlaylists, { servers })
+            config::inTransaction, { config.importReceipts[it] }, { config.importReceipts[it.target] = it },
+            { config.beforeReceiptRemoval(); config.importReceipts.remove(it) },
+            (playlistSource ?: playlists).customPlaylists, { servers })
         val target = syncBaseTarget(preferences)
         init { if (pairsRestored) runBlocking { base.markPairsRestored(target) } }
         suspend fun start() {
@@ -2319,6 +2323,44 @@ class DefaultSyncEngineTest {
             }
     }
 
+    @Test fun acceptedLossyImportSurvivesEveryWriteBoundary() = runTest {
+        for (death in listOf("before transaction", "before Room commit", "after Room commit", "after agreement", "after Room commit and an edit")) {
+            val store = PlaylistServer(playlistsJson("Base")).also { server.dispatcher = it }
+            val f = Fixture(this, playlistPreferences())
+            f.agreeOn("Base")
+            f.config.playlists = playlistsJson("Phone")
+            val remote = withUnknownSong("Desktop")
+            store.edit(remote)
+            f.pullPlaylists()
+            when (death) {
+                "before transaction" -> f.config.beforeTransaction = { error("process died before transaction") }
+                "before Room commit" -> f.config.onCommit = { error("process died before commit") }
+                "after agreement" -> f.config.beforeReceiptRemoval = { error("process died after the agreement") }
+                else -> f.base.onSet = { error("process died before agreement") }
+            }
+            f.sync.resolveConflict(useLocal = false)
+            settleUntil { !f.sync.state.value.inProgress }
+            f.scopeJob.cancelAndJoin()
+            val committed = death.startsWith("after")
+            assertEquals(death, committed, f.target in f.config.importReceipts)
+            f.config.beforeTransaction = {}; f.config.onCommit = {}; f.base.onSet = {}; f.config.beforeReceiptRemoval = {}
+            val edited = death.endsWith("an edit")
+            if (edited) f.config.playlists = playlistsJson("Phone") // Even an edit back to the exact pre-import copy is real.
+            val again = f.restarted(this)
+            settleUntil { true }
+            if (edited) {
+                assertEquals(death, playlistsJson("Phone"), again.config.playlists)
+                assertTrue(death, again.sync.state.value.playlistConfirmationRequired || store.playlists == playlistsJson("Phone"))
+            } else {
+                assertTrue(death, store.puts.isEmpty())
+                assertEquals(death, remote, store.playlists)
+                assertEquals(death, playlistsSignature(remote), again.playlistBase())
+                assertFalse(death, again.sync.state.value.playlistConfirmationRequired)
+            }
+            again.scopeJob.cancelAndJoin()
+        }
+    }
+
     /** Restored pairs are no edit either, even if the server also has songs this version cannot read. */
     @Test fun aCrashAfterRestoringPairsNeverUploads() = runTest {
         val remote = JsonArray(withUnknownSong("Base").map { JsonObject(it.jsonObject + ("pairs" to JsonArray(listOf(pairAB)))) })
@@ -2391,6 +2433,33 @@ class DefaultSyncEngineTest {
             assertTrue(store.puts.isEmpty())
             assertEquals(playlistsJson("Base"), store.playlists)
         }
+    }
+
+    @Test fun startupUploadVersionCannotBeOverwrittenByItsSnapshot() = runTest {
+        val store = PlaylistServer(playlistsJson("Base")).also { server.dispatcher = it }
+        val f = Fixture(this, playlistPreferences())
+        f.syncedPlaylists("Base", "Base")
+        val edited = pairedPlaylists("Phone", pairAB)
+        f.config.playlists = edited
+        f.sync.start()
+        f.sync.state.first { !it.inProgress && it.status == "Sync pull complete." }
+        assertEquals(2L, store.version)
+        assertEquals("the enclosing read was version 1", 2L, f.base.version(f.target))
+        store.version = 1; store.playlists = playlistsJson("Base"); store.puts.clear()
+        f.sync.receiveUpdate(f.settings.preferences.value, SyncUpdate("playlists", 1, "other"))
+        assertTrue("a rollback notice can have the version of the snapshot before our upload", f.sync.state.value.playlistConfirmationRequired)
+        assertEquals(edited, f.config.playlists)
+        f.scopeJob.cancelAndJoin()
+        val again = f.restarted(this)
+        assertTrue(again.sync.state.value.playlistConfirmationRequired)
+        assertEquals(edited, again.config.playlists)
+        assertTrue(store.puts.isEmpty())
+        val question = again.sync.openQuestion
+        again.sync.dismissConflict(question)
+        again.sync.resolveConflict(question, useLocal = false)
+        settleUntil { true }
+        assertEquals(edited, again.config.playlists)
+        assertTrue(store.puts.isEmpty())
     }
 
     // ------------------------------------------------- failures are repeated
@@ -2471,6 +2540,34 @@ class DefaultSyncEngineTest {
         assertFalse("Connect took its place", f.playerSettings.settings.value.normalizationEnabled)
     }
 
+    @Test fun aRetriedForcePullPresentsTheQuestionInSettings() = runTest {
+        val store = desktopServer().also { it.readable = false; server.dispatcher = it }
+        val f = Fixture(this, playlistPreferences())
+        f.syncedPlaylists("Base", "Phone")
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val vm = com.anyplayer.android.ui.settings.GeneralSettingsViewModel(
+            f.settings, f.playerSettings, f.sync, f.engine, unused(), f.config, unused(), f.importStatus)
+        try {
+            runCurrent()
+            vm.requestPull()
+            f.sync.state.first { it.status == PULL_WAITS && !it.inProgress }
+            settleUntil { true } // Several failed attempts.
+            assertNull(vm.state.value.overwriteQuestion)
+            store.readable = true
+            settleUntil { f.sync.state.value.playlistConfirmationRequired }
+            val question = f.sync.openQuestion
+            assertEquals(question, vm.state.value.overwriteQuestion)
+            vm.cancelQuestion(question)
+            vm.resolveConflict(question, useLocal = false)
+            settleUntil { true }
+            assertEquals(playlistsJson("Phone"), f.config.playlists)
+            assertTrue(store.puts.isEmpty())
+        } finally {
+            vm.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
     // ------------------------------------------------- Connect and dismissed questions
 
     @Test fun connectFollowsTheSameDecisions() = runTest {
@@ -2502,6 +2599,54 @@ class DefaultSyncEngineTest {
             assertEquals(case.name, case.paused, f.sync.state.value.playlistSyncPaused)
             assertEquals(case.name, case.result ?: case.remote, store.playlists)
             assertEquals(case.name, case.result ?: case.local, f.config.playlists)
+        }
+    }
+
+    @Test fun aFirstConnectStillOwnsItsPlaylistDecisionAfterUnrelatedConflicts() = runTest {
+        val store = PlaylistServer(JsonArray(emptyList())).also { server.dispatcher = it }
+        val f = Fixture(this, playlistPreferences())
+        f.editLocalPlaylists("Phone")
+        store.beforePut = { store.version++; store.beforePut = { store.version++ } }
+        f.sync.connect()
+        f.sync.state.first { !it.inProgress && it.status.startsWith("Connected") }
+        settleUntil { store.puts.size >= 3 || f.sync.state.value.playlistConfirmationRequired }
+        assertFalse(f.sync.state.value.conflictPending || f.sync.state.value.playlistConfirmationRequired)
+        assertEquals(listOf(1L, 2L, 3L), store.puts.map { it.number("expected_version") })
+        assertEquals(playlistsJson("Phone"), store.playlists)
+    }
+
+    @Test fun aPlaylistOnlyConnectQuestionEndsWhenTheCopiesBecomeEqual() = runTest {
+        for (serverEdited in listOf(false, true)) {
+            val store = desktopServer().also { server.dispatcher = it }
+            val f = Fixture(this, playlistPreferences())
+            f.syncedPlaylists("Base", "Phone")
+            f.sync.connect()
+            f.sync.state.first { it.conflictPending }
+            val question = f.sync.openQuestion
+            f.editLocalPlaylists("Different")
+            settleUntil { true }
+            assertTrue(f.sync.state.value.conflictPending)
+            assertTrue(store.puts.isEmpty())
+            store.readable = false
+            if (serverEdited) {
+                store.edit(f.config.playlists)
+                f.sync.receiveUpdate(f.settings.preferences.value, SyncUpdate("playlists", store.version, "other"))
+            } else {
+                f.config.playlists = store.playlists
+                f.playlists.customPlaylists.value = listOf(localPlaylist.copy(name = "Desktop"))
+            }
+            settleUntil { true }
+            assertTrue("the check failed; no permission to write", f.sync.state.value.conflictPending)
+            assertTrue(store.puts.isEmpty())
+            store.readable = true
+            settleUntil { !f.sync.state.value.conflictPending }
+            f.sync.resolveConflict(question, useLocal = true)
+            settleUntil { true }
+            assertTrue(store.puts.isEmpty())
+            f.editLocalPlaylists("Later")
+            settleUntil { store.puts.size == 1 }
+            assertEquals(playlistsJson("Later"), store.playlists)
+            f.scopeJob.cancelAndJoin()
         }
     }
 

@@ -2,6 +2,7 @@ package com.anyplayer.android.data.db
 
 import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
+import androidx.room.withTransaction
 import androidx.room.testing.MigrationTestHelper
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
@@ -9,6 +10,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -92,6 +94,38 @@ class MigrationTest {
             }
             db.query("SELECT id FROM custom_playlists").use { c -> assertTrue(c.moveToFirst()); assertEquals("p1", c.getString(0)) }
             db.query("SELECT id FROM playlist_tracks").use { c -> assertTrue(c.moveToFirst()); assertEquals("t1", c.getString(0)) }
+        }
+    }
+
+    @Test
+    fun migrate5To6KeepsPlaylistsAndPersistsAnImportReceipt() {
+        helper.createDatabase(DB, 5).use { db ->
+            insertPlaylist(db, "p1", "Std", "STANDARD", withDistinct = true)
+        }
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val receipt = com.anyplayer.android.data.db.entity.PlaylistImportReceipt("test-account", "remote", "local", true, 7)
+        kotlinx.coroutines.runBlocking {
+            val first = AppDatabase.create(context, DB)
+            try {
+                val playlists = first.customPlaylistDao()
+                assertEquals("p1", playlists.getAll().single().id)
+                val aborted = IllegalStateException("Imported playlist transaction aborted")
+                assertEquals(aborted, runCatching {
+                    first.withTransaction {
+                        playlists.update(playlists.getAll().single().copy(name = "Trial"))
+                        playlists.saveImportReceipt(receipt)
+                        throw aborted
+                    }
+                }.exceptionOrNull())
+                assertEquals("Std", playlists.getAll().single().name)
+                assertNull(playlists.importReceipt("test-account"))
+                playlists.saveImportReceipt(receipt)
+            } finally { first.close() }
+            val reopened = AppDatabase.create(context, DB)
+            try {
+                assertEquals(receipt, reopened.customPlaylistDao().importReceipt("test-account"))
+                assertNull(reopened.customPlaylistDao().importReceipt("other-account"))
+            } finally { reopened.close() }
         }
     }
 

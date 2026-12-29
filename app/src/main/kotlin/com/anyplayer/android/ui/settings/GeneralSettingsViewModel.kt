@@ -71,9 +71,10 @@ class GeneralSettingsViewModel @Inject constructor(
         }
         viewModelScope.launch {
             syncEngine.state.collect { sync ->
-                if (pullPending && state.value.sync.inProgress && !sync.inProgress && !sync.playlistConfirmationRequired) pullPending = false
+                if (pullPending && (state.value.sync.inProgress || state.value.sync.pullPending) &&
+                    !sync.inProgress && !sync.pullPending && !sync.playlistConfirmationRequired) pullPending = false
                 mutableState.update {
-                    val overwrite = shownQuestion(it.overwriteQuestion, sync.playlistQuestion.takeIf { pullPending })
+                    val overwrite = shownQuestion(it.overwriteQuestion, sync.playlistQuestion.takeIf { pullPending && !sync.pullPending })
                     val conflict = shownQuestion(it.conflictQuestion, sync.conflictQuestion)
                     val opened = overwrite != it.overwriteQuestion || conflict != it.conflictQuestion
                     it.copy(sync = sync, overwriteQuestion = overwrite, conflictQuestion = conflict, askedAgain = if (opened) answered else it.askedAgain)
@@ -137,12 +138,12 @@ class GeneralSettingsViewModel @Inject constructor(
             }
         }
     }
-    fun connect() { answered = false; viewModelScope.launch { if (persistFields()) syncEngine.connect() } }
+    fun connect() { viewModelScope.launch { if (persistFields()) { answered = false; pullPending = false; syncEngine.connect() } } }
     fun requestPull() {
         pullPending = true
         answered = false
         if (!targetDirty && !tokenDirty) syncEngine.pull()
-        else viewModelScope.launch { if (persistFields()) syncEngine.pull() }
+        else viewModelScope.launch { if (persistFields()) syncEngine.pull() else pullPending = false }
     }
     /** An open dialog keeps the question the user has read: a click in it must not answer a newer one. */
     private fun shownQuestion(shown: Long?, open: Long?) = if (shown != null && open != null) shown else open

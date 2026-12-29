@@ -481,23 +481,26 @@ class DefaultPlaybackEngine internal constructor(
     private fun firstPlayable(q: QueueState, from: Int): Int? =
         if (from < 0) null else QueueOps.firstPlayable(from until q.order.size) { isPlayable(q, it) }
     /** The queue at the next playable song for [cause], or null when playback has nowhere to go. */
-    private fun advanced(cause: Advance): QueueState? {
-        val q = queue.value
+    private fun advanced(cause: Advance, throughUid: Long? = null): QueueState? {
+        val current = queue.value
+        val confirmed = throughUid?.let(::orderPosition)?.takeIf { it > current.cursor }
+        val q = if (confirmed == null) current else QueueOps.moveTo(current, confirmed)
         val next = when (cause) {
             Advance.SKIP -> QueueOps.skip(q)
-            Advance.ENDED -> ended(q)
+            Advance.ENDED -> ended(if (confirmed != null && q.repeat == RepeatMode.ONE) q.copy(repeat = RepeatMode.OFF) else q)
+                ?.let { if (it.repeat == q.repeat) it else it.copy(repeat = q.repeat) }
             Advance.FAILED -> QueueOps.advance(q)
         } ?: return null
         val position = firstPlayable(next, next.cursor)
             ?: (if (next.repeat == RepeatMode.ALL) firstPlayable(next, 0) else null) ?: return null
         return QueueOps.moveTo(next, position)
     }
-    private fun advance(cause: Advance) {
+    private fun advance(cause: Advance, throughUid: Long? = null) {
         val manual = cause == Advance.SKIP
         handingOver = cause == Advance.ENDED
         val intent = manual || player.value.playRequested
         val target = if (breakItem != null) breakTarget?.let { QueueOps.jumpToUid(queue.value, it).copy(playNextOffset = addedDuringBreak) }
-            else advanced(cause)
+            else advanced(cause, throughUid)
         if (breakItem != null) finishBreak()
         else if (target != null && pending != null && target.current?.uid == pending?.beforeUid && target.cursor > queue.value.cursor) {
             breakItem = pending; pending = null; breakTarget = target.current?.uid
@@ -756,6 +759,10 @@ class DefaultPlaybackEngine internal constructor(
             is BackendEvent.RunEnded -> {
                 if (applied.ended) return
                 when {
+                    event.throughUid?.let(::orderPosition)?.let { it > queue.value.cursor } == true -> {
+                        advance(Advance.ENDED, event.throughUid)
+                        return
+                    }
                     // The song was over before a newer seek reached the player: it goes on from there.
                     applied.seek != seekSerial && seekKey == playingKey() -> { anchor(seekPosition); invalidateLoad() }
                     // Repeat was switched on too late for the player to loop the song itself.
@@ -764,6 +771,7 @@ class DefaultPlaybackEngine internal constructor(
                 }
             }
             is BackendEvent.BreakVoice -> return
+            is BackendEvent.Notice -> { eventMessages.trySend(EngineEvent.Notice(event.message)); return }
             is BackendEvent.Error -> {
                 val hasNext = breakTarget != null || advanced(Advance.FAILED) != null
                 if (backend.kind == BackendKind.EXO && hasNext) {

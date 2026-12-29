@@ -13,6 +13,25 @@ import org.junit.Test
 
 class ProviderClientsTest {
     private val http = OkHttpClient()
+    @Test fun providerCredentialsStayOnTheirOriginalOriginAcrossRedirects() {
+        val protected = listOf("Authorization", "X-Emby-Token", "x-plex-token", "X-MediaBrowser-Token", "Cookie", "X-Provider-Credential")
+        MockWebServer().use { origin -> MockWebServer().use { other ->
+            origin.enqueue(MockResponse().setResponseCode(302).addHeader("Location", "/same-origin"))
+            origin.enqueue(MockResponse().setResponseCode(307).addHeader("Location", other.url("/elsewhere")))
+            other.enqueue(MockResponse().setBody("media"))
+            val request = okhttp3.Request.Builder().url(origin.url("/original")).header("Range", "bytes=0-")
+                .apply { protected.forEach { header(it, "invented") } }.build()
+            ProviderDataModule.http().newCall(request).execute().use { assertEquals("media", it.body!!.string()) }
+            repeat(2) {
+                val received = origin.takeRequest()
+                protected.forEach { assertEquals(it, "invented", received.getHeader(it)) }
+            }
+            val redirected = other.takeRequest()
+            protected.forEach { assertNull(it, redirected.getHeader(it)) }
+            assertEquals("bytes=0-", redirected.getHeader("Range"))
+        } }
+    }
+
     @Test fun jellyfinResolvesUserOnceAndPagesRawItems() = runTest {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setBody("""[{"Id":"first","Name":"First"},{"Id":"chosen","Name":"Chosen"}]"""))

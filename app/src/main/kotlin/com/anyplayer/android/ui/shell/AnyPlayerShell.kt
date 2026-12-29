@@ -62,6 +62,9 @@ fun AnyPlayerShell(viewModel: ShellViewModel = hiltViewModel()) {
     val mini by viewModel.miniPlayer.collectAsStateWithLifecycle()
     val startup by viewModel.startupBanner.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
+    LaunchedEffect(viewModel, snackbar) {
+        viewModel.playbackNotices.collect { snackbar.showSnackbar(it.message) }
+    }
     val navigate: (MainDestination) -> Unit = { destination ->
         controller.navigate(destination.route) {
             popUpTo(controller.graph.findStartDestination().id) { saveState = true }

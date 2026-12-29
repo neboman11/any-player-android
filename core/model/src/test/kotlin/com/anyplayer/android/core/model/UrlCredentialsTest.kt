@@ -47,7 +47,14 @@ class UrlCredentialsTest {
             "https://host/me@home/a?tag=1" to "https://host/me@home/a?tag=1",
             "https://i.scdn.co/image/ab67" to "https://i.scdn.co/image/ab67",
             "HTTP://Host/What%3F.mp3" to "HTTP://Host/What%3F.mp3",
-            "content://media/audio?x=a@b#c" to "content://media/audio?x=a@b#c",
+            "content://media/audio?x=a@b#c" to "content://media/audio",
+            "content://12@media/audio?width=1&access_token=invented" to null,
+            "content://user:invented@media/audio" to null,
+            "content://media/songs/ftp%3A%2F%2Fuser%3Ainvented%40other/audio" to null,
+            "file:///storage/song%20name.mp3?Signature=invented#x" to "file:///storage/song%20name.mp3",
+            "file:///storage/song%20name.mp3" to "file:///storage/song%20name.mp3",
+            "android.resource://com.example/raw/picture?width=2&url=x%253Ftoken%253Dinvented" to "android.resource://com.example/raw/picture?width=2",
+            "data:audio/mpeg;base64,AAAA?token=invented" to null,
             "" to "",
         )
         for ((url, clean) in cases) {

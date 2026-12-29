@@ -1179,14 +1179,14 @@ class DefaultPlaybackEngineTest {
         assertEquals(spotifyId("c"), api.currentTrack())
     }
 
-    @Test fun equalSongsInARowAreCountedOnSpotify() = runTest {
+    @Test fun equalSongsInARowLeaveTheHighlightUntilTheUniqueSuccessor() = runTest {
         for (crossfade in listOf(0L, 3_000L)) {
             val (f, api) = realSpotify()
             api.crossfadeMs = crossfade
             f.engine.setQueue(spotifySongs("s", "s", "s", "x"), links = setOf(0)); runCurrent()
             val uids = mutableListOf<Long>()
             repeat(40) { advance(1_000); f.engine.player.value.currentUid?.let { if (uids.lastOrNull() != it) uids += it } }
-            assertEquals("crossfade $crossfade", listOf(1L, 2L, 3L, 4L), uids)
+            assertEquals("crossfade $crossfade", listOf(1L, 4L), uids)
             assertEquals(1, api.startCalls().size)
         }
     }
@@ -1436,7 +1436,7 @@ class DefaultPlaybackEngineTest {
         assertEquals(2, api.startCalls().size)
     }
 
-    /** The same song twice in a row: requests are for one copy, and the second one still has to be noticed. */
+    /** A report with a different, unique song resolves the ambiguity; a seek for the old copy never follows. */
     @Test fun requestsForACopyDoNotHideThatTheNextCopyBegan() = runTest {
         for (request in listOf("repeat", "seek")) for (lost in listOf("state", "")) {
             val (f, api) = realSpotify()
@@ -1447,11 +1447,13 @@ class DefaultPlaybackEngineTest {
             if (lost.isNotEmpty()) api.unanswered[lost] = 2
             if (request == "repeat") f.engine.setRepeat(RepeatMode.ONE) else f.engine.seekTo(5_000)
             runCurrent()
-            assertEquals("not sent before the copy is known", if (lost.isEmpty()) 2L else 1L, f.engine.player.value.currentUid)
-            if (lost.isNotEmpty()) assertEquals(RepeatMode.OFF, api.repeat)
+            assertEquals("not sent before the copy is known", 1L, f.engine.player.value.currentUid)
+            assertEquals(RepeatMode.OFF, api.repeat)
             advance(3_000)
-            assertEquals("$request $lost", 2L, f.engine.player.value.currentUid)
-            assertTrue(f.events.any { it is EngineEvent.TrackStarted && it.uid == 2L })
+            assertEquals("$request $lost", 1L, f.engine.player.value.currentUid)
+            advance(9_000)
+            assertEquals("$request $lost, unique successor", 3L, f.engine.player.value.currentUid)
+            assertFalse(f.events.any { it is EngineEvent.TrackStarted && it.uid == 2L })
             if (request == "seek") assertTrue("the seek was for the first copy", api.calls.none { it.startsWith("seek") })
             assertEquals(1, api.startCalls().size)
         }
@@ -1503,6 +1505,67 @@ class DefaultPlaybackEngineTest {
     }
 
     /** The end of the first copy and a jump back to its start look the same, so nothing may be decided on it. */
+    @Test fun consecutiveCopiesNeedProofBeforeChangingHighlightOrSendingCommands() = runTest {
+        for (index in listOf(0, 1)) for (command in listOf("seek", "repeat")) {
+            val (f, api) = realSpotify()
+            val songs = spotifySongs("s", "s", "x")
+            f.engine.setQueue(songs); runCurrent()
+            advance(3_000)
+            // The start request establishes the first occurrence even though the track ids are identical.
+            f.engine.seekTo(4_000); runCurrent()
+            assertTrue(api.calls.any { it.startsWith("seek") })
+            advance(5_000)
+            api.setPlaying(songs.map { it.id }, index, 0)
+            advance(2_000)
+            assertEquals(1L, f.engine.player.value.currentUid)
+            api.calls.clear()
+            repeat(2) {
+                if (command == "seek") f.engine.seekTo(5_000) else f.engine.setRepeat(RepeatMode.ONE)
+                runCurrent()
+            }
+            assertEquals(1L, f.engine.player.value.currentUid)
+            assertFalse(api.calls.any { it.startsWith("seek") })
+            assertEquals(RepeatMode.OFF, api.repeat)
+            assertTrue(f.events.any { it is EngineEvent.Notice })
+        }
+    }
+
+    @Test fun anExplicitlyStartedSecondCopyCanSeekAndRepeatOne() = runTest {
+        val (f, api) = realSpotify()
+        f.engine.setQueue(spotifySongs("s", "s", "x"), startIndex = 1); runCurrent()
+        advance(3_000)
+        assertEquals(2L, f.engine.player.value.currentUid)
+        f.engine.seekTo(4_000); runCurrent()
+        f.engine.setRepeat(RepeatMode.ONE); runCurrent()
+        assertTrue(api.calls.any { it.startsWith("seek") })
+        assertEquals(RepeatMode.ONE, api.repeat)
+        assertTrue(f.events.none { it is EngineEvent.Notice })
+        f.engine.setRepeat(RepeatMode.OFF); runCurrent()
+        assertEquals(RepeatMode.OFF, api.repeat)
+    }
+
+    @Test fun editedBoundaryHasOneStatusRetryDuringAnAmbiguousOutage() = runTest {
+        val (f, api) = realSpotify()
+        val songs = spotifySongs("s", "s", "x")
+        f.engine.setQueue(songs, links = setOf(0)); runCurrent()
+        advance(9_000)
+        api.setPlaying(songs.map { it.id }, 0, 0)
+        advance(3_000)
+        f.engine.playNext(spotifySongs("y").single()); runCurrent()
+        api.unreachable = true
+        advance(140_000)
+        api.calls.clear()
+        advance(60_000)
+        val retries = api.calls.count { it == "state" }
+        assertTrue("expected one backoff owner still asking, got $retries requests", retries in 1..3)
+        assertFalse("pause" in api.calls)
+        api.unreachable = false
+        val reads = api.calls.count { it == "state" }
+        f.engine.seekTo(3_000); runCurrent()
+        assertTrue(api.calls.count { it == "state" } > reads)
+        assertFalse(api.calls.any { it.startsWith("seek") })
+    }
+
     @Test fun aRewindNearTheEndIsNoProofOfTheNextCopy() = runTest {
         // Rewound, with the second copy still to come: it is not cut off when the first one ends.
         val (f, api) = realSpotify()

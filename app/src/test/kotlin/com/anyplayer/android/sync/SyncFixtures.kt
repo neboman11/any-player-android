@@ -1,5 +1,7 @@
 package com.anyplayer.android.sync
 
+import com.anyplayer.android.data.db.entity.PlaylistImportReceipt
+
 import com.anyplayer.android.core.model.*
 import com.anyplayer.android.data.playlists.PlaylistRepository
 import com.anyplayer.android.data.settings.*
@@ -109,7 +111,19 @@ internal class FakeSyncBase : SyncBaseStore {
         values.value += (domain to target) to signature
     }
     override suspend fun version(target: String) = versions[target]
-    override suspend fun recordVersion(target: String, version: Long) { versions[target] = version }
+    override suspend fun recordVersion(target: String, version: Long) { versions[target] = maxOf(version, versions[target] ?: -1) }
+    override suspend fun recordRollback(target: String, version: Long) {
+        val hadPlaylists = get(SyncBase.PLAYLISTS, target) != null
+        clear(target)
+        recordVersion(target, version)
+        if (hadPlaylists) set(SyncBase.PLAYLISTS, target, LOST_AGREEMENT)
+    }
+    override suspend fun finishImport(receipt: PlaylistImportReceipt) {
+        val (target, remote, local, pairs, version) = receipt
+        set(SyncBase.PLAYLISTS, target, remote, local, pairs, version)
+        setAnswer(target, null)
+        setSentPlaylists(target, null)
+    }
     override suspend fun clear(target: String) {
         values.value = values.value.filterKeys { it.second != target }
         localValues.keys.removeAll { it.second == target }
@@ -147,9 +161,19 @@ internal class FakeConfig : ConfigFiles {
     var onImportPairs: suspend () -> Unit = {}
     /** Runs once the block of a transaction has finished; throwing fails the commit. */
     var onCommit: suspend () -> Unit = {}
+    val importReceipts = mutableMapOf<String, PlaylistImportReceipt>()
+    var beforeTransaction: () -> Unit = {}
+    var beforeReceiptRemoval: () -> Unit = {}
     suspend fun inTransaction(block: suspend () -> Unit) = transaction.withLock {
+        beforeTransaction()
         val before = playlists
-        try { block(); onCommit() } catch (e: Throwable) { playlists = before; throw e }
+        val receiptsBefore = importReceipts.toMap()
+        try { block(); onCommit() } catch (e: Throwable) {
+            playlists = before
+            importReceipts.clear()
+            importReceipts.putAll(receiptsBefore)
+            throw e
+        }
     }
     override suspend fun importMissingPairs(playlists: JsonElement) {
         val remote = (playlists as? JsonArray).orEmpty().filterIsInstance<JsonObject>()

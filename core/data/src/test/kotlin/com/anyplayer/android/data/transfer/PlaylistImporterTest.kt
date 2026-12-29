@@ -103,10 +103,11 @@ class PlaylistImporterTest {
             assertEquals("unchanged, so it is used again", first, import())
             assertEquals(before, library)
             edit(first) { it.copy(updatedAt = "2023-11-14T22:13:20.900Z") }
-            assertEquals("sync drops the fraction of a second", first, import())
+            assertEquals("a timestamp is not a content edit", first, import())
+            edit(first) { it.copy(updatedAt = "2024-01-01T00:00:00Z") }
+            assertEquals("even in another second", first, import())
             val edits = listOf<(String) -> Unit>(
                 { id -> edit(id) { it.copy(name = "renamed") } },
-                { id -> edit(id) { it.copy(updatedAt = "2024-01-01T00:00:00Z") } },
                 { id -> library = library.copy(playlistTracks = library.playlistTracks.filterNot { it.playlistId == id && it.trackId == "next" }) },
                 { id -> library = library.copy(playlistLinks = library.playlistLinks.filterNot { it.playlistId == id }) },
             )
@@ -120,6 +121,25 @@ class PlaylistImporterTest {
                 assertEquals(edited.playlistTracks, library.playlistTracks.filter { it.playlistId == id })
                 assertEquals("and the new one is used again", next, import())
             }
+        }
+    }
+
+    @Test fun changedCustomSourceInTheSameSecondProtectsAUnionCopy() {
+        val union = playlist("incoming").copy(id = "u", playlistType = PlaylistType.UNION)
+        val source = UnionPlaylistSource("s", "u", SourceType.CUSTOM, "p", 0, "now")
+        val file = AnyPlayerStateData(listOf(union, playlist("incoming child")), unionPlaylistSources = listOf(source))
+        val library = listOf(union.copy(name = "local"), playlist(), playlist().copy(id = "other"))
+        fun imported(playlists: List<CustomPlaylist>, sources: List<UnionPlaylistSource>) =
+            planPlaylistImport(file, playlists, emptyList(), sources, MergePolicy.MERGE_KEEP_LOCAL, "import").data
+        val first = imported(library, emptyList())
+        val copy = first.customPlaylists.first()
+        val copiedSource = first.unionPlaylistSources.single()
+        assertNotEquals("p", copiedSource.sourcePlaylistId)
+        assertEquals(copy.id, imported(library + first.customPlaylists, listOf(copiedSource)).customPlaylists.first().id)
+        for (edited in listOf(copiedSource.copy(sourcePlaylistId = "other"), copiedSource.copy(sourcePlaylistId = "p"))) {
+            val next = imported(library + first.customPlaylists, listOf(edited))
+            assertNotEquals(copy.id, next.customPlaylists.first().id)
+            assertEquals(copiedSource.sourcePlaylistId, next.unionPlaylistSources.single().sourcePlaylistId)
         }
     }
 

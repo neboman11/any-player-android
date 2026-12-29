@@ -19,9 +19,10 @@ sealed interface BackendEvent {
     data class PlayingChanged(override val loadId: Long, val isPlaying: Boolean, val buffering: Boolean, val byPlayer: Boolean) : BackendEvent
     /** Position jumped or drifted; the engine re-anchors from [positionMs]. */
     data class PositionDiscontinuity(override val loadId: Long, val positionMs: Long, val durationMs: Long) : BackendEvent
-    /** The last item of the run (or the stop point set by [PlaybackBackend.updateUpcoming]) finished. */
-    data class RunEnded(override val loadId: Long) : BackendEvent
+    /** The run finished. [throughUid] identifies a stop point the device is known to have passed without showing each item. */
+    data class RunEnded(override val loadId: Long, val throughUid: Long? = null) : BackendEvent
     data class Error(override val loadId: Long, val key: ItemKey?, val message: String) : BackendEvent
+    data class Notice(override val loadId: Long, val message: String) : BackendEvent
     /** A diagnostic note about a break's voice; delivered whatever the current load. */
     data class BreakVoice(override val loadId: Long, val note: String) : BackendEvent
 }

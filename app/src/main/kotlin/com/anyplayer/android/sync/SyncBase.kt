@@ -1,13 +1,16 @@
 package com.anyplayer.android.sync
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.core.content.edit
 import com.anyplayer.android.core.model.Track
 import com.anyplayer.android.core.model.withoutCredentials
+import com.anyplayer.android.data.db.entity.PlaylistImportReceipt
 import com.anyplayer.android.data.net.normalizeSyncServerAuthToken
 import com.anyplayer.android.data.net.normalizeSyncServerBaseUrl
 import com.anyplayer.android.data.settings.SyncPreferences
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.io.IOException
 import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -33,6 +36,8 @@ enum class SyncBase(internal val keyPrefix: String) {
 /** [pairs]: either copy of the agreed playlists had song pairs. */
 data class SyncSignatures(val remote: String, val local: String, val pairs: Boolean = false)
 
+internal const val LOST_AGREEMENT = "lost"
+
 interface SyncBaseStore {
     /** [target] includes the normalized server URL and a one-way hash of its normalized credential. */
     suspend fun get(domain: SyncBase, target: String): SyncSignatures?
@@ -41,6 +46,8 @@ interface SyncBaseStore {
     suspend fun version(target: String): Long?
     suspend fun recordVersion(target: String, version: Long)
     suspend fun clear(target: String)
+    suspend fun recordRollback(target: String, version: Long)
+    suspend fun finishImport(receipt: PlaylistImportReceipt)
     suspend fun legacyTargets(): Set<String>
     /** Whether [restorePairs] has finished for this account. Survives [clear]. */
     suspend fun pairsRestored(target: String): Boolean
@@ -70,19 +77,44 @@ class SharedPreferencesSyncBaseStore @Inject constructor(@ApplicationContext pri
     }
     override suspend fun set(domain: SyncBase, target: String, signature: String, localSignature: String, pairs: Boolean, version: Long?) = withContext(Dispatchers.IO) {
         val editor = prefs.edit()
-        if (version != null) editor.putLong("version_$target", maxOf(version, prefs.getLong("version_$target", -1)))
-        editor.putString(domain.keyPrefix + KEY_TARGET, target)
-            .putString(domain.keyPrefix + KEY_SIGNATURE, signature)
-            .putString(domain.keyPrefix + KEY_LOCAL_SIGNATURE, localSignature)
-            .putBoolean(domain.keyPrefix + KEY_PAIRS, pairs).apply()
+        if (version != null) editor.keepVersion(target, version)
+        editor.agreement(domain, target, signature, localSignature, pairs)
+        if (version != null && domain == SyncBase.PLAYLISTS) {
+            if (!editor.commit()) throw IOException("Could not save the playlist agreement")
+        } else editor.apply()
     }
     override suspend fun version(target: String): Long? = withContext(Dispatchers.IO) {
         prefs.getLong("version_$target", -1).takeIf { it >= 0 }
     }
     override suspend fun recordVersion(target: String, version: Long) = withContext(Dispatchers.IO) {
-        prefs.edit().putLong("version_$target", version).apply()
+        prefs.edit().keepVersion(target, version).apply()
     }
-    override suspend fun clear(target: String) = withContext(Dispatchers.IO) {
+
+    private fun SharedPreferences.Editor.keepVersion(target: String, version: Long) =
+        putLong("version_$target", maxOf(version, prefs.getLong("version_$target", -1)))
+
+    private fun SharedPreferences.Editor.agreement(domain: SyncBase, target: String, signature: String, local: String, pairs: Boolean) =
+        putString(domain.keyPrefix + KEY_TARGET, target).putString(domain.keyPrefix + KEY_SIGNATURE, signature)
+            .putString(domain.keyPrefix + KEY_LOCAL_SIGNATURE, local).putBoolean(domain.keyPrefix + KEY_PAIRS, pairs)
+
+    override suspend fun finishImport(receipt: PlaylistImportReceipt) = withContext(Dispatchers.IO) {
+        val (target, remote, local, pairs, version) = receipt
+        val editor = prefs.edit().agreement(SyncBase.PLAYLISTS, target, remote, local, pairs)
+            .remove("answer_$target").remove("sent_$target")
+        if (version != null) editor.keepVersion(target, version)
+        if (!editor.commit()) throw IOException("Could not save the playlist agreement")
+    }
+
+    override suspend fun recordRollback(target: String, version: Long) = withContext(Dispatchers.IO) {
+        val hadPlaylists = prefs.getString(SyncBase.PLAYLISTS.keyPrefix + KEY_TARGET, null) == target
+        val editor = clearAccount(target).putLong("version_$target", version)
+        if (hadPlaylists) editor.agreement(SyncBase.PLAYLISTS, target, LOST_AGREEMENT, LOST_AGREEMENT, false)
+        if (!editor.commit()) throw IOException("Could not save the server rollback")
+    }
+
+    override suspend fun clear(target: String) = withContext(Dispatchers.IO) { clearAccount(target).apply() }
+
+    private fun clearAccount(target: String): SharedPreferences.Editor {
         val editor = prefs.edit().remove("version_$target").remove("answer_$target").remove("sent_$target")
         SyncBase.entries.forEach { domain ->
             if (prefs.getString(domain.keyPrefix + KEY_TARGET, null) == target) {
@@ -90,7 +122,7 @@ class SharedPreferencesSyncBaseStore @Inject constructor(@ApplicationContext pri
                     .remove(domain.keyPrefix + KEY_LOCAL_SIGNATURE).remove(domain.keyPrefix + KEY_PAIRS)
             }
         }
-        editor.apply()
+        return editor
     }
     override suspend fun legacyTargets(): Set<String> = withContext(Dispatchers.IO) {
         SyncBase.entries.mapNotNull { prefs.getString(it.keyPrefix + KEY_TARGET, null) }
@@ -110,11 +142,15 @@ class SharedPreferencesSyncBaseStore @Inject constructor(@ApplicationContext pri
         prefs.edit(commit = true) { putString("restoring_$target", restore.run { "$before $oldBefore $after" }) }
     }
     override suspend fun answer(target: String): PlaylistAnswer? = withContext(Dispatchers.IO) {
-        val (choice, local, remote) = prefs.getString("answer_$target", null)?.split(' ')?.takeIf { it.size == 3 } ?: return@withContext null
-        PlaylistChoice.entries.firstOrNull { it.name == choice }?.let { PlaylistAnswer(local, remote, it) }
+        val fields = prefs.getString("answer_$target", null)?.split(' ')?.takeIf { it.size in 3..4 } ?: return@withContext null
+        val (choice, local, remote) = fields
+        PlaylistChoice.entries.firstOrNull { it.name == choice }?.let { PlaylistAnswer(local, remote, it, fields.getOrNull(3)?.toLongOrNull()) }
     }
     override suspend fun setAnswer(target: String, answer: PlaylistAnswer?) = withContext(Dispatchers.IO) {
-        prefs.edit { putString("answer_$target", answer?.run { "$choice $local $remote" }) }
+        val editor = prefs.edit().putString("answer_$target", answer?.run { "$choice $local $remote" + (importVersion?.let { " $it" } ?: "") })
+        if (answer?.choice == PlaylistChoice.SERVER) {
+            if (!editor.commit()) throw IOException("Could not journal the accepted playlist import")
+        } else editor.apply()
     }
     override suspend fun sentPlaylists(target: String): String? = withContext(Dispatchers.IO) { prefs.getString("sent_$target", null) }
     override suspend fun setSentPlaylists(target: String, signature: String?) = withContext(Dispatchers.IO) {

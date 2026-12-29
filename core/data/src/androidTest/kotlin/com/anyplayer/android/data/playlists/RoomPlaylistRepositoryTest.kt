@@ -9,6 +9,7 @@ import com.anyplayer.android.data.db.AppDatabase
 import com.anyplayer.android.data.db.entity.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.serialization.json.*
 import org.junit.*
 import org.junit.Assert.*
 import org.junit.runner.RunWith
@@ -411,12 +412,26 @@ class RoomPlaylistRepositoryTest {
         })
         val chosen = repo.observeRows(p.id).first()
         val files = com.anyplayer.android.data.transfer.LegacyConfigFiles(com.anyplayer.android.data.transfer.PlaylistImporter(db), NoConnections)
-        val synced = files.exportPlaylistsJson()
-        files.importJson(kotlinx.serialization.json.buildJsonObject { put("export_version", kotlinx.serialization.json.JsonPrimitive(1)); put("custom_playlists", synced); put("provider_configs", kotlinx.serialization.json.JsonObject(emptyMap())) },
-            com.anyplayer.android.data.transfer.MergePolicy.REPLACE_ALL, false)
+        val synced = files.exportPlaylistsJson().jsonArray.single().jsonObject
+        val tracks = synced.getValue("tracks").jsonArray.map { it.jsonObject }
+        suspend fun restore(order: List<JsonObject>) {
+            val reordered = order.mapIndexed { position, track -> JsonObject(track + ("position" to JsonPrimitive(position))) }
+            val entry = JsonObject(synced + ("tracks" to JsonArray(reordered)))
+            files.importJson(buildJsonObject {
+                put("export_version", 1); put("custom_playlists", JsonArray(listOf(entry)))
+                put("provider_configs", JsonObject(emptyMap()))
+            },
+                com.anyplayer.android.data.transfer.MergePolicy.REPLACE_ALL, false)
+        }
+        val uppercase = JsonObject(tracks[1] + ("track_source" to JsonPrimitive("PLEX")) + ("title" to JsonPrimitive("Other copy")))
+        restore(listOf(tracks[0], uppercase, tracks[2]))
+        val fromMixedImport = repo.observeRows(p.id).first()
+        restore(listOf(uppercase, tracks[0], tracks[2]))
         assertEquals(3, dao.tracks(p.id).size)
         assertFalse(repo.observeHasEntry(p.id, chosen[0].entry!!).first())
-        assertFalse("nobody can tell which copy it is", repo.removeEntry(p.id, chosen[0].entry!!))
+        assertFalse("nobody can tell which copy it is", repo.removeEntry(p.id, fromMixedImport[0].entry!!))
+        assertFalse("a second click is also refused", repo.removeEntry(p.id, fromMixedImport[0].entry!!))
+        assertFalse("neither stale duplicate can remove the other", repo.removeEntry(p.id, fromMixedImport[1].entry!!))
         assertTrue("the only copy is still clear", repo.removeEntry(p.id, chosen[2].entry!!))
         assertEquals(listOf("a", "a"), dao.tracks(p.id).map { it.trackId })
     }

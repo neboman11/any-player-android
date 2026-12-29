@@ -40,7 +40,6 @@ class LegacyConfigFiles @Inject constructor(
             CustomPlaylist(p.id, p.name, p.description, p.imageUrl?.let(::withoutCredentials), iso(p.createdAt), iso(p.updatedAt), p.trackCount, type ?: PlaylistType.STANDARD, p.isDistinct)
         }
         val occurrences = HashMap<String, Int>()
-        val equalRows = config.customPlaylists.flatMap { it.tracks }.groupingBy { listOf(it.playlistId, it.trackSource, it.trackId, it.addedAt) }.eachCount()
         val tracks = config.customPlaylists.flatMap { it.tracks }.mapNotNull { t ->
             val source = t.trackSource.toConfigSourceTypeOrNull()
             if (source == null) { warnings += "Unknown track_source '${t.trackSource}' for track '${t.trackId}'; skipped"; null }
@@ -48,10 +47,7 @@ class LegacyConfigFiles @Inject constructor(
                 val key = "track:${t.playlistId}:${source.name}:${t.trackId}"
                 val occurrence = occurrences[key] ?: 0
                 occurrences[key] = occurrence + 1
-                // First occurrence retains the legacy natural-key id; duplicates need their own stable row id.
-                // Copies added in the same second cannot be told apart after an import, so none keeps its id over one.
-                val id = if (equalRows.getValue(listOf(t.playlistId, t.trackSource, t.trackId, t.addedAt)) > 1) UUID.randomUUID().toString()
-                    else stableId(if (occurrence == 0) key else "$key:occurrence:$occurrence")
+                val id = stableId(if (occurrence == 0) key else "$key:occurrence:$occurrence")
                 PlaylistTrack(id, t.playlistId, source, t.trackId, t.position, iso(t.addedAt), t.title, t.artist, t.album, t.durationMs, t.imageUrl?.let(::withoutCredentials))
             }
         }
@@ -78,7 +74,7 @@ class LegacyConfigFiles @Inject constructor(
             }
         }
         val summary = importer.import(AnyPlayerStateData(playlists, tracks, sources, playlistLinks = links), policy, dryRun, "cfg", validateCustomReferences = false,
-            servers = connections.awaitLoaded().mediaServers())
+            servers = connections.awaitLoaded().mediaServers(), generatedRowIds = true)
         var imported = 0
         if (config.providerConfigs.spotify?.clientId != null || config.providerConfigs.spotify?.redirectUri != null)
             warnings += "Spotify client_id/redirect_uri in config are app build settings — skipped"

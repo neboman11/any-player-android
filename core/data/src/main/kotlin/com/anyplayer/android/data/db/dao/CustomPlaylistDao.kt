@@ -10,6 +10,13 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 abstract class CustomPlaylistDao {
+    @Query("SELECT * FROM playlist_import_receipts WHERE target = :target")
+    abstract suspend fun importReceipt(target: String): PlaylistImportReceipt?
+    @Upsert
+    abstract suspend fun saveImportReceipt(receipt: PlaylistImportReceipt)
+    @Query("DELETE FROM playlist_import_receipts WHERE target = :target")
+    abstract suspend fun clearImportReceipt(target: String)
+
     @Query("SELECT * FROM custom_playlists ORDER BY name COLLATE NOCASE, id")
     abstract suspend fun getAll(): List<CustomPlaylistEntity>
     @Query("SELECT * FROM custom_playlists ORDER BY updatedAt DESC")
