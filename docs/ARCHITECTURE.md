@@ -85,8 +85,9 @@ nulls and leaves defaults unencoded; transfer integrity depends on that encoding
 
 ### 4.1 Queue model
 
-`QueueEntry(uid: Long, track: Track, linkedToNext: Boolean)` gives each occurrence a
-unique identity. A maximal run linked to the next entry is a block: its entries stay
+`QueueEntry(uid: Long, track: Track, linkedToNext: Boolean, lookUpStream: Boolean)` gives each
+occurrence a unique identity. `lookUpStream` marks a Jellyfin/Plex song without a URL whose
+provider is connected (§5.3); it is neither saved nor synced. A maximal run linked to the next entry is a block: its entries stay
 adjacent and in order in both insertion and play order. Playlist links use source and
 track id, match duplicate occurrences in order, and arrange blocks without changing
 the saved playlist order. Starts and jumps select the block's first song; shuffle moves
@@ -118,7 +119,7 @@ play-order `cursor` (-1 when nothing is current), shuffle/repeat flags, `playNex
 
 `backendFor` recognizes valid normalized 22-character alphanumeric Spotify ids as
 SPOTIFY. Other sources with http/https/file/content/android.resource URLs use EXO;
-everything else is UNPLAYABLE.
+everything else is UNPLAYABLE. An entry with `lookUpStream` is EXO.
 
 `planRun(state, fromOrderPos, pendingBreak, maxItems=50): Run?` skips UNPLAYABLE entries
 inside runs and returns null if no playable entry remains. Runs are EXO or SPOTIFY,
@@ -202,6 +203,12 @@ used by catalog/search/player calls; 401 gets one forced refresh/retry.
   persisted credentials. Restore is local for Jellyfin/Plex; Spotify refreshes when needed.
   Network failures do not erase credentials.
 
+`StreamLookup` finds the stream URL of Jellyfin/Plex songs known only by id, as from sync or
+config files, through `ProviderClient.tracksById`. Results stay in `cached_tracks` under
+`s:<source>:<connection hash>:<id>` and are used for six hours, after which the server is asked
+again; clearing the provider cache removes them. The URL never enters the queue, so sync,
+exports and saved queues do not carry it. A song the server does not return counts as missing.
+
 Data HTTP URL/token normalization lives in `data.net.Http.kt`; DJ currently keeps
 equivalent internal `normalizeBase`/`normalizeToken` and `awaitDj` helpers in `DjHttp.kt`.
 DJ uses the committed sync target/token; it does not use an uncommitted Settings draft.
@@ -223,6 +230,9 @@ provider/custom distinct flags and union materialization preserve legacy semanti
 contract. Bounded parallel source fetches preserve source order; nested CUSTOM union
 sources expand one level, identities dedupe by `(source,id)`, and cache/count/source edits
 commit together. Observing UI data never initiates a provider fetch.
+A removal the user is asked to confirm names a `PlaylistEntry` (song, time added and which of
+several equal copies), because a sync can move rows and give them new ids meanwhile. The
+dialog closes when that entry is gone.
 
 ### 5.5 Sync contracts; implementation in `:app`
 
@@ -243,7 +253,8 @@ commit together. Observing UI data never initiates a provider fetch.
   Explicit Connect and WebSocket disconnect discard the cached queue agreement; the next write
   sends the full queue so a restored server cannot reuse a version for different content.
 - Startup pull applies playback only if local playback did not change during fetch.
-  Snapshot versions advance; if the server's version goes backwards (reset/restore), the
+  Snapshot versions advance. The last seen version is also kept per namespace, so an event for
+  one namespace does not hide an earlier change to another; if the server's version goes backwards (reset/restore), the
   merge bases, the realtime version cursor, and the cached queue agreement are cleared.
 - Sync is confirmed (realtime and automatic pushes enabled) only after a successful snapshot
   from start/Connect; an unreachable server or unreadable snapshot confirms nothing. A failed
@@ -295,7 +306,13 @@ commit together. Observing UI data never initiates a provider fetch.
 Playlist sync and config exports carry optional `pairs` inside each playlist entry, omitted
 when empty; state backups carry one top-level `playlistLinks` list instead.
 Queue payloads carry `queue_links` whenever they carry `queue`, including an empty list;
-each link includes its index and both song keys, so mismatches are ignored. A missing
+each link includes its index and both song keys, so mismatches are ignored. Song ids must be
+JSON strings and indices whole numbers written without fraction, exponent or leading zeros;
+other links are dropped. When the current song occurs more than once in the queue (same source
+and id), `current_queue_index` gives its position in `queue`. It is part of the queue signature
+only then; a `PATCH` sends null otherwise, so that no old value stays on the server. A receiver
+uses it only if that entry is the current song, else takes the first match, and changes to
+another copy of the playing song with `PlaybackEngine.moveToCopy`, without interrupting it. A missing
 list from an older sender can preserve links when the queue matches. Older app versions
 dropped pairs on import, so once per sync target, before the normal merge or a playlist
 upload, the app copies each server pair that is missing locally. Own playlists only get
@@ -308,15 +325,15 @@ restore again and can bring back a pair that was removed locally but not yet upl
 ### 5.6 State transfer and config import
 
 `LegacyStateTransfer` and `LegacyConfigFiles` share `PlaylistImporter`, preserving
-legacy formats, `_import_`/`_cfg_` deterministic remaps (numbered when the file or library
-already uses the id, as when the same file is imported twice), canonical integrity encoding,
+legacy formats, `_import_`/`_cfg_` deterministic remaps (numbered when the file itself has a
+playlist with that id; importing the same file again updates the first copy), canonical integrity encoding,
 PBKDF2-HMAC-SHA256 (150,000 iterations, 16-byte salt), AES-256-GCM (12-byte nonce)
 and standard Base64. Streams, large JSON and crypto run on IO.
 
 Imports replace children only for imported destination playlists, preserving retained
 local children. A song that was already in the destination playlist keeps its local stream
 URL, matched by song key, because sync and config files carry none. Other Jellyfin/Plex songs
-from such a file have no URL and stay UNPLAYABLE. Connection imports merge without clearing tokens; dry runs write nothing;
+from such a file have no URL and are looked up when they play (§5.3). Connection imports merge without clearing tokens; dry runs write nothing;
 REPLACE_ALL and MERGE_PREFER_IMPORT also apply the exported volume/shuffle/repeat through
 the playback engine (MERGE_KEEP_LOCAL keeps local playback settings);
 empty unions are allowed. Occurrence-aware deterministic ids preserve repeated tracks
@@ -353,11 +370,18 @@ Every load/event has a generation `loadId`; `ItemKey.Song(uid)`/`Break(breakId)`
 items independently of old indices. Stale events are ignored. Each ItemStarted reconciles
 again. EXO keeps the current item and at most one upcoming item in its native timeline. When
 it leaves a block for a song that a queue change has just moved, the engine loads the song
-that comes next now; on Spotify, a song picked on the device is followed.
+that comes next now; on Spotify, a song picked on the device is followed. When a pair starts
+although an edit had just put other songs in front of it, it plays and those songs follow it.
+Songs added while a DJ break plays follow the announced block, in the order added; a song added
+just before the break starts drops the break and plays.
+
+While playing, once one of the next 5 songs has an unknown stream, those among the next 25 are
+looked up together. `AudioCache` resolves the address on the player's loading thread.
 
 Auth gating is inside the engine for UI/session/notification/sync alike; it exposes
 `disabledReason` and still allows Next/Previous. Inside a block, Jellyfin/Plex songs whose
-provider is not connected are skipped like unplayable ones instead. Restore reads local stores and stays
+provider is not connected are skipped like unplayable ones instead; a block in which no song
+can play pauses with the reason, like a single song. Restore reads local stores and stays
 paused without loading a backend; first Play carries the saved position. Queue content
 writes debounce 500 ms by `contentVersion` (an order-only change such as a shuffle toggle
 rewrites just `queue_meta`), cursor writes are version-qualified Room
@@ -385,7 +409,10 @@ position discontinuities, player-originated play changes, run end and errors.
   observations protect run-end detection.
 - Spotify upcoming edits shorten a stop point or debounce a URI-run reload (300 ms).
   End timers pause 300 ms before the stop point only when another song follows in the loaded
-  list. The last song of a list this app sent ends by itself; Autoplay after it is paused. Foreground-only
+  list. For the last song of a list this app sent, the timer runs to its calculated end, checks
+  the device once and hands over or repeats; polling is the fallback, and Autoplay is paused.
+  A song past the stop point counts as picked on the device only if it starts earlier than
+  Spotify's longest crossfade (12 s) explains. Foreground-only
   Spotify-app launch fallback and pre-resolution before Spotify boundaries live in
   `SpotifyDeviceResolver`/`BackendPreparer`. Normalized source volume is applied to each
   backend; Spotify volume writes debounce 300 ms.

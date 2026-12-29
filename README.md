@@ -29,10 +29,15 @@ from the beginning; shuffle moves whole blocks, skip moves to the next block, an
 previous returns to the beginning of the current block from a later song. Repeat one
 repeats the whole block. Add to Queue inserts after the current block, and AI DJ breaks
 do not interrupt it. Jellyfin and Plex songs in a pair are skipped while that provider is
-not connected. Spotify and Jellyfin/Plex use different players, so a mixed pair
+not connected; if no song of the pair can play, playback pauses as it does for a single
+song. Spotify and Jellyfin/Plex use different players, so a mixed pair
 may have a short gap.
 
 Desktop plays, shows and syncs pairs, but create and remove them on Android.
+
+Playlists synced from another device or read from a config file carry no stream addresses.
+Their Jellyfin and Plex songs play once that provider is connected: the app asks the server
+for each song by its id shortly before it plays. A song the server no longer has is skipped.
 
 ## Module layout
 
