@@ -349,6 +349,23 @@ class TransferTest {
         assertEquals(12, java.util.Base64.getDecoder().decode(root.getValue("nonceBase64").jsonPrimitive.content).size)
     }
 
+    @Test fun privateStateFileKeepsPairsThereAndBack() = runTest {
+        val source = MemoryTransferStore(AnyPlayerStateData(listOf(playlist()), plexTracks("a", "b", "c"),
+            playlistLinks = listOf(plexPair("a", "b"), plexPair("b", "c"))))
+        val first = ByteArrayOutputStream()
+        transferOf(source).export(first, ExportMode.PRIVATE, "secret", null)
+        assertFalse("pairs are encrypted too", first.toString("UTF-8").contains("playlistLinks"))
+        val target = MemoryTransferStore()
+        transferOf(target).import(first.toByteArray().inputStream(), MergePolicy.REPLACE_ALL, "secret", false)
+        assertEquals(source.data, target.data)
+        val back = ByteArrayOutputStream()
+        transferOf(target).export(back, ExportMode.PRIVATE, "other", null)
+        val returned = MemoryTransferStore()
+        val summary = transferOf(returned).import(back.toByteArray().inputStream(), MergePolicy.REPLACE_ALL, "other", false)
+        assertEquals(source.data, returned.data)
+        assertEquals(emptyList<String>(), summary.warnings)
+    }
+
     @Test fun legacyFixtureIntegrityAndOmittedCryptoDefaultsImport() = runTest {
         // Ported seed from legacy StateTransferManagerTest.buildEnvelope (2026-05-18).
         val transfer = transferOf(MemoryTransferStore())
@@ -411,21 +428,17 @@ class TransferTest {
         assertEquals("refresh", connections.connections.value[local.source]?.refreshToken)
     }
 
-    @Test fun repeatedKeepLocalImportPreservesTheOriginalAndEarlierCopy() = runTest {
+    @Test fun keepLocalDoesNotStealTracksAndRepeatedImportIsStable() = runTest {
         val store = MemoryTransferStore(AnyPlayerStateData(listOf(playlist()), listOf(track())))
         val importer = PlaylistImporter(store)
         val incoming = AnyPlayerStateData(listOf(playlist("Incoming")), listOf(track().copy(title = "Imported")))
         importer.import(incoming, MergePolicy.MERGE_KEEP_LOCAL, false, "import")
         val first = store.data
         importer.import(incoming, MergePolicy.MERGE_KEEP_LOCAL, false, "import")
-        assertTrue(store.data.customPlaylists.containsAll(first.customPlaylists))
-        assertTrue(store.data.playlistTracks.containsAll(first.playlistTracks))
+        assertEquals(first, store.data)
         assertEquals(track(), store.data.playlistTracks.first { it.playlistId == "p" })
-        val new = store.data.customPlaylists.single { row -> first.customPlaylists.none { it.id == row.id } }
-        assertEquals("Incoming", new.name)
-        assertEquals("Imported", store.data.playlistTracks.single { it.playlistId == new.id }.title)
-        assertEquals(3, store.data.customPlaylists.size)
-        assertEquals(3, store.data.playlistTracks.size)
+        assertEquals(2, store.data.customPlaylists.size)
+        assertEquals(2, store.data.playlistTracks.size)
     }
 
     @Test fun replaceAllRemovesLocalOnlyWhilePreferImportKeepsIt() = runTest {

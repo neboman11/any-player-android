@@ -39,6 +39,15 @@ class PlaylistImporterTest {
         assertEquals(link.copy(playlistId = newId), result.playlistLinks.single())
     }
 
+    @Test fun keepLocalImportOfTheSameFileReusesItsFixedCopy() {
+        val incoming = AnyPlayerStateData(listOf(playlist("incoming")), listOf(track()))
+        val first = planPlaylistImport(incoming, listOf(playlist()), listOf(track()), emptyList(), MergePolicy.MERGE_KEEP_LOCAL, "import").data
+        val library = listOf(playlist()) + first.customPlaylists
+        val again = planPlaylistImport(incoming, library, listOf(track()) + first.playlistTracks, emptyList(), MergePolicy.MERGE_KEEP_LOCAL, "import").data
+        assertEquals("p_import_" + java.util.UUID.nameUUIDFromBytes("p".toByteArray()), first.customPlaylists.single().id)
+        assertEquals(first, again)
+    }
+
     @Test fun renamedCopyKeepsItsPairs() {
         val link = PlaylistSongLink("p", SourceType.PLEX, "song", SourceType.PLEX, "next")
         val incoming = AnyPlayerStateData(

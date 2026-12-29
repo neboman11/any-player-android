@@ -38,8 +38,7 @@ internal fun planPlaylistImport(
         existingLinks.groupBy({ it.playlistId }, { it.toSongLink() })
     } else emptyMap()
     val remap = HashMap<String, String>()
-    val reserved = if (policy == MergePolicy.MERGE_KEEP_LOCAL)
-        incoming.customPlaylists.mapTo(existing.keys.toHashSet()) { it.id } else null
+    val fileIds = incoming.customPlaylists.mapTo(HashSet()) { it.id }
     var added = 0
     var updated = 0
     fun remapped(id: String) = "${id}_${suffix}_${UUID.nameUUIDFromBytes(id.toByteArray(Charsets.UTF_8))}"
@@ -50,10 +49,11 @@ internal fun planPlaylistImport(
             policy != MergePolicy.MERGE_KEEP_LOCAL -> { updated++; playlist }
             local.name != playlist.name || local.updatedAt != playlist.updatedAt ||
                 checkedLinks[playlist.id].orEmpty() != localLinks[playlist.id]?.let { SongLinks.check(it).kept }.orEmpty() -> {
+                // The same file again replaces its earlier copy, unless the file brings that copy itself.
                 val original = remapped(playlist.id)
                 var id = original
                 var n = 1
-                while (!checkNotNull(reserved).add(id)) id = "${original}_${n++}"
+                while (id in fileIds || (id != original && id in existing)) id = "${original}_${n++}"
                 remap[playlist.id] = id
                 added++
                 playlist.copy(id = id)
