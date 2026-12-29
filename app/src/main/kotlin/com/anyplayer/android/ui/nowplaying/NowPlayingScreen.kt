@@ -366,7 +366,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.queueItems(queue: Que
     }
     if (queue.history.isNotEmpty()) {
         item(key = "history_title", contentType = "title") {
-            val count = queue.history.size
+            val count = queue.playedTracks
             SectionTitle(if (count == 1) "1 track already played" else "$count tracks already played")
         }
         items(queue.history, key = { "history_${it.key}" }, contentType = { "queue_row" }) { row ->
@@ -407,7 +407,12 @@ private fun QueueRow(row: QueueRowUi, subdued: Boolean, onPlayEntry: (Long) -> U
             Artwork(row.imageUrl, size = 40.dp, cornerRadius = 6.dp)
         }
         Column(modifier = Modifier.weight(1f)) {
-            Text(row.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                row.title,
+                style = MaterialTheme.typography.bodyLarge,
+                maxLines = if (row.isBlock) 2 else 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Text(
                 row.subtitle,
                 style = MaterialTheme.typography.bodySmall,

@@ -67,6 +67,37 @@ class NowPlayingViewModelTest {
         assertEquals(listOf(10L, 12L), vm.state.value.queue.history.map { it.uid })
     }
 
+    @Test fun cursorMoveInsideBlockReusesRows() = runTest(dispatcher) {
+        val engine = RecordingEngine().apply {
+            queue.value = QueueState(
+                entries = listOf(
+                    QueueEntry(1, track("x")),
+                    QueueEntry(2, track("a", title = "A").copy(imageUrl = "art-a"), linkedToNext = true),
+                    QueueEntry(3, track("b", title = "B").copy(imageUrl = "art-b"), linkedToNext = true),
+                    QueueEntry(4, track("c", title = "C")),
+                    QueueEntry(5, track("d", title = "D"), linkedToNext = true),
+                    QueueEntry(6, track("e", title = "E")),
+                ),
+                order = (0..5).toList(), cursor = 1, contentVersion = 1,
+            )
+        }
+        val vm = NowPlayingViewModel(engine, FakeDj(), dispatcher).also { viewModel = it }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect() }
+        runCurrent()
+        val first = vm.state.value
+        assertEquals("A" to "art-a", first.title to first.imageUrl)
+        assertEquals(listOf("then: B → C", "D → E"), first.queue.upcoming.map { it.title })
+
+        engine.queue.value = engine.queue.value.copy(cursor = 2)
+        runCurrent()
+        val second = vm.state.value
+        // The header follows the playing song, not its block.
+        assertEquals("B" to "art-b", second.title to second.imageUrl)
+        assertEquals(listOf("then: C", "D → E"), second.queue.upcoming.map { it.title })
+        assertSame(first.queue.upcoming[1], second.queue.upcoming[1])
+        assertSame(first.queue.history.single(), second.queue.history.single())
+    }
+
     @Test fun breakPresentationAndGuardComeFromPlayerState() = runTest(dispatcher) {
         val engine = RecordingEngine().apply {
             queue.value = QueueState(listOf(QueueEntry(1, track())), listOf(0), 0)
