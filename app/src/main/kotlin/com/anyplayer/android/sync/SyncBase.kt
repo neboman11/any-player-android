@@ -100,10 +100,12 @@ internal fun sameTrack(a: Track, b: Track) = a.id == b.id && a.source == b.sourc
 
 /**
  * Queue content only (current track, queue, shuffle, repeat, links), normalized the way remote state is
- * applied: a current track missing from the queue is prepended. Transport (state, position, volume)
- * is excluded because it changes continuously.
+ * applied: a current track missing from the queue is prepended. [currentIndex] is the position of a
+ * current track that [queue] holds more than once. Transport (state, position, volume) is excluded
+ * because it changes continuously.
  */
-internal fun appStateSignature(current: Track?, queue: List<Track>, shuffle: Boolean?, repeat: String, links: List<Int> = emptyList()): String {
+internal fun appStateSignature(current: Track?, queue: List<Track>, shuffle: Boolean?, repeat: String, links: List<Int> = emptyList(),
+    currentIndex: Int? = null): String {
     val prepended = current?.takeIf { track -> queue.none { sameTrack(it, track) } }
     return sha256(buildString {
         append(shuffle).append('\u0000').append(repeat).append('\u0000')
@@ -118,6 +120,7 @@ internal fun appStateSignature(current: Track?, queue: List<Track>, shuffle: Boo
                 append(link + offset)
             }
         }
+        if (currentIndex != null) append("\u0000current_index:").append(currentIndex)
     })
 }
 

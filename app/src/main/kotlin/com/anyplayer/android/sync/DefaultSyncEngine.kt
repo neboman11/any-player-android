@@ -93,6 +93,8 @@ class DefaultSyncEngine internal constructor(
     private val mergeUnsupported = HashSet<String>()
     @Volatile internal var lastSyncVersion = 0L
         private set
+    /** The newest version whose copy of each namespace was applied; a read for one can already hold changes of others. */
+    private val seenVersions = HashMap<String, Long>()
     private var versionTarget: Pair<String, String>? = null
     private var conflictPreferences: SyncPreferences? = null
     private var playlistConfirmationPreferences: SyncPreferences? = null
@@ -225,8 +227,12 @@ class DefaultSyncEngine internal constructor(
     private fun resetVersionIfNeeded(preferences: SyncPreferences) {
         if (versionTarget != target(preferences)) {
             versionTarget = target(preferences)
-            lastSyncVersion = 0
+            forgetVersions()
         }
+    }
+    private fun forgetVersions() {
+        lastSyncVersion = 0
+        seenVersions.clear()
     }
     private fun status(value: String) { mutableState.update { it.copy(status = value) } }
 
@@ -271,8 +277,9 @@ class DefaultSyncEngine internal constructor(
                 if (local != agreed?.local) pushAppState(preferences)
                 return
             }
-            // A sender that does not know links leaves them out, but still holds this queue.
-            if (reconnect && engine.player.value.playRequested && remoteSignature(data, missingLinks = engine.queue.value.links) == local) {
+            // A sender that does not know links or the position leaves them out, but still holds this queue.
+            if (reconnect && engine.player.value.playRequested &&
+                remoteSignature(data, engine.queue.value.links, encodeCurrentIndex(engine.queue.value)) == local) {
                 base.set(SyncBase.APP_STATE, target, remoteSignature(data), local)
                 return
             }
@@ -282,19 +289,7 @@ class DefaultSyncEngine internal constructor(
 
     private fun localSignature(): String {
         val q = engine.queue.value
-        return appStateSignature(q.current?.track, q.entries.map { it.track }, q.shuffle, q.repeat.name.lowercase(), q.links.toList())
-    }
-
-    /** [missingLinks] stand in for links the sender left out; they index the queue as applied, current track included. */
-    private fun remoteSignature(data: JsonObject, missingLinks: Set<Int> = emptySet()): String {
-        val current = decodeTrack(data["current_track"])
-        val queue = (data["queue"] as? JsonArray)?.mapNotNull(::decodeTrack).orEmpty()
-        val links = decodeQueueLinks(data, queue)?.toList() ?: run {
-            // appStateSignature counts a prepended current track itself.
-            val offset = if (current != null && queue.none { sameTrack(it, current) }) 1 else 0
-            missingLinks.map { it - offset }
-        }
-        return appStateSignature(current, queue, data.boolean("shuffle"), remoteRepeat(data).name.lowercase(), links)
+        return appStateSignature(q.current?.track, q.entries.map { it.track }, q.shuffle, q.repeat.name.lowercase(), q.links.toList(), encodeCurrentIndex(q))
     }
 
     /** All playback commands execute together on Main, preserving the legacy ordering. False when nothing was applied. */
@@ -305,6 +300,7 @@ class DefaultSyncEngine internal constructor(
         suppressUntil = now() + ECHO_WINDOW_MS
         val prepend = current != null && remoteQueue.none { sameTrack(it, current) }
         val tracks = if (prepend) listOf(current) + remoteQueue else remoteQueue
+        val remoteIndex = decodeCurrentIndex(data, remoteQueue, current)
         val remoteLinks = decodeQueueLinks(data, remoteQueue)?.let { links -> if (prepend) links.mapTo(LinkedHashSet()) { it + 1 } else links }
         withContext(applyDispatcher) {
             data.number("volume")?.let { engine.setVolume(it.toInt(), ChangeOrigin.SYNC) }
@@ -316,8 +312,10 @@ class DefaultSyncEngine internal constructor(
                 // A sender that does not know links must not remove them from the same songs.
                 val links = remoteLinks ?: if (tracks.map { it.songKey() } == localTracks.map { it.songKey() }) local.links else emptySet()
                 if (tracks != localTracks || local.current?.track != current || links != local.links) {
-                    engine.setQueue(tracks, tracks.indexOfFirst { sameTrack(it, current) }.coerceAtLeast(0), autoPlay = false,
+                    engine.setQueue(tracks, remoteIndex ?: tracks.indexOfFirst { sameTrack(it, current) }.coerceAtLeast(0), autoPlay = false,
                         origin = ChangeOrigin.SYNC, links = links)
+                } else if (remoteIndex != null && remoteIndex != local.order[local.cursor]) {
+                    engine.moveToCopy(local.entries[remoteIndex].uid, ChangeOrigin.SYNC)
                 }
             } else if (remoteQueue.isEmpty() && local.entries.isNotEmpty()) {
                 engine.setQueue(emptyList(), autoPlay = false, origin = ChangeOrigin.SYNC)
@@ -380,9 +378,14 @@ class DefaultSyncEngine internal constructor(
         }
         val applied = appStateOnly || (!preferences.syncPlaylists && !preferences.syncProviderConfiguration) ||
             applyPlaylistSnapshot(snapshot, preferences, confirm, realtime)
-        // Versions belong to the entire snapshot, not just the app-state domain.
-        lastSyncVersion = maxOf(lastSyncVersion, snapshot.number("version") ?: lastSyncVersion)
-        snapshot.number("version")?.let { base.recordVersion(target, it) }
+        snapshot.number("version")?.let { version ->
+            // The version belongs to the whole document, but only the namespaces applied here are up to date.
+            lastSyncVersion = maxOf(lastSyncVersion, version)
+            for (namespace in if (appStateOnly) listOf(APP_STATE) else preferences.namespaces()) {
+                seenVersions[namespace] = maxOf(seenVersions[namespace] ?: 0, version)
+            }
+            base.recordVersion(target, version)
+        }
         return applied
     }
 
@@ -393,7 +396,7 @@ class DefaultSyncEngine internal constructor(
         if (base.version(target)?.let { version < it } == true) {
             if (serverQueue?.target == target) serverQueue = null
             base.clear(target)
-            lastSyncVersion = 0
+            forgetVersions()
         }
     }
 
@@ -864,15 +867,15 @@ class DefaultSyncEngine internal constructor(
             return
         }
         if (event.sourceClientId == settings.clientId()) return
-        if (event.version != null && event.version <= lastSyncVersion) return
+        val seen = seenVersions[event.namespace] ?: 0
+        if (event.version != null && event.version <= seen) return
         when (event.namespace) {
-            "app_state" -> if (current.syncAppState) {
-                val snapshot = client.appState(preferences) ?: client.snapshot(preferences, lastSyncVersion) ?: return
+            APP_STATE -> if (current.syncAppState) {
+                val snapshot = client.appState(preferences) ?: client.snapshot(preferences, seen) ?: return
                 applySnapshot(snapshot, current, confirm = false, appStateOnly = true, merge = true)
             }
             "playlists", "provider_configuration", "settings" -> {
-                val selected = when (event.namespace) { "playlists" -> current.syncPlaylists; "settings" -> current.syncSettings; else -> current.syncProviderConfiguration }
-                if (selected) client.snapshot(preferences, lastSyncVersion)?.let {
+                if (event.namespace in current.namespaces()) client.snapshot(preferences, seen)?.let {
                     val domain = current.copy(
                         syncAppState = false, syncPlaylists = event.namespace == "playlists",
                         syncSettings = event.namespace == "settings",
@@ -898,11 +901,33 @@ class DefaultSyncEngine internal constructor(
     }
 }
 
+private const val APP_STATE = "app_state"
+
+/** The document namespaces the user syncs, by their wire names. */
+private fun SyncPreferences.namespaces() = listOfNotNull(APP_STATE.takeIf { syncAppState }, "playlists".takeIf { syncPlaylists },
+    "settings".takeIf { syncSettings }, "provider_configuration".takeIf { syncProviderConfiguration })
+
 private fun SyncPreferences.anyDomain() = syncAppState || syncPlaylists || syncSettings || syncProviderConfiguration
 
 private fun decodeTrack(element: JsonElement?): Track? = try {
     element?.let { AppJson.decodeFromJsonElement(Track.serializer(), it) }
 } catch (_: Exception) { null }
+
+/**
+ * [appStateSignature] of a received app state. [missingLinks] and [missingIndex] stand in for what the
+ * sender left out; the links index the queue as applied, current track included.
+ */
+internal fun remoteSignature(data: JsonObject, missingLinks: Set<Int> = emptySet(), missingIndex: Int? = null): String {
+    val current = decodeTrack(data["current_track"])
+    val queue = (data["queue"] as? JsonArray)?.mapNotNull(::decodeTrack).orEmpty()
+    val links = decodeQueueLinks(data, queue)?.toList() ?: run {
+        // appStateSignature counts a prepended current track itself.
+        val offset = if (current != null && queue.none { sameTrack(it, current) }) 1 else 0
+        missingLinks.map { it - offset }
+    }
+    return appStateSignature(current, queue, data.boolean("shuffle"), remoteRepeat(data).name.lowercase(), links,
+        decodeCurrentIndex(data, queue, current) ?: missingIndex)
+}
 
 private fun remoteRepeat(data: JsonObject) = when (data.string("repeat_mode")) { "one" -> RepeatMode.ONE; "all" -> RepeatMode.ALL; else -> RepeatMode.OFF }
 
@@ -918,6 +943,7 @@ internal data class AppStateSyncPayload(
     val queue: List<Track> = emptyList(),
     val links: List<Int> = emptyList(),
     val queueLinks: JsonArray = JsonArray(emptyList()),
+    val currentIndex: Int? = null,
 ) {
     fun toJson(includeQueue: Boolean = true): JsonObject = buildJsonObject {
         put("state", state); put("shuffle", shuffle); put("repeat_mode", repeatMode)
@@ -927,8 +953,11 @@ internal data class AppStateSyncPayload(
             put("queue", JsonArray(queue.map { AppJson.encodeToJsonElement(Track.serializer(), it) }))
             put("queue_links", queueLinks)
         }
+        // A merge keeps keys it does not name, so it has to clear the index of an earlier song.
+        if (currentIndex != null) put("current_queue_index", currentIndex)
+        else if (!includeQueue && currentTrack != null) put("current_queue_index", JsonNull)
     }
-    fun signature() = appStateSignature(currentTrack, queue, shuffle, repeatMode, links)
+    fun signature() = appStateSignature(currentTrack, queue, shuffle, repeatMode, links, currentIndex)
     companion object {
         fun capture(engine: PlaybackEngine): AppStateSyncPayload {
             val queue = engine.queue.value
@@ -937,6 +966,7 @@ internal data class AppStateSyncPayload(
                 when (player.status) { PlaybackStateType.PLAYING -> "playing"; PlaybackStateType.PAUSED -> "paused"; else -> "stopped" },
                 queue.shuffle, queue.repeat.name.lowercase(), player.volume, engine.positionMs(), player.durationMs,
                 queue.current?.track, queue.entries.map { it.track }, queue.links.toList(), encodeQueueLinks(queue),
+                encodeCurrentIndex(queue),
             )
         }
     }

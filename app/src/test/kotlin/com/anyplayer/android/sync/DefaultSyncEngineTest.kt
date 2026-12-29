@@ -1603,7 +1603,9 @@ class DefaultSyncEngineTest {
     }
 
     /** [stored] turns what this device pushed into how an older app stores it, besides leaving out the links. */
-    private fun assertReconnectDoesNotSeekBack(stored: (JsonObject) -> JsonObject) = runTest {
+    private fun assertReconnectDoesNotSeekBack(
+        queue: List<Track> = listOf(song, secondSong, thirdSong), start: Int = 0, stored: (JsonObject) -> JsonObject,
+    ) = runTest {
         val f = Fixture(this, online = true)
         val serverState = java.util.concurrent.atomic.AtomicReference(JsonObject(emptyMap()))
         server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
@@ -1617,12 +1619,127 @@ class DefaultSyncEngineTest {
                 else -> MockResponse().setBody(buildJsonObject { put("version", 1); put("app_state", serverState.get()) }.toString())
             }
         }
-        f.engine.setQueue(listOf(song, secondSong, thirdSong), links = setOf(0, 1), origin = ChangeOrigin.RESTORE)
+        f.engine.setQueue(queue, start, links = setOf(0, 1), origin = ChangeOrigin.RESTORE)
         f.engine.player.value = f.engine.player.value.copy(status = PlaybackStateType.PLAYING, playRequested = true)
         f.sync.start()
         f.sync.state.first { it.realtimeConnected }
+        assertEquals(start, f.engine.queue.value.cursor)
         assertEquals("seeked back while playing: ${f.engine.calls}", 23_000L, f.engine.positionMs())
         assertEquals(setOf(0, 1), f.engine.queue.value.links)
+    }
+
+    private fun JsonObject.withIndex(index: JsonElement) = JsonObject(this + ("current_queue_index" to index))
+    private val repeated = listOf(song, secondSong, song)
+
+    @Test fun reconnectToOldClientCopyOfARepeatedSongDoesNotSeekBack() =
+        assertReconnectDoesNotSeekBack(repeated, start = 2) { JsonObject(it - "current_queue_index") }
+
+    @Test fun currentQueueIndexIsSentOnlyForARepeatedSong() = runTest {
+        val f = Fixture(this)
+        f.engine.setQueue(repeated, 2, origin = ChangeOrigin.RESTORE)
+        val last = AppStateSyncPayload.capture(f.engine)
+        assertEquals(JsonPrimitive(2), last.toJson()["current_queue_index"])
+        assertEquals(JsonPrimitive(2), last.toJson(includeQueue = false)["current_queue_index"])
+        // The index is that of the queue as sent, not of the play order.
+        f.engine.queue.value = f.engine.queue.value.copy(shuffle = true, order = listOf(2, 0, 1), cursor = 1)
+        assertEquals(JsonPrimitive(0), AppStateSyncPayload.capture(f.engine).toJson()["current_queue_index"])
+        f.engine.setQueue(repeated, 1, origin = ChangeOrigin.RESTORE)
+        val single = AppStateSyncPayload.capture(f.engine)
+        assertFalse("current_queue_index" in single.toJson())
+        assertEquals("an old index must not stay on the server", JsonNull, single.toJson(includeQueue = false)["current_queue_index"])
+        f.engine.setQueue(emptyList(), origin = ChangeOrigin.RESTORE)
+        assertFalse("current_queue_index" in AppStateSyncPayload.capture(f.engine).toJson())
+    }
+
+    @Test fun currentQueueIndexChangesOnlyTheSignatureOfARepeatedSong() = runTest {
+        val f = Fixture(this)
+        f.engine.setQueue(repeated, 1, origin = ChangeOrigin.RESTORE)
+        assertEquals(appStateSignature(secondSong, repeated, false, "off"), AppStateSyncPayload.capture(f.engine).signature())
+        val copies = listOf(0, 2).map {
+            f.engine.setQueue(repeated, it, origin = ChangeOrigin.RESTORE)
+            AppStateSyncPayload.capture(f.engine).signature()
+        }
+        assertNotEquals(copies[0], copies[1])
+    }
+
+    @Test fun remoteIndexSelectsTheCopyThatPlays() = runTest {
+        val f = Fixture(this)
+        val state = pairedState(song, repeated, linked(secondSong, song, index = 1))
+        suspend fun cursorFor(index: JsonElement?): Int {
+            f.engine.setQueue(emptyList(), origin = ChangeOrigin.RESTORE)
+            f.sync.applyAppState(if (index == null) state else state.withIndex(index))
+            return f.engine.queue.value.cursor
+        }
+        assertEquals(2, cursorFor(JsonPrimitive(2)))
+        assertEquals(0, cursorFor(null))
+        for (ignored in listOf(JsonPrimitive(1), JsonPrimitive(3), JsonPrimitive(-1), JsonPrimitive("2"), JsonPrimitive(2.0), JsonNull)) {
+            assertEquals("$ignored", 0, cursorFor(ignored))
+        }
+    }
+
+    @Test fun receiverOnAnotherCopyMovesWithoutInterruptingTheSong() = runTest {
+        val f = Fixture(this)
+        f.engine.setQueue(repeated, 0, origin = ChangeOrigin.RESTORE)
+        f.engine.player.value = f.engine.player.value.copy(status = PlaybackStateType.PLAYING, playRequested = true, anchorPositionMs = 7_000)
+        val state = JsonObject(pairedState(song, repeated, emptyList()) + mapOf("state" to JsonPrimitive("playing"), "position" to JsonPrimitive(8_000)))
+            .withIndex(JsonPrimitive(2))
+        server.enqueue(remote(state))
+        f.engine.player.value = f.engine.player.value.copy(playRequested = false)
+        f.sync.start()
+        f.sync.state.first { it.status == "Sync pull complete." }
+        request(); runCurrent()
+        assertEquals(2, f.engine.queue.value.cursor)
+        assertFalse("${f.engine.calls}", f.engine.calls.drop(1).any { it.startsWith("queue:") || it.startsWith("seek:") })
+        val agreed = f.base.get(SyncBase.APP_STATE, f.target)!!
+        assertEquals(agreed.remote, agreed.local)
+        f.engine.calls.clear()
+        server.enqueue(MockResponse().setBody(buildJsonObject { put("version", 10); put("data", state) }.toString()))
+        f.sync.receiveUpdate(f.settings.preferences.value, SyncUpdate("app_state", 10, "other"))
+        assertFalse("${f.engine.calls}", f.engine.calls.any { it.startsWith("queue:") || it.startsWith("copy:") || it.startsWith("seek:") })
+        assertEquals("/v1/state/app-state", request().path)
+        runCurrent(); advanceTimeBy(120_000); runCurrent()
+        assertEquals("Nothing is pushed back", 2, server.requestCount)
+    }
+
+    @Test fun changesInTwoNamespacesReadTogetherAreBothApplied() = runTest {
+        for (order in listOf(listOf("settings", "playlists"), listOf("playlists", "settings"), listOf("app_state", "playlists"),
+            listOf("settings", "app_state"))) {
+            val prefs = preferences().copy(syncPlaylists = true, syncSettings = true)
+            val f = Fixture(this, prefs)
+            f.syncedPlaylists("Base", "Base")
+            f.base.set(SyncBase.SETTINGS, f.target, settingsSignature(settingsJson(false, false)))
+            val document = java.util.concurrent.atomic.AtomicReference(buildJsonObject {
+                put("version", 1); put("playlists", playlistsJson("Base")); put("settings", settingsJson(false, false))
+            })
+            val reads = java.util.concurrent.atomic.AtomicInteger()
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    if (request.method != "GET") return MockResponse().setBody("{}")
+                    reads.incrementAndGet()
+                    val stored = document.get()
+                    val since = request.requestUrl!!.queryParameter("since_version")?.toLong()
+                    return when {
+                        since != null && stored.number("version")!! <= since -> MockResponse().setResponseCode(304)
+                        request.path == "/v1/state/app-state" -> MockResponse().setBody(buildJsonObject {
+                            put("version", stored["version"]!!); put("data", stored["app_state"]!!)
+                        }.toString())
+                        else -> MockResponse().setBody(stored.toString())
+                    }
+                }
+            }
+            f.sync.start(); f.sync.state.first { it.status == "Sync pull complete." }
+            // Both changes are stored before the first event is handled, so its read already has version 3.
+            document.set(buildJsonObject {
+                put("version", 3); put("playlists", playlistsJson("Desktop")); put("settings", settingsJson(true, false)); put("app_state", appState())
+            })
+            order.forEachIndexed { i, namespace -> f.sync.receiveUpdate(prefs, SyncUpdate(namespace, 2L + i, "other")) }
+            val applied = mapOf("settings" to f.playerSettings.settings.value.normalizationEnabled,
+                "playlists" to ("Desktop" in f.config.playlists.toString()), "app_state" to f.engine.queue.value.entries.isNotEmpty())
+            assertEquals(order.associateWith { true }, applied.filterKeys { it in order })
+            assertEquals(3, reads.get())
+            for (namespace in order) f.sync.receiveUpdate(prefs, SyncUpdate(namespace, 3, "other"))
+            assertEquals("$order was handled already", 3, reads.get())
+        }
     }
 
     private fun pair(first: String, second: String) = buildJsonObject {
