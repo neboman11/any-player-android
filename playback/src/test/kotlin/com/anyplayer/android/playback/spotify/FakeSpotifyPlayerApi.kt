@@ -28,6 +28,9 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
         }
     /** A started context only becomes visible after this delay (device lag). */
     var startDelayMs = 0L
+    /** After a seek the reported state keeps the old position this long, although the device already moved. */
+    var seekReportDelayMs = 0L
+    private var staleSeek: Triple<Long, String?, Long>? = null
     /** Remaining failures per action name ("startQueue", "play", "pause", …). */
     val failures = mutableMapOf<String, Int>()
     var startGate: CompletableDeferred<Unit>? = null
@@ -80,11 +83,12 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
         calls += "state"
         if (!available) return null
         settle()
-        val id = foreignTrack ?: uris.getOrNull(index) ?: return null
+        val stale = staleSeek?.takeIf { (at) -> clock() < at + seekReportDelayMs }
+        val id = stale?.second ?: foreignTrack ?: uris.getOrNull(index) ?: return null
         val reported = relinked[id]
         return SpotifyPlaybackSnapshot(
             isPlaying = playing,
-            progressMs = baseProgress,
+            progressMs = stale?.let { (at, _, progress) -> progress + clock() - at } ?: baseProgress,
             durationMs = duration(id),
             trackId = reported ?: id,
             linkedFromId = if (reported != null) id else null,
@@ -131,6 +135,7 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
         calls += "seek:$positionMs"
         maybeFail("seek")
         settle()
+        if (seekReportDelayMs > 0) staleSeek = Triple(clock(), foreignTrack ?: uris.getOrNull(index), baseProgress)
         baseProgress = positionMs
         baseAt = clock()
     }

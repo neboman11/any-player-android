@@ -20,6 +20,25 @@ class PlaylistImporterTest {
         assertEquals(1, first.summary.tracksAdded)
     }
 
+    @Test fun keepLocalAllocatesACopyOutsideTheFileAndLibrary() {
+        val local = listOf(playlist())
+        val original = playlist("incoming")
+        fun plan(incoming: AnyPlayerStateData, library: List<CustomPlaylist>) =
+            planPlaylistImport(incoming, library, emptyList(), emptyList(), MergePolicy.MERGE_KEEP_LOCAL, "import").data
+        val legacyId = plan(AnyPlayerStateData(listOf(original)), local).customPlaylists.single().id
+        val fromFile = original.copy(id = legacyId, name = "from file")
+        val link = PlaylistSongLink("p", SourceType.PLEX, "song", SourceType.PLEX, "next")
+        val incoming = AnyPlayerStateData(listOf(original, fromFile), listOf(track()), playlistLinks = listOf(link))
+        val withoutLibraryCollision = plan(incoming, local)
+        val takenInLibrary = withoutLibraryCollision.customPlaylists.first().id
+        val result = plan(incoming, local + playlist("unrelated").copy(id = takenInLibrary))
+        val newId = result.customPlaylists.first().id
+        assertFalse(newId in setOf("p", legacyId, takenInLibrary))
+        assertEquals(fromFile, result.customPlaylists.last())
+        assertEquals(newId, result.playlistTracks.single().playlistId)
+        assertEquals(link.copy(playlistId = newId), result.playlistLinks.single())
+    }
+
     @Test fun renamedCopyKeepsItsPairs() {
         val link = PlaylistSongLink("p", SourceType.PLEX, "song", SourceType.PLEX, "next")
         val incoming = AnyPlayerStateData(

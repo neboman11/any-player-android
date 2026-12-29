@@ -170,10 +170,10 @@ class DefaultPlaybackEngine internal constructor(
         if (!player.value.playRequested || active?.backend?.kind != BackendKind.EXO) return
         val preparer = backends[BackendKind.SPOTIFY] as? BackendPreparer ?: return
         val q = queue.value
-        val run = planRun(q, q.cursor, pending) ?: return
+        val run = planPlayableRun(q, q.cursor, pending) ?: return
         val last = run.items.filterIsInstance<PlanItem.Song>().lastOrNull() ?: return
-        val after = QueueOps.ended(QueueOps.moveTo(q, last.orderPos))?.takeIf { it.cursor > last.orderPos } ?: return
-        val next = planRun(after, after.cursor, null) ?: return
+        val after = ended(QueueOps.moveTo(q, last.orderPos))?.takeIf { it.cursor > last.orderPos } ?: return
+        val next = planPlayableRun(after, after.cursor, null) ?: return
         if (next.kind != BackendKind.SPOTIFY) return
         val target = (next.items.firstOrNull() as? PlanItem.Song)?.entry ?: return
         if (target.uid == warmedUid) return
@@ -211,9 +211,11 @@ class DefaultPlaybackEngine internal constructor(
     }
     private fun gateReason(): String? {
         val source = queue.value.current?.track?.source ?: return null
-        val connected = try { auth.isSourceConnected(source) } catch (_: Exception) { true }
-        return if (connected) null else "Playback disabled: ${source.name.lowercase()} is not configured/authenticated. Reconnect it in Settings. Next/Previous still works."
+        return if (isConnected(source)) null else "Playback disabled: ${source.name.lowercase()} is not configured/authenticated. Reconnect it in Settings. Next/Previous still works."
     }
+    private fun isConnected(source: SourceType): Boolean =
+        try { auth.isSourceConnected(source) } catch (_: Exception) { true }
+
     private fun enforceGate(): Boolean {
         val reason = gateReason(); val p = player.value; val uid = queue.value.current?.uid
         if (reason == null) lastGateUid = null
@@ -241,10 +243,11 @@ class DefaultPlaybackEngine internal constructor(
         if (play && allowed) startService()
         requestReconcile(); changed(origin)
     }
-    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin, links: Set<Int>) = command {
+    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin,
+        links: Set<Int>, randomStart: Boolean) = command {
         dropBreak()
         mutableQueue.value = QueueOps.replace(queue.value, tracks, startIndex, Random.Default,
-            autoPlay && origin == ChangeOrigin.USER, settings.settings.value.spreadArtistsInShuffle, links,
+            randomStart && autoPlay && origin == ChangeOrigin.USER, settings.settings.value.spreadArtistsInShuffle, links,
             startAtBlockHead = origin == ChangeOrigin.USER)
         eventMessages.trySend(EngineEvent.QueueReplaced)
         selectCurrent(0); invalidateLoad(); transport(autoPlay, origin); changed(origin, true)
@@ -254,11 +257,11 @@ class DefaultPlaybackEngine internal constructor(
         if (player.value.currentUid == null) selectCurrent(0)
         validateBreak(); requestReconcile(); changed(ChangeOrigin.USER, true)
     }
-    override fun playEntry(uid: Long) = command {
+    override fun playEntry(uid: Long, autoPlay: Boolean) = command {
         if (orderPosition(uid) >= 0) {
             finishBreak()
             mutableQueue.value = QueueOps.startAtUid(queue.value, uid)
-            validateBreak(); selectCurrent(0); invalidateLoad(); transport(true, ChangeOrigin.USER)
+            validateBreak(); selectCurrent(0); invalidateLoad(); transport(autoPlay, ChangeOrigin.USER)
         }
     }
     override fun play(origin: ChangeOrigin) = command { if (origin == ChangeOrigin.USER) userPlay() else transport(true, origin) }
@@ -268,7 +271,11 @@ class DefaultPlaybackEngine internal constructor(
     }
     /** Play after the queue has finished is a new start, so it begins at the first song of the last block. */
     private fun userPlay() {
-        if (isFinished() && returnToBlockStart()) { selectCurrent(0); invalidateLoad() }
+        val q = queue.value
+        // A song added after a block that can't play starts here, and so does the rest of a block whose
+        // current song lost its provider.
+        val stuck = inPair(q, q.cursor) && !isPlayable(q, q.cursor) && firstPlayable(q, q.cursor) != null
+        if ((isFinished() && returnToBlockStart()) || stuck) { selectCurrent(0); invalidateLoad() }
         transport(true, ChangeOrigin.USER)
     }
     /** Whether the queue played to its end and neither its content nor the current song changed since. */
@@ -280,7 +287,7 @@ class DefaultPlaybackEngine internal constructor(
     private fun returnToBlockStart(): Boolean {
         val q = queue.value
         // Past the restart threshold, "previous" never leaves the block.
-        val position = QueueOps.previous(q, Long.MAX_VALUE) ?: return false
+        val position = previousPosition(q, Long.MAX_VALUE) ?: return false
         mutableQueue.value = QueueOps.moveTo(q, position)
         return true
     }
@@ -292,7 +299,7 @@ class DefaultPlaybackEngine internal constructor(
             selectCurrent(0); invalidateLoad(); transport(true, ChangeOrigin.USER)
         } else {
             val q = queue.value
-            val position = QueueOps.previous(q, positionMs())
+            val position = previousPosition(q, positionMs())
             if (position == null) seek(0, ChangeOrigin.USER)
             else {
                 mutableQueue.value = QueueOps.moveTo(q, position)
@@ -300,14 +307,31 @@ class DefaultPlaybackEngine internal constructor(
             }
         }
     }
+    private fun inPair(q: QueueState, pos: Int) = pos in q.order.indices &&
+        (!q.isBlockStart(pos) || q.entryAt(pos).linkedToNext)
+
+    /** Songs of a block are skipped when their provider is known to be unavailable; single songs show the notice instead. */
+    private fun pairProviderUnavailable(q: QueueState, pos: Int): Boolean {
+        val source = q.entryAt(pos).track.source
+        return (source == SourceType.JELLYFIN || source == SourceType.PLEX) && inPair(q, pos) && !isConnected(source)
+    }
+
+    private fun isPlayable(q: QueueState, pos: Int) =
+        backendFor(q.entryAt(pos).track) != BackendKind.UNPLAYABLE && !pairProviderUnavailable(q, pos)
+
+    private fun ended(q: QueueState) = QueueOps.ended(q) { isPlayable(q, it) }
+    private fun previousPosition(q: QueueState, positionMs: Long) = QueueOps.previous(q, positionMs) { isPlayable(q, it) }
+    private fun planPlayableRun(q: QueueState, from: Int, pending: PendingBreak?) =
+        planRun(q, from, pending, shouldSkip = { pairProviderUnavailable(q, it) })
+
     private fun firstPlayable(q: QueueState, from: Int): Int? = if (from < 0) null else
-        (from until q.order.size).firstOrNull { backendFor(q.entryAt(it).track) != BackendKind.UNPLAYABLE }
+        (from until q.order.size).firstOrNull { isPlayable(q, it) }
     /** The queue at the next playable song for [cause], or null when playback has nowhere to go. */
     private fun advanced(cause: Advance): QueueState? {
         val q = queue.value
         val next = when (cause) {
             Advance.SKIP -> QueueOps.skip(q)
-            Advance.ENDED -> QueueOps.ended(q)
+            Advance.ENDED -> ended(q)
             Advance.FAILED -> QueueOps.advance(q)
         } ?: return null
         val position = firstPlayable(next, next.cursor)
@@ -395,10 +419,10 @@ class DefaultPlaybackEngine internal constructor(
     private fun desiredRun(): Run? {
         breakItem?.let { b ->
             // Keep the target queued behind the break so EXO loads it during the break, not after it.
-            val spliced = planRun(queue.value, orderPosition(b.beforeUid), b)
+            val spliced = planPlayableRun(queue.value, orderPosition(b.beforeUid), b)
             return spliced?.takeIf { (it.items.firstOrNull() as? PlanItem.Break)?.breakId == b.breakId } ?: breakRun(b)
         }
-        return planRun(queue.value, queue.value.cursor, pending)
+        return planPlayableRun(queue.value, queue.value.cursor, pending)
     }
     private suspend fun reconcile() {
         while (true) {
@@ -462,11 +486,18 @@ class DefaultPlaybackEngine internal constructor(
                 when (val key = event.key) {
                     is ItemKey.Song -> {
                         val pos = orderPosition(key.uid)
+                        val q = queue.value
                         if (pos < 0) return
+                        // EXO was already leaving the block when the queue changed: play what comes next now.
+                        // On Spotify the user can pick any song on the device, and that song is followed.
+                        if (backend.kind == BackendKind.EXO && breakItem == null && inPair(q, q.cursor) &&
+                            pos !in q.blockStart(q.cursor)..q.blockEnd(q.cursor) && advanced(Advance.ENDED)?.cursor != pos) {
+                            advance(Advance.ENDED)
+                            return
+                        }
                         val sameItem = player.value.currentUid == key.uid
-                        val skipped = (queue.value.cursor + 1 until pos).firstOrNull {
-                            backendFor(queue.value.entryAt(it).track) == BackendKind.UNPLAYABLE
-                        }?.let { "Can't play \"${queue.value.entryAt(it).track.title}\"" }
+                        val skipped = (q.cursor + 1 until pos).firstOrNull { !isPlayable(q, it) }
+                            ?.let { "Can't play \"${q.entryAt(it).track.title}\"" }
                         if (breakItem != null) finishBreak()
                         if (queue.value.cursor != pos) mutableQueue.value = QueueOps.moveTo(queue.value, pos)
                         applied.key = key

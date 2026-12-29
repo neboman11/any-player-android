@@ -699,6 +699,35 @@ class PlaybackIntegrationTest {
         assertEquals(1f, volume!!, 0.01f)
     }
 
+    @Test fun settingSecondSongOfWholeQueuePreparesThePairWithoutPlaying() = runBlocking {
+        val songs = songs(2)
+        queue(songs, startAt = 1, links = setOf(0))
+        val car = connect()
+        val uid = engine.queue.value.entries[1].uid
+        onMain {
+            car.setMediaItem(MediaItem.Builder().setMediaId(uid.toString()).build())
+            car.prepare()
+        }
+        awaitUntil { engine.queue.value.current?.track == songs[0] }
+        assertFalse(engine.player.value.playRequested)
+        assertEquals(songs, engine.queue.value.entries.map { it.track })
+        onMain { car.play() }
+        playing(songs[0])
+    }
+
+    @Test fun indexedSeekToZeroStaysOnSecondSongButDefaultPositionStartsThePair() = runBlocking {
+        val songs = songs(3)
+        queue(songs, startAt = 1, links = setOf(0))
+        val car = connect()
+        engine.seekTo(5_000)
+        awaitUntil { engine.positionMs() == 5_000L }
+        onMain { car.seekTo(car.currentMediaItemIndex, 0) }
+        awaitUntil { engine.positionMs() == 0L }
+        assertEquals(songs[1], engine.queue.value.current?.track)
+        onMain { car.seekToDefaultPosition(car.currentMediaItemIndex) }
+        playing(songs[0])
+    }
+
     private fun songs(count: Int, durationMs: Long = 30_000) = (1..count).map { n ->
         Track("playback-$n", "Playback Song $n", "Integration Artist", album = "Integration Album", durationMs = durationMs,
             source = SourceType.CUSTOM, url = server.audio("/audio/playback-$n.wav", durationMs))

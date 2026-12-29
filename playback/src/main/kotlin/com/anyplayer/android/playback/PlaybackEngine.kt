@@ -70,9 +70,10 @@ interface PlaybackEngine {
      * [links] holds each index in [tracks] whose song is paired with the next one. A USER start
      * begins at the first song of the pair; other origins keep the exact [startIndex].
      */
-    fun setQueue(tracks: List<Track>, startIndex: Int = 0, autoPlay: Boolean = true, origin: ChangeOrigin = ChangeOrigin.USER, links: Set<Int> = emptySet())
+    fun setQueue(tracks: List<Track>, startIndex: Int = 0, autoPlay: Boolean = true, origin: ChangeOrigin = ChangeOrigin.USER,
+        links: Set<Int> = emptySet(), randomStart: Boolean = true)
     fun playNext(track: Track)
-    fun playEntry(uid: Long)
+    fun playEntry(uid: Long, autoPlay: Boolean = true)
     fun play(origin: ChangeOrigin = ChangeOrigin.USER)
     fun pause(origin: ChangeOrigin = ChangeOrigin.USER)
     fun togglePlayPause()

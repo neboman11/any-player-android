@@ -7,6 +7,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.room.withTransaction
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.anyplayer.android.MainActivity
@@ -266,6 +267,38 @@ class LibraryUiTest {
         awaitPlaying("zulu")
         val queue = engine.queue.value
         assertEquals(listOf("zulu", "alpha", "mike"), queue.order.map { queue.entries[it].track.id })
+    }
+
+    @Test fun pickerHeaderAndChoicesShareOneScrollableList() = runBlocking {
+        val songs = listOf(song("head", "The opening song with a long title")) +
+            (1..18).map { song("choice-$it", "Choice $it") }
+        val playlist = seed("Scrollable picker", songs)
+        openPlaylist(playlist.name)
+        rowAction("1. The opening song with a long title", "Play right after this…")
+        val list = hasAnyAncestor(isDialog()) and SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex)
+        val scroll = await(list)
+        val title = hasText("Play right after \"The opening song with a long title\"")
+        compose.onNode(title and hasAnyAncestor(list)).assertIsDisplayed()
+        scroll.performScrollToNode(hasText("Search tracks"))
+        compose.onNode(hasText("Search tracks") and hasAnyAncestor(list)).assertIsDisplayed()
+        scroll.performScrollToNode(hasText("Choice 18"))
+        compose.onNode(title and hasAnyAncestor(list)).assertIsNotDisplayed()
+        inDialog("Choice 18").performClick()
+        assertEquals(listOf(SongLink(songs.first().songKey(), songs.last().songKey())),
+            withTimeout(30_000) { playlists.observeLinks(playlist.id).first { it.isNotEmpty() } })
+    }
+
+    @Test fun openPairPickerFollowsSameSizePlaylistReplacement() = runBlocking {
+        val playlist = seed("Live picker", listOf(song("picker-a", "Picker first"), song("picker-b", "Obsolete choice")))
+        openPlaylist(playlist.name)
+        rowAction("1. Picker first", "Play right after this…")
+        inDialog("Obsolete choice").assertIsDisplayed()
+        database.withTransaction {
+            playlists.removeTrackAt(playlist.id, 1)
+            playlists.addTrack(playlist.id, song("picker-c", "Fresh choice"))
+        }
+        inDialog("Fresh choice").assertIsDisplayed()
+        compose.onNode(hasText("Obsolete choice") and hasAnyAncestor(isDialog())).assertDoesNotExist()
     }
 
     @Test fun unpairRemovesMarks() = runBlocking {

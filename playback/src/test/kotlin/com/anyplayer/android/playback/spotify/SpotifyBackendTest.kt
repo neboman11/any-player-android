@@ -70,6 +70,41 @@ class SpotifyBackendTest {
     }
 
     @Test
+    fun linkedRunInstallsItsUrisInsteadOfAdoptingForeignContext() = runTest {
+        val e = env()
+        val a = e.entry(1, durationMs = 10_000).copy(linkedToNext = true)
+        val b = e.entry(2, durationMs = 10_000)
+        e.api.setPlaying(listOf(id(1), id(99)), 0, 1_000)
+        e.backend.load(1, planned(0, a, b), 0, 1_000, playWhenReady = true)
+        advance(10_000)
+        assertEquals(id(2), e.api.currentTrack())
+        assertEquals(listOf(1L, 2L), e.started())
+    }
+
+    @Test
+    fun autoplayAfterTheLastSong_isPausedBeforeTheRunEnds() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 10_000)), 0, 0, playWhenReady = true)
+        advance(9_990)
+        assertFalse("the last song is not cut", e.api.calls.contains("pause"))
+        e.api.playForeign("autoplay")
+        advance(1_000)
+        assertTrue(e.runEnded())
+        assertFalse(e.api.playbackState()!!.isPlaying)
+    }
+
+    @Test
+    fun lastSongEndingWhileItIsPaused_endsTheRun() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 10_000)), 0, 0, playWhenReady = true)
+        advance(9_900)
+        e.api.setPlaying(listOf(id(1)), 0, 0, isPlaying = false)
+        e.backend.pause()
+        advance(11_000)
+        assertTrue(e.runEnded())
+    }
+
+    @Test
     fun itemStarted_followsNativeAdvance_matchingIdAndLinkedFrom() = runTest {
         val e = env()
         val a = e.entry(1, durationMs = 10_000)

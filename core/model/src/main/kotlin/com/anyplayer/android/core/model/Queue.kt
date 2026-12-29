@@ -163,13 +163,16 @@ object QueueOps {
         }
     }
 
-    /** Naturally ending a song repeats its linked block, not the individual song. */
-    fun ended(s: QueueState): QueueState? {
+    /**
+     * Naturally ending a song repeats its linked block, not the individual song. [isPlayable] tells whether
+     * the song at a play-order position can play.
+     */
+    fun ended(s: QueueState, isPlayable: (Int) -> Boolean = { hasBackend(s, it) }): QueueState? {
         if (s.repeat == RepeatMode.ONE && s.cursor in s.order.indices) {
             val end = s.blockEnd(s.cursor)
             val start = s.blockStart(s.cursor)
-            if (start < end && firstPlayable(s, s.cursor + 1, end) == null) {
-                firstPlayable(s, start, end)?.let { return moveTo(s, it) }
+            if (start < end && firstPlayable(s.cursor + 1, end, isPlayable) == null) {
+                firstPlayable(start, end, isPlayable)?.let { return moveTo(s, it) }
             }
         }
         return advance(s)
@@ -178,24 +181,26 @@ object QueueOps {
     fun loopsCurrentSong(s: QueueState): Boolean =
         s.repeat == RepeatMode.ONE && s.isBlockStart(s.cursor) && !s.entryAt(s.cursor).linkedToNext
 
-    /** Returns the previous target in play order, or null to restart the current song. */
-    fun previous(s: QueueState, positionMs: Long): Int? {
+    /** Returns the previous target in play order, or null to restart the current song. [isPlayable] as in [ended]. */
+    fun previous(s: QueueState, positionMs: Long, isPlayable: (Int) -> Boolean = { hasBackend(s, it) }): Int? {
         if (s.cursor !in s.order.indices) return null
         val start = s.blockStart(s.cursor)
-        firstPlayable(s, start, s.cursor - 1)?.let { return it }
+        firstPlayable(start, s.cursor - 1, isPlayable)?.let { return it }
         if (positionMs > PREVIOUS_RESTART_THRESHOLD_MS) return null
 
         var end = start - 1
         while (end >= 0) {
             val head = s.blockStart(end)
-            firstPlayable(s, head, end)?.let { return it }
+            firstPlayable(head, end, isPlayable)?.let { return it }
             end = head - 1
         }
         return null
     }
 
-    private fun firstPlayable(s: QueueState, start: Int, end: Int): Int? {
-        for (pos in start..end) if (backendFor(s.entryAt(pos).track) != BackendKind.UNPLAYABLE) return pos
+    private fun hasBackend(s: QueueState, pos: Int) = backendFor(s.entryAt(pos).track) != BackendKind.UNPLAYABLE
+
+    private inline fun firstPlayable(start: Int, end: Int, isPlayable: (Int) -> Boolean): Int? {
+        for (pos in start..end) if (isPlayable(pos)) return pos
         return null
     }
 

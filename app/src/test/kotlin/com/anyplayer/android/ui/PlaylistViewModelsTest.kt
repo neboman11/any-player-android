@@ -9,6 +9,7 @@ import com.anyplayer.android.ui.components.*
 import com.anyplayer.android.ui.playlists.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.*
 import org.junit.After
 import org.junit.Assert.*
@@ -44,6 +45,23 @@ class PlaylistViewModelsTest {
         vm.playFrom(2); runCurrent()
         assertEquals(tracks, engine.selection?.tracks)
         assertEquals(2, engine.selection?.startIndex)
+    }
+
+    @Test fun tappingPairLeaderAtArrangedIndexZeroDoesNotStartRandomly() = runTest(dispatcher) {
+        val (a, b, c) = listOf(track("a"), track("b"), track("c"))
+        val playlists = object : com.anyplayer.android.data.playlists.PlaylistRepository by UiPlaylists() {
+            override suspend fun playbackSelection(id: String, fromIndex: Int?): PlaybackSelection {
+                // Stored order is [b, a, c]; both Play All and tapping saved row 1 map to index 0.
+                assertTrue(fromIndex == null || fromIndex == 1)
+                return PlaybackSelection(listOf(a, b, c), 0, links = setOf(0))
+            }
+        }
+        val engine = RecordingEngine()
+        engine.queue.value = QueueState(shuffle = true)
+        assertTrue(playCustomPlaylist(playlists, engine, "p", fromIndex = 1))
+        assertEquals("a", engine.queue.value.current?.track?.id)
+        assertTrue(playCustomPlaylist(playlists, engine, "p"))
+        assertEquals("c", engine.queue.value.current?.track?.id)
     }
 
     @Test fun startingSelectionPassesPairsToEngine() {
@@ -91,7 +109,7 @@ class PlaylistViewModelsTest {
         vm.toggleSort(TrackSortColumn.TITLE); vm.setFilter("Zulu"); runCurrent()
         val row = vm.state.value.table.rows.single()
         assertTrue(row.originalIndex in vm.state.value.pairs.canLink)
-        val choices = vm.pairChoices(row.track.songKey())
+        val choices = vm.pairChoices(row.track.songKey()).first()
         assertEquals(listOf("Alpha", "Mike"), choices.map { it.title })
         vm.pair(row.track.songKey(), choices.last()); runCurrent()
         assertEquals(listOf(Triple("p0", z.songKey(), m.songKey())), playlists.linkCalls)
@@ -105,7 +123,7 @@ class PlaylistViewModelsTest {
         val playlists = UiPlaylists()
         val (a, b, c) = listOf(track("a"), track("b"), track("c"))
         val vm = pairedDetails(playlists, listOf(a, b, c))
-        val choice = vm.pairChoices(a.songKey()).single { it.song == b.songKey() }
+        val choice = vm.pairChoices(a.songKey()).first().single { it.song == b.songKey() }
         playlists.tracks.value = listOf(c, b, a); runCurrent()
         vm.pair(a.songKey(), choice); runCurrent()
         assertEquals(listOf(SongLink(a.songKey(), b.songKey())), playlists.links.value)
@@ -118,7 +136,7 @@ class PlaylistViewModelsTest {
         val vm = pairedDetails(playlists, listOf(a, b, c))
         val messages = mutableListOf<String>()
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.messages.collect { messages += it } }
-        val choice = vm.pairChoices(a.songKey()).single { it.song == b.songKey() }
+        val choice = vm.pairChoices(a.songKey()).first().single { it.song == b.songKey() }
         playlists.tracks.value = listOf(a, c); runCurrent()
         vm.pair(a.songKey(), choice); runCurrent()
         assertEquals(listOf("Could not pair these songs"), messages)

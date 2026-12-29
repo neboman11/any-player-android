@@ -33,7 +33,7 @@ internal class FakeEngine : PlaybackEngine {
     private fun changed(call: String, origin: ChangeOrigin, content: Boolean = false) {
         calls += call; origins += origin; changes.tryEmit(EngineChange(origin, content))
     }
-    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin, links: Set<Int>) {
+    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin, links: Set<Int>, randomStart: Boolean) {
         queue.value = QueueOps.replace(queue.value, tracks, startIndex, Random(1), links = links, startAtBlockHead = origin == ChangeOrigin.USER)
         changed("queue:$autoPlay", origin, true)
     }
@@ -45,7 +45,7 @@ internal class FakeEngine : PlaybackEngine {
     override fun setRepeat(mode: RepeatMode, origin: ChangeOrigin) { queue.value = queue.value.copy(repeat = mode); changed("repeat:$mode", origin) }
     override fun setNormalization(enabled: Boolean, strict: Boolean) { calls += "normalization:$enabled:$strict" }
     override fun playNext(track: Track) { queue.value = QueueOps.playNext(queue.value, track); changed("playNext", ChangeOrigin.USER, true) }
-    override fun playEntry(uid: Long) { error("unused") }
+    override fun playEntry(uid: Long, autoPlay: Boolean) { error("unused") }
     override fun togglePlayPause() { error("unused") }
     override fun next() { error("unused") }
     override fun previous() { error("unused") }
@@ -121,10 +121,17 @@ internal class FakeConfig : ConfigFiles {
     override suspend fun importMissingPairs(playlists: JsonElement) {
         val remote = playlists.jsonArray.associate { it.jsonObject.getValue("playlist").jsonObject.string("id") to it.jsonObject["pairs"] }
         this.playlists = JsonArray(this.playlists.jsonArray.map { it.jsonObject }.map { entry ->
-            val pairs = remote[entry.getValue("playlist").jsonObject.string("id")]
-            if ("pairs" in entry || pairs == null) entry else JsonObject(entry + ("pairs" to pairs))
+            val incoming = links(remote[entry.getValue("playlist").jsonObject.string("id")])
+            val local = links(entry["pairs"])
+            val missing = SongLinks.compatibleMissing(local.keys.toList(), incoming.keys.toList())
+            if (missing.isEmpty()) entry else
+                JsonObject(entry + ("pairs" to JsonArray((local + incoming.filterKeys { it in missing }).toSortedMap(SongLinks.ORDER).values.toList())))
         })
         onImportPairs()
+    }
+    private fun links(pairs: JsonElement?) = pairs?.jsonArray.orEmpty().associateBy { pair ->
+        fun key(side: String) = SongKey(SourceType.valueOf(pair.jsonObject.string("${side}_source")!!.uppercase()), pair.jsonObject.string("${side}_track_id")!!)
+        SongLink(key("first"), key("second"))
     }
     override suspend fun importJson(config: JsonElement, policy: MergePolicy, dryRun: Boolean): ImportSummary {
         check(!dryRun); onImport(); imports += config to policy

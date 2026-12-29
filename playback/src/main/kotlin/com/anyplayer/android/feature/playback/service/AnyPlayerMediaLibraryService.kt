@@ -107,8 +107,8 @@ class AnyPlayerMediaLibraryService : MediaLibraryService() {
             val selection = q.withWholeBlocks(matches, startIndex)
             val position = selection.positionFor(matches[startIndex.coerceIn(matches.indices)], startPositionMs)
             if (selection.entries.mapTo(HashSet()) { it.uid } == queueUids) {
-                // SessionPlayer ignores items that match the whole queue, so start the chosen block here.
-                engine.playEntry(selection.entries[selection.startIndex].uid)
+                // SessionPlayer ignores items that match the whole queue; prepare the block here.
+                engine.playEntry(selection.entries[selection.startIndex].uid, autoPlay = false)
                 if (position != C.TIME_UNSET) engine.seekTo(position)
                 // The controller already assumes a queue of only its own items, and Media3 corrects that only when the
                 // timeline changes. Setting the same default commands again makes it resend the timeline.

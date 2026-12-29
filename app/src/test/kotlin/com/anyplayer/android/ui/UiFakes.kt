@@ -19,10 +19,14 @@ internal class RecordingEngine : PlaybackEngine by FakeEngine() {
     val queued = mutableListOf<Track>()
     val seeks = mutableListOf<Long>()
     val volumes = mutableListOf<Int>()
-    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin, links: Set<Int>) {
+    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin, links: Set<Int>, randomStart: Boolean) {
         selection = PlaybackSelection(tracks, startIndex, links)
+        if (queue.value.shuffle) {
+            queue.value = QueueOps.replace(queue.value, tracks, startIndex, kotlin.random.Random(0),
+                randomStart = autoPlay && randomStart, links = links)
+        }
     }
-    override fun playEntry(uid: Long) { playedUid = uid }
+    override fun playEntry(uid: Long, autoPlay: Boolean) { playedUid = uid }
     override fun playNext(track: Track) { queued += track }
     override fun seekTo(ms: Long, origin: ChangeOrigin) { seeks += ms }
     override fun setVolume(percent: Int, origin: ChangeOrigin) { volumes += percent }

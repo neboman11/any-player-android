@@ -47,9 +47,9 @@ interface ConfigFiles {
     suspend fun importJson(config: JsonElement, policy: MergePolicy, dryRun: Boolean): ImportSummary
 
     /**
-     * Copies song pairs from a sync `playlists` payload into the local playlists with the same id that have
-     * none. An own playlist only gets pairs whose songs it still contains; a combined playlist gets all of
-     * them, since its songs can return. Changes nothing else, `updatedAt` included.
+     * Copies compatible missing song pairs from a sync `playlists` payload into local playlists with
+     * the same id. Own playlists only get pairs whose songs they still contain; combined playlists
+     * also get pairs with absent songs, since they can return. Changes nothing else, `updatedAt` included.
      */
     suspend fun importMissingPairs(playlists: JsonElement)
 

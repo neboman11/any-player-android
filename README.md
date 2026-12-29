@@ -28,7 +28,8 @@ A pair or chain plays as a block in order. Starting at either song starts the bl
 from the beginning; shuffle moves whole blocks, skip moves to the next block, and
 previous returns to the beginning of the current block from a later song. Repeat one
 repeats the whole block. Add to Queue inserts after the current block, and AI DJ breaks
-do not interrupt it. Spotify and Jellyfin/Plex use different players, so a mixed pair
+do not interrupt it. Jellyfin and Plex songs in a pair are skipped while that provider is
+not connected. Spotify and Jellyfin/Plex use different players, so a mixed pair
 may have a short gap.
 
 Desktop plays, shows and syncs pairs, but create and remove them on Android.

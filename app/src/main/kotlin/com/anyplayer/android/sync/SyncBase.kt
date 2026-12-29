@@ -1,6 +1,7 @@
 package com.anyplayer.android.sync
 
 import android.content.Context
+import androidx.core.content.edit
 import com.anyplayer.android.core.model.Track
 import com.anyplayer.android.data.net.normalizeSyncServerAuthToken
 import com.anyplayer.android.data.net.normalizeSyncServerBaseUrl
@@ -81,7 +82,7 @@ class SharedPreferencesSyncBaseStore @Inject constructor(@ApplicationContext pri
         prefs.getBoolean("pairs_restored_$target", false)
     }
     override suspend fun markPairsRestored(target: String) = withContext(Dispatchers.IO) {
-        prefs.edit().putBoolean("pairs_restored_$target", true).apply()
+        prefs.edit { putBoolean("pairs_restored_$target", true) }
     }
     private companion object {
         // Retain legacy storage so the first snapshot can verify and re-key old agreements.

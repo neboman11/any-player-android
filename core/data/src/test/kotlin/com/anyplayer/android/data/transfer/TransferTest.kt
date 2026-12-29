@@ -169,7 +169,29 @@ class TransferTest {
     private suspend fun MemoryTransferStore.importMissing(playlists: JsonElement) =
         LegacyConfigFiles(PlaylistImporter(this), MemoryConnections()).importMissingPairs(playlists)
 
-    @Test fun missingPairsAreCopiedOnlyIntoUnpairedLocalPlaylists() = runTest {
+    @Test fun compatiblePairsRestoreAlongsideLocalPairsWithoutReplacingConflicts() = runTest {
+        val own = plexPair("c", "d")
+        val store = MemoryTransferStore(AnyPlayerStateData(listOf(playlist()),
+            plexTracks("a", "b", "c", "d", "e"), playlistLinks = listOf(own)))
+        val expected = store.data.copy(playlistLinks = listOf(own, plexPair("a", "b")))
+        val incoming = payload(plexPair("a", "b"), plexPair("a", "d"), plexPair("c", "e"), plexPair("d", "c"), own)
+        repeat(2) { store.importMissing(incoming) }
+        assertEquals(expected, store.data)
+        assertEquals(0, store.writes)
+    }
+
+    @Test fun configReplacementKeepsOnlyKnownLocalStreamUrlsBySongKey() = runTest {
+        val store = MemoryTransferStore(AnyPlayerStateData(listOf(playlist(), playlist(id = "other")),
+            listOf(track(), track().copy(id = "other-row", playlistId = "other", trackId = "other-song"))))
+        val files = LegacyConfigFiles(PlaylistImporter(store), MemoryConnections())
+        val known = ConfigTrack(1, "p", "plex", "song", 0, 1700000000, "Changed title", "Artist")
+        files.importJson(config(entry(tracks = listOf(known, known.copy(id = 2, trackId = "other-song", position = 1),
+            known.copy(id = 3, trackSource = "jellyfin", position = 2)))), MergePolicy.REPLACE_ALL, false)
+        assertEquals(listOf("https://media/song", null, null), store.data.playlistTracks.map { it.url })
+        assertFalse(files.exportPlaylistsJson().toString().contains("https://media/song"))
+    }
+
+    @Test fun restoreKeepsAConflictingLocalPairAndIgnoresUnknownPlaylists() = runTest {
         val own = plexPair("b", "a", "kept")
         val store = MemoryTransferStore(AnyPlayerStateData(listOf(playlist(), playlist(id = "kept")),
             plexTracks("a", "b") + plexTracks("a", "b").map { it.copy(id = "kept-${it.id}", playlistId = "kept") }, playlistLinks = listOf(own)))
@@ -389,17 +411,21 @@ class TransferTest {
         assertEquals("refresh", connections.connections.value[local.source]?.refreshToken)
     }
 
-    @Test fun keepLocalDoesNotStealTracksAndRepeatedImportIsStable() = runTest {
+    @Test fun repeatedKeepLocalImportPreservesTheOriginalAndEarlierCopy() = runTest {
         val store = MemoryTransferStore(AnyPlayerStateData(listOf(playlist()), listOf(track())))
         val importer = PlaylistImporter(store)
         val incoming = AnyPlayerStateData(listOf(playlist("Incoming")), listOf(track().copy(title = "Imported")))
         importer.import(incoming, MergePolicy.MERGE_KEEP_LOCAL, false, "import")
         val first = store.data
         importer.import(incoming, MergePolicy.MERGE_KEEP_LOCAL, false, "import")
-        assertEquals(first, store.data)
+        assertTrue(store.data.customPlaylists.containsAll(first.customPlaylists))
+        assertTrue(store.data.playlistTracks.containsAll(first.playlistTracks))
         assertEquals(track(), store.data.playlistTracks.first { it.playlistId == "p" })
-        assertEquals(2, store.data.customPlaylists.size)
-        assertEquals(2, store.data.playlistTracks.size)
+        val new = store.data.customPlaylists.single { row -> first.customPlaylists.none { it.id == row.id } }
+        assertEquals("Incoming", new.name)
+        assertEquals("Imported", store.data.playlistTracks.single { it.playlistId == new.id }.title)
+        assertEquals(3, store.data.customPlaylists.size)
+        assertEquals(3, store.data.playlistTracks.size)
     }
 
     @Test fun replaceAllRemovesLocalOnlyWhilePreferImportKeepsIt() = runTest {

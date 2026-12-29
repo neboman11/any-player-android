@@ -132,7 +132,7 @@ class RoomTransferTest {
 
         dao.append(c.toEntity(), time)
         files.importMissingPairs(payload)
-        assertEquals("Adding the song back brings no pair", listOf("A"), dao.links("p").map { it.firstTrackId })
+        assertEquals("A missing pair is added next to the pairs that are there", listOf("A", "B"), dao.links("p").map { it.firstTrackId })
     }
 
     @Test fun dryRunDoesNotMutateRoomOrConnections() = runBlocking {

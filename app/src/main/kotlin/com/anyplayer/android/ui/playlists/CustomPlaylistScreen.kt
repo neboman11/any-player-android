@@ -52,6 +52,7 @@ import com.anyplayer.android.ui.components.SectionTitle
 import com.anyplayer.android.ui.components.TrackRowAction
 import com.anyplayer.android.ui.components.TrackSortColumn
 import com.anyplayer.android.ui.components.TrackTable
+import kotlinx.coroutines.flow.Flow
 
 private val StandardRowActions = listOf(
     TrackRowAction.PLAY,
@@ -105,7 +106,7 @@ class CustomPlaylistActions(
     val onAddToQueue: (Track) -> Unit,
     val onAddToPlaylist: (PlaylistChoice, Track) -> Unit,
     val onRemoveAt: (Int) -> Unit,
-    val pairChoices: suspend (SongKey) -> List<PairChoice>,
+    val pairChoices: (SongKey) -> Flow<List<PairChoice>>,
     val onPair: (SongKey, PairChoice) -> Unit,
     val onUnpair: (SongKey) -> Unit,
     val onDistinctChange: (Boolean) -> Unit,
@@ -208,8 +209,7 @@ fun CustomPlaylistScreen(state: CustomDetailUi, filter: String, actions: CustomP
     pairTrack?.let { track ->
         val song = remember(track) { track.songKey() }
         var choices by remember(song) { mutableStateOf<List<PairChoice>?>(null) }
-        // Reloaded when the playlist or its pairs change while the picker is open.
-        LaunchedEffect(song, state.pairs) { choices = actions.pairChoices(song) }
+        LaunchedEffect(song) { actions.pairChoices(song).collect { choices = it } }
         choices?.let {
             PairSongDialog(
                 songTitle = track.title,

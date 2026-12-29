@@ -99,12 +99,15 @@ play-order `cursor` (-1 when nothing is current), shuffle/repeat flags, `playNex
 `history` and `orderPosOfUid`.
 
 `QueueOps` is pure and accepts `Random` where needed:
-- `replace(s, tracks, startIndex, random, randomStart=false)` preserves explicit starts.
-  Random starts require a user play request at index 0 with shuffle on and >1 track;
-  sync/restore never randomize.
+- `replace(s, tracks, startIndex, random, randomStart=false)` starts the block of
+  `startIndex`. A random start needs a user play request at index 0 with shuffle on and more
+  than one block. An arranged index 0 is ambiguous when songs are paired, so tapping a song
+  in a playlist with pairs passes `randomStart=false` and only Play All starts at random.
+  Without pairs, a tap on the first song still starts at random. Sync/restore never randomize.
 - `playNext` inserts after current+offset in **both** insertion and play order, stacking
   calls in call order. Empty queues become one current entry.
-- `advance`, `back` and `jumpToUid` move the cursor and reset the play-next offset.
+- `advance`, `back` and `jumpToUid` move the cursor. They reset the play-next offset, except
+  for moves inside a block of two or more songs, where additions keep stacking after it.
   Only entries/order changes bump `contentVersion`; cursor and repeat changes do not.
 - `setShuffle` preserves current identity (and history when enabling), while disabling
   restores insertion order. There is no `jumpToEntry` or queue `remove` API.
@@ -251,10 +254,18 @@ commit together. Observing UI data never initiates a provider fetch.
   normalization changes push their namespace (≥2 s coalescing) whenever the local export
   differs from that domain's local base; applied remote data is never echoed back. Failed
   pushes retry with backoff, and on socket open; both first fetch a full snapshot and run the
-  merge, so remote edits made while offline are never overwritten. Playlists merge three-way:
-  only one side changed → that side wins silently; both changed → manual/startup pulls,
-  retries and reconnects ask for a choice, and realtime pauses playlist sync with the status
-  "Playlist sync paused: confirm in Settings". With no base yet, identical payloads establish
+  merge. Playlists merge three-way: only one side changed → that side wins silently; both
+  changed → manual/startup pulls, reconnects and retries after a failed attempt ask for a
+  choice.
+- Every automatic playlist push first fetches a snapshot, merges, and sends that snapshot's
+  version as `expected_version`; without a snapshot nothing is sent. On `409` it fetches and
+  merges again after the usual backoff. When both sides changed, automatic pushes and realtime
+  updates ask if either side has pairs, pausing playlist sync with the status "Playlist sync
+  paused: confirm in Settings". Without pairs on either side this device's whole library still
+  wins, so edits another device made to other playlists at the same moment can be lost.
+  Keeping this device's playlists by explicit choice is an unconditional push. On Connect to
+  an account without data, playlists go first, because every namespace moves the version.
+  With no base yet, identical payloads establish
   one silently and differing payloads ask. An empty remote list only asks when the server
   copy changed since the base. The "Confirm playlist overwrite" dialog appears only for the
   user's own Force Pull (which merges first) and offers Continue (take the server copy),
@@ -281,23 +292,31 @@ commit together. Observing UI data never initiates a provider fetch.
 - Imported normalization is persisted and applied; provider URL changes revalidate/refresh
   only the affected provider. Config summaries/errors reach Settings without rerunning startup.
 
-Playlist sync and exports carry optional `pairs` alongside tracks, omitted when empty.
+Playlist sync and config exports carry optional `pairs` inside each playlist entry, omitted
+when empty; state backups carry one top-level `playlistLinks` list instead.
 Queue payloads carry `queue_links` whenever they carry `queue`, including an empty list;
 each link includes its index and both song keys, so mismatches are ignored. A missing
-list from an older sender can preserve links when the queue matches. Once per sync
-account (server and account), before playlist upload, the app restores missing local
-playlist pairs from the server snapshot before the normal merge. It commits the
-playlist transaction before writing the restore mark; unsynced edits remain for merge.
+list from an older sender can preserve links when the queue matches. Older app versions
+dropped pairs on import, so once per sync target, before the normal merge or a playlist
+upload, the app copies each server pair that is missing locally. Own playlists only get
+pairs whose songs they still contain, combined playlists get all; a pair that conflicts
+with a local one (second link for a song, or a loop) is skipped. It commits the playlist
+transaction before writing the restore mark; unsynced edits remain for merge. The mark
+uses the same key as the merge bases, which includes the credential: a new token runs the
+restore again and can bring back a pair that was removed locally but not yet uploaded.
 
 ### 5.6 State transfer and config import
 
 `LegacyStateTransfer` and `LegacyConfigFiles` share `PlaylistImporter`, preserving
-legacy formats, `_import_`/`_cfg_` deterministic remaps, canonical integrity encoding,
+legacy formats, `_import_`/`_cfg_` deterministic remaps (numbered when the file or library
+already uses the id, as when the same file is imported twice), canonical integrity encoding,
 PBKDF2-HMAC-SHA256 (150,000 iterations, 16-byte salt), AES-256-GCM (12-byte nonce)
 and standard Base64. Streams, large JSON and crypto run on IO.
 
 Imports replace children only for imported destination playlists, preserving retained
-local children. Connection imports merge without clearing tokens; dry runs write nothing;
+local children. A song that was already in the destination playlist keeps its local stream
+URL, matched by song key, because sync and config files carry none. Other Jellyfin/Plex songs
+from such a file have no URL and stay UNPLAYABLE. Connection imports merge without clearing tokens; dry runs write nothing;
 REPLACE_ALL and MERGE_PREFER_IMPORT also apply the exported volume/shuffle/repeat through
 the playback engine (MERGE_KEEP_LOCAL keeps local playback settings);
 empty unions are allowed. Occurrence-aware deterministic ids preserve repeated tracks
@@ -332,10 +351,13 @@ stop the old backend before loading the new one. Player-originated pauses become
 
 Every load/event has a generation `loadId`; `ItemKey.Song(uid)`/`Break(breakId)` identify
 items independently of old indices. Stale events are ignored. Each ItemStarted reconciles
-again. EXO keeps the current item and at most one upcoming item in its native timeline.
+again. EXO keeps the current item and at most one upcoming item in its native timeline. When
+it leaves a block for a song that a queue change has just moved, the engine loads the song
+that comes next now; on Spotify, a song picked on the device is followed.
 
 Auth gating is inside the engine for UI/session/notification/sync alike; it exposes
-`disabledReason` and still allows Next/Previous. Restore reads local stores and stays
+`disabledReason` and still allows Next/Previous. Inside a block, Jellyfin/Plex songs whose
+provider is not connected are skipped like unplayable ones instead. Restore reads local stores and stays
 paused without loading a backend; first Play carries the saved position. Queue content
 writes debounce 500 ms by `contentVersion` (an order-only change such as a shuffle toggle
 rewrites just `queue_meta`), cursor writes are version-qualified Room
@@ -355,14 +377,15 @@ position discontinuities, player-originated play changes, run end and errors.
   StandaloneDatabaseProvider; Jellyfin headers are request-origin-matched.
 - `SpotifyBackend` serializes commands/polls with a mutex on
   `Default.limitedParallelism(1)`. It loads native URI runs with offset/position,
-  adopts already-correct playing state within 3 s, disables remote shuffle and uses
+  adopts already-correct playing state within 3 s unless the run contains pairs, disables remote shuffle and uses
   repeat track only for ONE. It never appends through Spotify's queue endpoint.
   Polling only runs while a started run is held (adaptive playing/near-end/paused rates).
   Raw progress detects stalls; recovery attempts are bounded. Re-anchors require drift
   >750 ms or state/track change. Relinked ids, settle windows and repeated unknown-id
   observations protect run-end detection.
 - Spotify upcoming edits shorten a stop point or debounce a URI-run reload (300 ms).
-  End timers pause before EXO/break boundaries to avoid Autoplay bleed. Foreground-only
+  End timers pause 300 ms before the stop point only when another song follows in the loaded
+  list. The last song of a list this app sent ends by itself; Autoplay after it is paused. Foreground-only
   Spotify-app launch fallback and pre-resolution before Spotify boundaries live in
   `SpotifyDeviceResolver`/`BackendPreparer`. Normalized source volume is applied to each
   backend; Spotify volume writes debounce 300 ms.
@@ -569,15 +592,17 @@ DjController lazily through DefaultAppStartup after the visibility/playback gate
   (`USER | SYNC | RESTORE`) so sync never pushes SYNC/RESTORE-originated changes.
 
 ### 12.3 Spotify backend (§6.2)
-- Load is idempotent: if a poll already shows the target track playing within ±3 s, adopt it.
+- Load is idempotent: if a poll already shows the target track playing within ±3 s, adopt it,
+  unless the run contains linked songs (the playing context may continue differently).
 - On every load force `PUT shuffle?state=false` when the polled `shuffle_state` is true, and set
   repeat (`track` for ONE, else `off`).
 - `updateUpcoming` semantics: if only the run end moved earlier (break inserted / next item is
   EXO), set `stopAfterUid` and pause at the end of that item (end-of-item timer at
   `remaining − 300 ms` + forced poll) then emit `RunEnded`; if the next item within the loaded
   prefix changed (playNext, shuffle), reload with `{uris, offset: current, position_ms}` debounced
-  300 ms; edits beyond the loaded window need nothing. Every Spotify→EXO/break boundary uses the
-  end-of-item pause (also prevents Spotify Autoplay bleed). Never use `POST me/player/queue`.
+  300 ms; edits beyond the loaded window need nothing. The end-of-item pause is only for a
+  boundary with a later song in the loaded list; the list's last song ends by itself, and
+  Autoplay that follows is paused before `RunEnded`. Never use `POST me/player/queue`.
 - End detection: run index is monotonic during natural playback; a backward mapping is honoured
   only inside the settle window (≤3 s) after an explicit seek/previous/load; polls that don't show
   the expected track are ignored during the settle window; `RunEnded` arms only after

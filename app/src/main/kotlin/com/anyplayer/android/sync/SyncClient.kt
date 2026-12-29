@@ -33,6 +33,8 @@ internal sealed interface WriteResult {
     data object RetryFull : WriteResult
     /** The server does not support merge (`PATCH`) writes. */
     data object Unsupported : WriteResult
+    /** The server moved past the expected version, so nothing was written. */
+    data object Conflict : WriteResult
     data object Failed : WriteResult
 }
 
@@ -77,6 +79,10 @@ class SyncClient @Inject constructor(private val http: OkHttpClient) {
         readVersion: Boolean = true): WriteResult =
         write(preferences, namespace, clientId, data, merge = false, expectedVersion = null, readVersion = readVersion)
 
+    /** `PUT` that only replaces the playlists while the server is still at [expectedVersion]. */
+    internal suspend fun pushPlaylists(preferences: SyncPreferences, clientId: String, data: JsonElement, expectedVersion: Long): WriteResult =
+        write(preferences, "playlists", clientId, data, merge = false, expectedVersion = expectedVersion, readVersion = false)
+
     /** `PATCH`: [data]'s top-level keys overwrite the stored object's, only while the document is still at [expectedVersion]. */
     internal suspend fun merge(preferences: SyncPreferences, namespace: String, clientId: String, data: JsonObject,
         expectedVersion: Long, register: (Call) -> Boolean): WriteResult =
@@ -103,6 +109,7 @@ class SyncClient @Inject constructor(private val http: OkHttpClient) {
                 merge && (response.code == 409 || response.code == 413) -> WriteResult.RetryFull
                 // Servers predating PATCH answer 405 (or 404/501 behind some proxies).
                 merge && response.code in setOf(404, 405, 501) -> WriteResult.Unsupported
+                response.code == 409 -> WriteResult.Conflict
                 else -> WriteResult.Failed
             }
         }

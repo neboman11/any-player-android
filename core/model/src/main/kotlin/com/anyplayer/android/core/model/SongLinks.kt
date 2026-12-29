@@ -61,6 +61,15 @@ object SongLinks {
         return CheckedLinks(kept, rejected)
     }
 
+    /** Adds only missing links that do not displace any stored link. */
+    fun compatibleMissing(existing: List<SongLink>, candidates: List<SongLink>): List<SongLink> {
+        val known = existing.mapTo(HashSet()) { it.canonical() }
+        val validator = Validator()
+        known.forEach { validator.accept(it) }
+        return candidates.map { it.canonical() }.distinct().sortedWith(ORDER)
+            .filter { it !in known && validator.accept(it) }
+    }
+
     fun active(links: List<SongLink>, tracks: List<Track>): List<SongLink> {
         val keys = tracks.mapTo(HashSet()) { it.songKey() }
         return links.map { it.canonical() }.filter { it.first in keys && it.second in keys }.distinct()

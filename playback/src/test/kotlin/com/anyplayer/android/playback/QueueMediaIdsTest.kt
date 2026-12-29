@@ -89,7 +89,8 @@ class QueueMediaIdsTest {
     @Test fun `seeking the current second song stays in it unless it starts over`() {
         val queue = pairs("xabycd", linked = "ac", cursor = 2)
         assertEquals(ItemSeek.SEEK, queue.itemSeek(3, 30_000, breakActive = false))
-        assertEquals(ItemSeek.PLAY_ENTRY, queue.itemSeek(3, 0, breakActive = false))
+        assertEquals(ItemSeek.SEEK, queue.itemSeek(3, 0, breakActive = false))
+        assertEquals(ItemSeek.PLAY_ENTRY, queue.itemSeek(3, null, breakActive = false))
     }
 
     @Test fun `seeking the current first song always seeks`() {

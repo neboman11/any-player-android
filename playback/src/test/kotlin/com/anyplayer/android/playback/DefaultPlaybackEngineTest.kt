@@ -30,7 +30,8 @@ class DefaultPlaybackEngineTest {
     private class Auth : AuthRepository {
         override val profiles = MutableStateFlow(emptyMap<SourceType, ProviderConnectionProfile>())
         var connected = true
-        override fun isSourceConnected(source: SourceType?) = connected
+        var unavailable: SourceType? = null
+        override fun isSourceConnected(source: SourceType?) = connected && (unavailable == null || source != unavailable)
         override suspend fun connectJellyfin(serverUrl: String, apiKey: String, pageSize: Int): ProviderConnectionProfile = error("unused")
         override suspend fun connectPlex(serverUrl: String, token: String, pageSize: Int): ProviderConnectionProfile = error("unused")
         override suspend fun beginSpotifyAuth(): String = error("unused")
@@ -372,6 +373,100 @@ class DefaultPlaybackEngineTest {
         runCurrent(); advanceTimeBy(1000); runCurrent()
         assertTrue("Only ${observed.size} of 300 mutations reached slow collector", observed.size >= 300)
     }
+    @Test fun nativeExoTransitionAfterPairDoesNotSkipNewSuccessor() = runTest {
+        val f = pair()
+        startItem(f, 2)
+        f.engine.playNext(song("x")); runCurrent()
+        startItem(f, 3) // Native player was already leaving for c when the edit arrived.
+        assertEquals("x", f.current)
+        assertEquals(listOf("c"), f.engine.queue.value.upcoming().map { it.track.id })
+        assertEquals(listOf("a", "x"), f.exo.loadedFirst)
+    }
+
+    @Test fun repeatOneSwitchedOnAsAPairHandsOverRepeatsIt() = runTest {
+        val f = pair()
+        startItem(f, 2)
+        f.engine.setRepeat(RepeatMode.ONE); runCurrent()
+        startItem(f, 3)
+        assertEquals("a", f.current)
+        assertEquals(listOf("a", "a"), f.exo.loadedFirst)
+    }
+    @Test fun shuffleSwitchedOffAsTheLastPairHandsOverFinishesTheQueue() = runTest {
+        // Shuffled order b, c, a with the pair b, c last in the saved order.
+        val saved = QueueState(listOf(QueueEntry(1, song("a")), QueueEntry(2, song("b"), linkedToNext = true), QueueEntry(3, song("c"))),
+            listOf(1, 2, 0), cursor = 0, shuffle = true, nextUid = 4)
+        val f = Fixture(this, saved)
+        f.store.settings.value = f.store.settings.value.copy(shuffle = true); runCurrent()
+        f.engine.play(); runCurrent()
+        startItem(f, 3)
+        f.engine.setShuffle(false); runCurrent()
+        startItem(f, 1)
+        assertEquals("c", f.current)
+        assertFalse(f.engine.player.value.playRequested)
+    }
+    @Test fun lateItemStartAfterUnpairedSongIsStillFollowed() = runTest {
+        val f = pair(links = emptySet())
+        startItem(f, 2)
+        f.engine.playNext(song("x")); runCurrent()
+        startItem(f, 3)
+        assertEquals("c", f.current)
+        assertEquals(1, f.exo.loads)
+    }
+
+    private fun TestScope.withUnavailableSong(names: List<Track>, links: Set<Int>, repeat: RepeatMode = RepeatMode.OFF): Fixture {
+        val f = Fixture(this); runCurrent()
+        f.auth.unavailable = SourceType.JELLYFIN
+        f.engine.setRepeat(repeat)
+        f.engine.setQueue(names, links = links); runCurrent()
+        return f
+    }
+    @Test fun previousLeavesAPairWhoseFirstSongIsUnavailable() = runTest {
+        val f = withUnavailableSong(listOf(song("x"), song("j", SourceType.JELLYFIN), song("b")), links = setOf(1))
+        startItem(f, 3)
+        f.engine.previous(); runCurrent()
+        assertEquals("x", f.current)
+    }
+    @Test fun repeatOneStaysInBlockWhoseLastSongIsUnavailable() = runTest {
+        val f = withUnavailableSong(listOf(song("a"), song("b"), song("j", SourceType.JELLYFIN), song("next")), links = setOf(0, 1), RepeatMode.ONE)
+        startItem(f, 2)
+        endRun(f.exo)
+        assertEquals("a", f.current)
+    }
+    @Test fun playMovesOnInsideABlockWhenTheCurrentSongLostItsProvider() = runTest {
+        val f = pair(listOf(song("j", SourceType.JELLYFIN), song("b"), song("c")))
+        f.engine.pause(); runCurrent()
+        f.auth.unavailable = SourceType.JELLYFIN
+        f.engine.play(); runCurrent()
+        assertEquals("b", f.current)
+        assertTrue(f.engine.player.value.playRequested)
+    }
+    @Test fun unavailableSingleSongStillShowsTheNotice() = runTest {
+        val f = withUnavailableSong(listOf(song("j", SourceType.JELLYFIN), song("b")), links = emptySet())
+        assertEquals("j", f.current)
+        assertTrue(f.engine.player.value.disabledReason!!.startsWith("Playback disabled: jellyfin"))
+        assertFalse(f.engine.player.value.playRequested)
+    }
+
+    @Test fun pairedRunSkipsDisconnectedJellyfinBetweenPlexSongs() = runTest {
+        val f = Fixture(this); runCurrent()
+        f.auth.unavailable = SourceType.JELLYFIN
+        f.engine.setQueue(listOf(song("a", SourceType.PLEX), song("b", SourceType.JELLYFIN),
+            song("c", SourceType.PLEX)), links = setOf(0, 1)); runCurrent()
+        assertEquals(listOf("a", "c"), f.exo.songs)
+        startItem(f, 3)
+        assertEquals("c", f.current)
+        assertTrue(f.engine.player.value.playRequested)
+    }
+
+    @Test fun playRecoversAfterAddingToEntirelyUnplayableRepeatOnePair() = runTest {
+        val f = pair(listOf(unplayable("a"), unplayable("b")), RepeatMode.ONE)
+        assertEquals("Nothing playable in the queue", f.engine.player.value.error)
+        f.engine.playNext(song("c")); runCurrent()
+        f.engine.play(); runCurrent()
+        assertEquals("c", f.current)
+        assertEquals(PlaybackStateType.PLAYING, f.engine.player.value.status)
+    }
+
     @Test fun pairPlaysInOneRunWithoutReload() = runTest {
         val f = pair()
         assertEquals(listOf("a", "b", "c"), f.exo.songs)
@@ -583,6 +678,93 @@ class DefaultPlaybackEngineTest {
     }
     private fun TestScope.advance(ms: Long) { advanceTimeBy(ms); runCurrent() }
     private fun FakeSpotifyPlayerApi.lastStarted() = startCalls().last().split(":").let { it[4].split(",")[it[2].toInt()] }
+
+    @Test fun spotifyInstallsPairedRunInsteadOfAdoptingForeignContext() = runTest {
+        val (f, api) = realSpotify()
+        api.setPlaying(listOf(spotifyId("a"), spotifyId("wrong")), 0, 0)
+        f.engine.setQueue(spotifySongs("a", "b"), links = setOf(0)); runCurrent()
+        advance(11_000)
+        assertEquals(spotifyId("b"), api.currentTrack())
+        assertEquals(spotifyId("b"), f.current)
+        assertEquals(1, api.startCalls().size)
+    }
+
+    @Test fun spotifyLastInstalledSongFinishesNaturallyAfterRepeatAndQueueEdit() = runTest {
+        val (f, api) = realSpotify()
+        f.engine.setRepeat(RepeatMode.ONE)
+        f.engine.setQueue(spotifySongs("a", "b"), links = setOf(0)); runCurrent()
+        advance(13_000)
+        f.engine.playNext(spotifySongs("c").single())
+        f.engine.setRepeat(RepeatMode.OFF); runCurrent()
+        advance(6_850)
+        assertEquals(spotifyId("b"), api.currentTrack())
+        assertEquals(1, api.startCalls().size)
+        advance(2_000)
+        assertEquals(spotifyId("c"), f.current)
+    }
+
+    @Test fun pausingNearEditedSpotifyBoundaryDoesNotAdvanceThePair() = runTest {
+        val (f, api) = realSpotify()
+        f.engine.setQueue(spotifySongs("a", "b", "c"), links = setOf(0)); runCurrent()
+        advance(15_000)
+        f.engine.playNext(spotifySongs("x").single()); runCurrent()
+        advance(3_500)
+        f.engine.pause(); runCurrent()
+        advance(11_000)
+        assertEquals(spotifyId("b"), f.current)
+        assertEquals(8_500L, api.progressNow())
+        assertFalse(f.engine.player.value.playRequested)
+        f.engine.play(); runCurrent()
+        advance(2_000)
+        assertEquals(spotifyId("x"), f.current)
+    }
+
+    @Test fun seekingNearEditedSpotifyBoundaryNeverPlaysTheOldNextSong() = runTest {
+        val (f, api) = realSpotify()
+        f.engine.setQueue(spotifySongs("a", "b", "c"), links = setOf(0)); runCurrent()
+        advance(13_000)
+        f.engine.playNext(spotifySongs("x").single()); runCurrent()
+        api.seekReportDelayMs = 900
+        f.engine.seekTo(9_000); runCurrent()
+        repeat(30) {
+            advance(100)
+            if (api.currentTrack() == spotifyId("c")) assertTrue("c plays: ${api.progressNow()}", api.progressNow() < 300)
+        }
+        assertEquals(spotifyId("x"), f.current)
+    }
+    @Test fun spotifySongOfAMixedPairIsNotCutBeforeTheHandOver() = runTest {
+        for (tracks in listOf(spotifySongs("a") + song("b"), spotifySongs("a", "b") + song("c"))) {
+            val (f, api) = realSpotify()
+            f.engine.setQueue(tracks, links = tracks.indices.drop(1).map { it - 1 }.toSet()); runCurrent()
+            advance((tracks.size - 1) * 10_000L - 50)
+            assertFalse("pause" in api.calls)
+            assertEquals(0, f.exo.loads)
+            advance(1_000)
+            assertEquals(tracks.last().id, f.current)
+            assertEquals(1, f.exo.loads)
+        }
+    }
+
+    @Test fun spotifyFollowsDeviceJumpBeyondEditedBoundary() = runTest {
+        val (f, api) = realSpotify()
+        f.engine.setQueue(spotifySongs("a", "b", "c", "d"), links = setOf(0)); runCurrent()
+        advance(3_000)
+        f.engine.playNext(spotifySongs("x").single()); runCurrent()
+        api.setPlaying(listOf("a", "b", "c", "d").map(::spotifyId), 3, 0)
+        advance(3_000)
+        assertEquals(spotifyId("d"), f.current)
+        assertEquals(1, api.startCalls().size)
+    }
+    @Test fun spotifyFollowsTheNextSongPickedEarlyOnTheDevice() = runTest {
+        val (f, api) = realSpotify()
+        f.engine.setQueue(spotifySongs("a", "b", "c", "d"), links = setOf(0)); runCurrent()
+        advance(13_000)
+        f.engine.playNext(spotifySongs("x").single()); runCurrent()
+        api.setPlaying(listOf("a", "b", "c", "d").map(::spotifyId), 2, 0)
+        advance(3_000)
+        assertEquals(spotifyId("c"), f.current)
+        assertEquals(1, api.startCalls().size)
+    }
 
     @Test fun editDuringSpotifyBlockNeverRestartsIt() = runTest {
         for (editAt in listOf(3_000L, 13_000L, 23_000L)) {

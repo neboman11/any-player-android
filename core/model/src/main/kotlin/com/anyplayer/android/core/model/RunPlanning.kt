@@ -84,6 +84,7 @@ fun planRun(
     fromOrderPos: Int,
     pendingBreak: PendingBreak?,
     maxItems: Int = 50,
+    shouldSkip: (orderPos: Int) -> Boolean = { false },
 ): Run? {
     require(maxItems > 0) { "maxItems must be positive" }
     if (fromOrderPos < 0) return null
@@ -96,7 +97,7 @@ fun planRun(
         (items.size < maxItems || !state.isBlockStart(pos))) {
         val entry = state.entryAt(pos)
         val entryKind = backendFor(entry.track)
-        if (entryKind == BackendKind.UNPLAYABLE) {
+        if (entryKind == BackendKind.UNPLAYABLE || shouldSkip(pos)) {
             pos++
             continue
         }

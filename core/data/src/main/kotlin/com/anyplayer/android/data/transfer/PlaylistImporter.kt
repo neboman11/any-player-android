@@ -38,6 +38,8 @@ internal fun planPlaylistImport(
         existingLinks.groupBy({ it.playlistId }, { it.toSongLink() })
     } else emptyMap()
     val remap = HashMap<String, String>()
+    val reserved = if (policy == MergePolicy.MERGE_KEEP_LOCAL)
+        incoming.customPlaylists.mapTo(existing.keys.toHashSet()) { it.id } else null
     var added = 0
     var updated = 0
     fun remapped(id: String) = "${id}_${suffix}_${UUID.nameUUIDFromBytes(id.toByteArray(Charsets.UTF_8))}"
@@ -48,7 +50,10 @@ internal fun planPlaylistImport(
             policy != MergePolicy.MERGE_KEEP_LOCAL -> { updated++; playlist }
             local.name != playlist.name || local.updatedAt != playlist.updatedAt ||
                 checkedLinks[playlist.id].orEmpty() != localLinks[playlist.id]?.let { SongLinks.check(it).kept }.orEmpty() -> {
-                val id = remapped(playlist.id)
+                val original = remapped(playlist.id)
+                var id = original
+                var n = 1
+                while (!checkNotNull(reserved).add(id)) id = "${original}_${n++}"
                 remap[playlist.id] = id
                 added++
                 playlist.copy(id = id)
@@ -58,11 +63,16 @@ internal fun planPlaylistImport(
     }
     val oldTracks = existingTracks.associateBy { it.id }
     val oldSources = existingSources.associateBy { it.id }
+    val localUrls = HashMap<String, MutableMap<SongKey, String>>()
+    for (track in existingTracks) {
+        val url = track.url ?: continue
+        localUrls.getOrPut(track.playlistId, ::HashMap).putIfAbsent(track.songKey(), url)
+    }
     val tracks = incoming.playlistTracks.map { track ->
         val parent = remap[track.playlistId] ?: track.playlistId
         val id = if (parent != track.playlistId || oldTracks[track.id]?.playlistId?.let { it != parent } == true)
             remapped("${track.id}:$parent") else track.id
-        track.copy(id = id, playlistId = parent)
+        track.copy(id = id, playlistId = parent, url = localUrls[parent]?.get(track.songKey()) ?: track.url)
     }
     val sources = incoming.unionPlaylistSources.map { source ->
         val parent = remap[source.unionPlaylistId] ?: source.unionPlaylistId
@@ -92,12 +102,15 @@ internal fun planPlaylistImport(
 
 internal fun PlaylistSongLink.toSongLink() = SongLink(SongKey(firstSource, firstTrackId), SongKey(secondSource, secondTrackId))
 
+private fun PlaylistTrack.songKey() = SongKey(trackSource,
+    if (trackSource == SourceType.SPOTIFY) normalizeSpotifyTrackId(trackId) else trackId)
+
 /** Storage boundary permits JVM testing of the same importer used by Room, state files and sync. */
 internal interface PlaylistTransferStore {
     suspend fun <T> transaction(block: suspend () -> T): T
     suspend fun snapshot(): AnyPlayerStateData
     suspend fun apply(data: AnyPlayerStateData, replaceAll: Boolean)
-    /** Adds links to a playlist that has none, leaving its other rows alone. */
+    /** Adds compatible missing links without replacing other rows. */
     suspend fun addLinks(playlistId: String, links: List<SongLink>)
 }
 
@@ -160,13 +173,12 @@ class PlaylistImporter internal constructor(private val store: PlaylistTransferS
     /** [links] by playlist id; see [ConfigFiles.importMissingPairs]. */
     internal suspend fun importMissingLinks(links: Map<String, List<SongLink>>) = store.transaction {
         val local = store.snapshot()
-        val paired = local.playlistLinks.mapTo(HashSet()) { it.playlistId }
+        val localLinks = local.playlistLinks.groupBy({ it.playlistId }, { it.toSongLink() })
         for (playlist in local.customPlaylists) {
-            if (playlist.id in paired) continue
             val incoming = links[playlist.id] ?: continue
             val candidates = if (playlist.playlistType != PlaylistType.STANDARD) incoming else
                 SongLinks.active(incoming, local.playlistTracks.filter { it.playlistId == playlist.id }.map { it.toEntity().toTrack() })
-            val kept = SongLinks.check(candidates).kept
+            val kept = SongLinks.compatibleMissing(localLinks[playlist.id].orEmpty(), candidates)
             if (kept.isNotEmpty()) store.addLinks(playlist.id, kept)
         }
     }

@@ -125,7 +125,7 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
             Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM -> engine.seekTo(position)
             else -> when (val uid = window.getOrNull(mediaItemIndex)?.uid) {
                 is Long -> {
-                    val action = engine.queue.value.itemSeek(uid, position, engine.player.value.activeBreak != null)
+                    val action = engine.queue.value.itemSeek(uid, positionMs.takeUnless { it == C.TIME_UNSET }, engine.player.value.activeBreak != null)
                     if (action != ItemSeek.SEEK) engine.playEntry(uid)
                     if (action != ItemSeek.PLAY_ENTRY) engine.seekTo(position)
                 }

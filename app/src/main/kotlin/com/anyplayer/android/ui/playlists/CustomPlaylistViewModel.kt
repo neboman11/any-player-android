@@ -204,12 +204,10 @@ class CustomPlaylistViewModel @Inject constructor(
         playlists.removeTrackAt(playlistId, originalIndex)
     }
 
-    /** Songs that can play right after [song]. */
-    suspend fun pairChoices(song: SongKey): List<PairChoice> {
-        val list = tracks.value
-        val current = links.value
-        return withContext(computeDispatcher) { PairsUiBuilder.choices(list, current, song) }
-    }
+    /** The open picker follows the playlist, including tracks outside the table's filter. */
+    fun pairChoices(song: SongKey): Flow<List<PairChoice>> =
+        combine(tracks, links) { list, current -> PairsUiBuilder.choices(list, current, song) }
+            .flowOn(computeDispatcher)
 
     /** Takes songs, not positions: the playlist may have changed since the picker was opened. */
     fun pair(song: SongKey, choice: PairChoice) = launchCatching(COULD_NOT_PAIR) {

@@ -55,10 +55,10 @@ internal fun BlockSelection.positionFor(requested: QueueEntry, positionMs: Long)
 internal enum class ItemSeek { SEEK, PLAY_ENTRY, PLAY_ENTRY_THEN_SEEK }
 
 /** During a break no song is playing, so choosing the current one starts it like any other. */
-internal fun QueueState.itemSeek(uid: Long, positionMs: Long, breakActive: Boolean): ItemSeek {
+internal fun QueueState.itemSeek(uid: Long, positionMs: Long?, breakActive: Boolean): ItemSeek {
     val startsBlock = isBlockStart(orderPosOfUid(uid))
     return when {
-        uid == current?.uid && !breakActive -> if (positionMs == 0L && !startsBlock) ItemSeek.PLAY_ENTRY else ItemSeek.SEEK
+        uid == current?.uid && !breakActive -> if (positionMs == null && !startsBlock) ItemSeek.PLAY_ENTRY else ItemSeek.SEEK
         startsBlock -> ItemSeek.PLAY_ENTRY_THEN_SEEK
         else -> ItemSeek.PLAY_ENTRY
     }
