@@ -29,8 +29,7 @@ class RoomPlaylistRepositoryTest {
 
     /** Removes the entry that is at [index] now, as the playlist screen does after asking. */
     private suspend fun PlaylistRepository.removeTrackAt(playlistId: String, index: Int) {
-        val song = observeTracks(playlistId).first()[index].songKey()
-        assertTrue(removeEntry(playlistId, entryAt(playlistId, index, song)!!))
+        assertTrue(removeEntry(playlistId, observeRows(playlistId).first()[index].entry!!))
     }
 
     @Test fun appendUsesMaximumPositionAndConcurrentAddsAreNotLost() = runBlocking {
@@ -382,8 +381,7 @@ class RoomPlaylistRepositoryTest {
             "2026-01-01T00:00:0$second.123Z", track, "Artist")
         val dao = db.customPlaylistDao()
         dao.replaceTracks(p.id, listOf(row("1", "a", 0, 1), row("2", "b", 1, 2), row("3", "a", 2, 3)))
-        val chosen = repo.entryAt(p.id, 2, key("a"))!!
-        assertNull(repo.entryAt(p.id, 1, key("a")))
+        val chosen = repo.observeRows(p.id).first()[2].entry!!
         // A sync writes new row ids, drops the milliseconds and brings another order.
         fun synced(id: String, track: String, second: Int) = row(id, track, 0, second).copy(addedAt = "2026-01-01T00:00:0${second}Z")
         dao.replaceTracks(p.id, listOf(synced("x", "a", 3), synced("y", "b", 2), synced("z", "a", 1)))
@@ -402,7 +400,7 @@ class RoomPlaylistRepositoryTest {
         dao.replaceTracks(p.id, listOf("1", "2").mapIndexed { i, id ->
             PlaylistTrackEntity(id, p.id, SourceType.PLEX, "a", i, "yesterday", "a", "Artist")
         })
-        assertTrue(repo.removeEntry(p.id, repo.entryAt(p.id, 1, key("a"))!!))
+        assertTrue(repo.removeEntry(p.id, repo.observeRows(p.id).first()[1].entry!!))
         assertEquals(listOf("1"), dao.tracks(p.id).map { it.id })
     }
 

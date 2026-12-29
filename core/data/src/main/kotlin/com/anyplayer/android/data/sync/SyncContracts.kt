@@ -26,8 +26,9 @@ interface SyncEngine {
     /** Called once at startup (after restore, when the UI is STARTED). */
     fun start()
     fun connect()
-    /** [confirmPlaylistOverwrite] required when local custom playlists exist and playlists sync is on. */
-    fun pull(confirmPlaylistOverwrite: Boolean)
+    /** Takes the server's data. Asks first when that would replace playlists of this device. */
+    fun pull()
+    /** Answers the open question. An answer about playlists alone changes nothing else. */
     fun resolveConflict(useLocal: Boolean)
     fun dismissConflict()
 }

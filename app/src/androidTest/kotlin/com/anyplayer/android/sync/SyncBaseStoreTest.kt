@@ -34,5 +34,23 @@ class SyncBaseStoreTest {
         assertTrue(SharedPreferencesSyncBaseStore(context).pairsRestored(b))
     }
 
+    @Test fun answersAndUploadsInDoubtSurviveARestartOfTheirAccountOnly() = runBlocking {
+        val a = "http://server#a"
+        val b = "http://server#b"
+        val answer = PlaylistAnswer("here", "there", PlaylistChoice.DISMISSED)
+        SharedPreferencesSyncBaseStore(context).run {
+            setAnswer(a, answer); setSentPlaylists(a, "sent"); set(SyncBase.PLAYLISTS, a, "remote", "local", pairs = true)
+        }
+        val store = SharedPreferencesSyncBaseStore(context)
+        assertEquals(answer, store.answer(a)); assertEquals("sent", store.sentPlaylists(a))
+        assertEquals(SyncSignatures("remote", "local", pairs = true), store.get(SyncBase.PLAYLISTS, a))
+        assertNull(store.answer(b)); assertNull(store.sentPlaylists(b))
+        store.setAnswer(a, null); store.setSentPlaylists(a, null)
+        assertNull(store.answer(a)); assertNull(store.sentPlaylists(a))
+        store.setAnswer(a, answer); store.setSentPlaylists(a, "sent")
+        store.clear(a)
+        assertNull(store.answer(a)); assertNull(store.sentPlaylists(a)); assertNull(store.get(SyncBase.PLAYLISTS, a))
+    }
+
     private companion object { const val TEST_FILE = "sync_base_store_test" }
 }

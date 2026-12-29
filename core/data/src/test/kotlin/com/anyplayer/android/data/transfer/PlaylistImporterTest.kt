@@ -20,7 +20,7 @@ class PlaylistImporterTest {
         assertEquals(1, first.summary.tracksAdded)
     }
 
-    @Test fun keepLocalAllocatesACopyOutsideTheFileAndLibrary() {
+    @Test fun keepLocalAllocatesACopyOutsideTheFile() {
         val local = listOf(playlist())
         val original = playlist("incoming")
         fun plan(incoming: AnyPlayerStateData, library: List<CustomPlaylist>) =
@@ -29,11 +29,12 @@ class PlaylistImporterTest {
         val fromFile = original.copy(id = legacyId, name = "from file")
         val link = PlaylistSongLink("p", SourceType.PLEX, "song", SourceType.PLEX, "next")
         val incoming = AnyPlayerStateData(listOf(original, fromFile), listOf(track()), playlistLinks = listOf(link))
-        val withoutLibraryCollision = plan(incoming, local)
-        val takenInLibrary = withoutLibraryCollision.customPlaylists.first().id
-        val result = plan(incoming, local + playlist("unrelated").copy(id = takenInLibrary))
+        val result = plan(incoming, local)
         val newId = result.customPlaylists.first().id
-        assertFalse(newId in setOf("p", legacyId, takenInLibrary))
+        assertFalse(newId in setOf("p", legacyId))
+        assertEquals("importing the file again replaces that copy", result, plan(incoming, local + result.customPlaylists))
+        assertEquals("also after the user renamed it", newId,
+            plan(incoming, local + result.customPlaylists.map { it.copy(name = "renamed") }).customPlaylists.first().id)
         assertEquals(fromFile, result.customPlaylists.last())
         assertEquals(newId, result.playlistTracks.single().playlistId)
         assertEquals(link.copy(playlistId = newId), result.playlistLinks.single())
@@ -46,6 +47,23 @@ class PlaylistImporterTest {
         val again = planPlaylistImport(incoming, library, listOf(track()) + first.playlistTracks, emptyList(), MergePolicy.MERGE_KEEP_LOCAL, "import").data
         assertEquals("p_import_" + java.util.UUID.nameUUIDFromBytes("p".toByteArray()), first.customPlaylists.single().id)
         assertEquals(first, again)
+    }
+
+    @Test fun receivedAddressesDoNotReplaceTheOnesThatWorkHere() {
+        val url = "http://plex/parts/1.mp3"; val image = "http://plex/library/metadata/1/thumb/2"
+        val token = "?X-Plex-Token=t"
+        val here = track().copy(url = url + token, imageUrl = image + token)
+        val received = track().copy(url = url, imageUrl = image)
+        for (policy in listOf(MergePolicy.REPLACE_ALL, MergePolicy.MERGE_PREFER_IMPORT)) {
+            fun imported(row: PlaylistTrack, picture: String?) = planPlaylistImport(AnyPlayerStateData(listOf(playlist().copy(imageUrl = picture)), listOf(row)),
+                listOf(playlist().copy(imageUrl = image + token)), listOf(here), emptyList(), policy, "import").data
+            val same = imported(received, image)
+            assertEquals(here, same.playlistTracks.single())
+            assertEquals(image + token, same.customPlaylists.single().imageUrl)
+            val changed = imported(received.copy(imageUrl = "$image/new"), null)
+            assertEquals("$image/new", changed.playlistTracks.single().imageUrl)
+            assertNull("a removed picture", changed.customPlaylists.single().imageUrl)
+        }
     }
 
     @Test fun renamedCopyKeepsItsPairs() {

@@ -10,6 +10,7 @@ import com.anyplayer.android.core.model.Track
 import com.anyplayer.android.core.model.normalizePlaylistId
 import com.anyplayer.android.data.catalog.CatalogRepository
 import com.anyplayer.android.data.playlists.PlaylistRepository
+import com.anyplayer.android.data.playlists.PlaylistRow
 import com.anyplayer.android.playback.PlaybackEngine
 import com.anyplayer.android.ui.components.ComputeDispatcher
 import com.anyplayer.android.ui.components.PlaylistChoice
@@ -82,7 +83,7 @@ class ProviderPlaylistViewModel @Inject constructor(
     val messages: Flow<String> = _messages.receiveAsFlow()
 
     private val tableController = TrackTableController(
-        savedStateHandle, "playlist_provider_track", tracks, viewModelScope, computeDispatcher,
+        savedStateHandle, "playlist_provider_track", tracks.map { it.map(::PlaylistRow) }, viewModelScope, computeDispatcher,
     )
     val filter: StateFlow<String> = tableController.filter
 
@@ -92,7 +93,7 @@ class ProviderPlaylistViewModel @Inject constructor(
         .onStart { emit(ProviderMeta(playlistId, 0)) }
 
     private val duplicates: Flow<List<DuplicateGroupUi>> = combine(tracks, distinct) { list, d -> list to (d == true) }
-        .map { (list, d) -> if (d) DuplicateGroups.build(list) else emptyList() }
+        .map { (list, d) -> if (d) DuplicateGroups.build(list.map(::PlaylistRow)) else emptyList() }
         .flowOn(computeDispatcher)
 
     private val header = combine(meta, load, distinct, refresh) { m, l, d, r ->

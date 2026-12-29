@@ -531,8 +531,7 @@ class LibraryUiTest {
 
     /** Removes the entry that is at [index] now, as the playlist screen does after asking. */
     private suspend fun PlaylistRepository.removeTrackAt(playlistId: String, index: Int) {
-        val song = observeTracks(playlistId).first()[index].songKey()
-        assertTrue(removeEntry(playlistId, entryAt(playlistId, index, song)!!))
+        assertTrue(removeEntry(playlistId, observeRows(playlistId).first()[index].entry!!))
     }
 
     private fun open() { app = ActivityScenario.launch(MainActivity::class.java) }

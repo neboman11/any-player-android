@@ -105,6 +105,28 @@ class SettingsTransferTest {
         assertEquals("local-token", connections.awaitLoaded()[SourceType.JELLYFIN]!!.token)
     }
 
+    @Test fun portableExportOfAPlexLibraryHoldsNoToken() = runBlocking {
+        val token = "FAKE-PLEX-TOKEN"
+        val song = Track("7", "Plex song", "Artist", source = SourceType.PLEX, url = "http://me:FAKE-PASSWORD@plex:32400/library/parts/7/a.mp3?X-Plex-Token=$token",
+            imageUrl = "http://plex:32400/library/metadata/7/thumb/1?X-Plex-Token=$token")
+        connections.update(SourceType.PLEX) { StoredConnection(SourceType.PLEX, serverUrl = "http://me:FAKE-PASSWORD@plex:32400", token = token) }
+        val playlist = playlists.create("Plex mix", PlaylistType.STANDARD)
+        listOf(song, song.copy(id = "8")).forEach { playlists.addTrack(playlist.id, it) }
+        assertTrue(playlists.linkSongs(playlist.id, song.songKey(), SongKey(SourceType.PLEX, "8")))
+        engine.get().setQueue(listOf(song), autoPlay = false)
+        awaitUntil { engine.get().queue.value.entries.isNotEmpty() }
+        export(ExportMode.PORTABLE)
+        val text = stateFile.readText()
+        assertTrue("library/parts/7/a.mp3" in text && "orderedQueue" in text)
+        assertFalse(token in text || "FAKE-PASSWORD" in text)
+        compose.onNodeWithText("Export state").assertExists()
+        // The same file, read back here, leaves the working addresses alone.
+        onMain { vm.import(Uri.fromFile(stateFile).toString(), MergePolicy.REPLACE_ALL, null, false, false) }
+        awaitUntil { !vm.state.value.transferBusy }
+        assertEquals(song.url, playlists.observeTracks(playlist.id).first().first().url)
+        assertEquals(song.imageUrl, playlists.observeTracks(playlist.id).first().first().imageUrl)
+    }
+
     @Test fun privateExportEncryptsAndRestoresProviderCredentialsAndPlaylist() = runBlocking {
         val original = seedPlaylist()
         connections.update(SourceType.PLEX) { StoredConnection(SourceType.PLEX, serverUrl = server.target, token = "px-private") }

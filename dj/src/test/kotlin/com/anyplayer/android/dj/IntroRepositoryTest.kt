@@ -1,14 +1,23 @@
 package com.anyplayer.android.dj
 
 import com.anyplayer.android.core.model.AppJson
+import com.anyplayer.android.core.model.SongKey
 import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.Track
 import com.anyplayer.android.data.auth.ConnectionStore
 import com.anyplayer.android.data.auth.StoredConnection
+import com.anyplayer.android.data.providers.StreamLookup
+import com.anyplayer.android.data.settings.PlayerSettings
+import com.anyplayer.android.data.settings.PlayerSettingsStore
 import com.anyplayer.android.playback.backend.StreamHeaders
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -26,13 +35,26 @@ class IntroRepositoryTest {
         override suspend fun awaitLoaded() = connections.value
         override suspend fun update(source: SourceType, transform: (StoredConnection?) -> StoredConnection?) = error("Not used")
     }
+    /** The connected server's address for a song, or a server that cannot be asked. */
+    private val streams = object : StreamLookup {
+        var url: String? = null
+        override fun canLookUp(source: SourceType) = true
+        override fun connectionKey(source: SourceType) = ""
+        override suspend fun prepare(songs: List<SongKey>) = emptySet<SongKey>()
+        override suspend fun url(song: SongKey) = url ?: throw IOException("offline")
+    }
+    private val player = object : PlayerSettingsStore {
+        override val settings = MutableStateFlow(PlayerSettings(aiDjEnabled = true))
+        override suspend fun awaitLoaded() = settings.value
+        override fun update(transform: (PlayerSettings) -> PlayerSettings) { settings.value = transform(settings.value) }
+    }
     private lateinit var repository: IntroRepository
     private val track = Track("song/a+b", "Song", "Artist", source = SourceType.JELLYFIN)
 
     @Before fun setup() {
         server.start()
         repository = IntroRepository(OkHttpClient(), FakeSync(server.url("/").toString()), connections,
-            StreamHeaders(connections, { "device-id" }, { "1.2" }, { "Pixel" }), DjDiagnostics())
+            StreamHeaders(connections, { "device-id" }, { "1.2" }, { "Pixel" }), streams, player, DjDiagnostics())
     }
     @After fun close() = server.shutdown()
 
@@ -65,6 +87,32 @@ class IntroRepositoryTest {
             assertNull(request.getHeader("X-Emby-Token"))
             assertEquals(AppJson.parseToJsonElement("""{"track_key":"jellyfin:song/a+b","title":"Song","artist":"Artist","url":$expectedUrl,"headers":$headers}"""),
                 AppJson.parseToJsonElement(request.body.readUtf8()))
+        }
+    }
+
+    @Test fun `a song from another device is analysed through this device's own connection`() = runBlocking {
+        val synced = Track("7", "Song", "Artist", source = SourceType.PLEX, url = "http://192.168.1.5:32400/library/parts/7/song.mp3")
+        suspend fun sent(song: Track): JsonObject {
+            server.enqueue(MockResponse().setBody("""{"track_key":"plex:7","excluded":false}"""))
+            assertNotNull(repository.lookup(song))
+            return AppJson.parseToJsonElement(server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8()).jsonObject
+        }
+        streams.url = "https://plex.example/library/parts/7/song.mp3?X-Plex-Token=own"
+        for (song in listOf(synced, synced.copy(url = null))) assertEquals(JsonPrimitive(streams.url), sent(song)["url"])
+        // Without an answer from Plex the sync server can still know the song.
+        streams.url = null
+        assertEquals(JsonNull, sent(synced)["url"])
+    }
+
+    @Test fun `no address or credential is sent while the AI DJ is off`() = runBlocking {
+        player.update { it.copy(aiDjEnabled = false) }
+        for (song in listOf(track.copy(url = "https://jellyfin.example:8443/audio"),
+            track.copy(source = SourceType.PLEX, url = "http://plex.example:32400/part?X-Plex-Token=plex-token"))) {
+            server.enqueue(MockResponse().setBody("""{"track_key":"x","excluded":false}"""))
+            repository.lookup(song)
+            val body = AppJson.parseToJsonElement(server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8()).jsonObject
+            assertEquals(JsonNull, body["url"])
+            assertEquals(JsonObject(emptyMap()), body["headers"])
         }
     }
 

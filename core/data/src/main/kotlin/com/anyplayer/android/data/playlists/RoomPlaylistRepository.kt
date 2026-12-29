@@ -36,10 +36,12 @@ class RoomPlaylistRepository @Inject constructor(
     override val customPlaylists = dao.observeAll().distinctUntilChanged().map { rows -> rows.map { it.toModel() } }
     override fun observePlaylist(id: String) = dao.observe(id).distinctUntilChanged().map { it?.toModel() }
     @OptIn(ExperimentalCoroutinesApi::class)
-    override fun observeTracks(id: String): Flow<List<Track>> = dao.observe(id).map { it?.playlistType }.distinctUntilChanged().flatMapLatest { type ->
+    override fun observeRows(id: String): Flow<List<PlaylistRow>> = dao.observe(id).map { it?.playlistType }.distinctUntilChanged().flatMapLatest { type ->
         when (type) {
-            PlaylistType.STANDARD -> dao.observeTracks(id).distinctUntilChanged().map { rows -> rows.map { it.toTrack() } }
-            PlaylistType.UNION -> observeUnionTracks(id)
+            PlaylistType.STANDARD -> dao.observeTracks(id).distinctUntilChanged().map { rows ->
+                rows.zip(playlistEntries(rows.identities())) { row, entry -> PlaylistRow(row.toTrack(), entry) }
+            }
+            PlaylistType.UNION -> observeUnionTracks(id).map { tracks -> tracks.map(::PlaylistRow) }
             null -> flowOf(emptyList())
         }
     }.flowOn(Dispatchers.Default)
@@ -108,8 +110,6 @@ class RoomPlaylistRepository @Inject constructor(
         val now = Instant.now().toString()
         dao.append(PlaylistTrackEntity(UUID.randomUUID().toString(), playlistId, track.source, track.id, 0, now, track.title, track.artist, track.album, track.durationMs, track.imageUrl, track.url), now)
     }
-    override suspend fun entryAt(playlistId: String, index: Int, song: SongKey): PlaylistEntry? =
-        playlistEntry(dao.tracks(playlistId).identities(), index)?.takeIf { it.song == song.normalized() }
     override fun observeHasEntry(playlistId: String, entry: PlaylistEntry): Flow<Boolean> =
         dao.observeTracks(playlistId).map { findEntry(it.identities(), entry) != null }.distinctUntilChanged().flowOn(Dispatchers.Default)
     override suspend fun removeEntry(playlistId: String, entry: PlaylistEntry): Boolean = locked(playlistId) {

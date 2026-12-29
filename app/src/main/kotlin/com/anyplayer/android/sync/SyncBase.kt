@@ -3,6 +3,7 @@ package com.anyplayer.android.sync
 import android.content.Context
 import androidx.core.content.edit
 import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.core.model.withoutCredentials
 import com.anyplayer.android.data.net.normalizeSyncServerAuthToken
 import com.anyplayer.android.data.net.normalizeSyncServerBaseUrl
 import com.anyplayer.android.data.settings.SyncPreferences
@@ -29,12 +30,13 @@ enum class SyncBase(internal val keyPrefix: String) {
     SETTINGS("settings_"),
 }
 
-data class SyncSignatures(val remote: String, val local: String)
+/** [pairs]: either copy of the agreed playlists had song pairs. */
+data class SyncSignatures(val remote: String, val local: String, val pairs: Boolean = false)
 
 interface SyncBaseStore {
     /** [target] includes the normalized server URL and a one-way hash of its normalized credential. */
     suspend fun get(domain: SyncBase, target: String): SyncSignatures?
-    suspend fun set(domain: SyncBase, target: String, signature: String, localSignature: String = signature)
+    suspend fun set(domain: SyncBase, target: String, signature: String, localSignature: String = signature, pairs: Boolean = false)
     suspend fun version(target: String): Long?
     suspend fun recordVersion(target: String, version: Long)
     suspend fun clear(target: String)
@@ -42,6 +44,12 @@ interface SyncBaseStore {
     /** Whether [restorePairs] has finished for this account. Survives [clear]. */
     suspend fun pairsRestored(target: String): Boolean
     suspend fun markPairsRestored(target: String)
+    /** The user's answer to the last question about playlists, kept until it is carried out or no longer fits. */
+    suspend fun answer(target: String): PlaylistAnswer?
+    suspend fun setAnswer(target: String, answer: PlaylistAnswer?)
+    /** The signature of the playlists last sent, until the server is known to have them. */
+    suspend fun sentPlaylists(target: String): String?
+    suspend fun setSentPlaylists(target: String, signature: String?)
 }
 
 @Singleton
@@ -51,12 +59,13 @@ class SharedPreferencesSyncBaseStore @Inject constructor(@ApplicationContext pri
         if (prefs.getString(domain.keyPrefix + KEY_TARGET, null) != target) return@withContext null
         val remote = prefs.getString(domain.keyPrefix + KEY_SIGNATURE, null) ?: return@withContext null
         val local = prefs.getString(domain.keyPrefix + KEY_LOCAL_SIGNATURE, null) ?: remote
-        SyncSignatures(remote, local)
+        SyncSignatures(remote, local, prefs.getBoolean(domain.keyPrefix + KEY_PAIRS, false))
     }
-    override suspend fun set(domain: SyncBase, target: String, signature: String, localSignature: String) = withContext(Dispatchers.IO) {
+    override suspend fun set(domain: SyncBase, target: String, signature: String, localSignature: String, pairs: Boolean) = withContext(Dispatchers.IO) {
         prefs.edit().putString(domain.keyPrefix + KEY_TARGET, target)
             .putString(domain.keyPrefix + KEY_SIGNATURE, signature)
-            .putString(domain.keyPrefix + KEY_LOCAL_SIGNATURE, localSignature).apply()
+            .putString(domain.keyPrefix + KEY_LOCAL_SIGNATURE, localSignature)
+            .putBoolean(domain.keyPrefix + KEY_PAIRS, pairs).apply()
     }
     override suspend fun version(target: String): Long? = withContext(Dispatchers.IO) {
         prefs.getLong("version_$target", -1).takeIf { it >= 0 }
@@ -65,11 +74,11 @@ class SharedPreferencesSyncBaseStore @Inject constructor(@ApplicationContext pri
         prefs.edit().putLong("version_$target", version).apply()
     }
     override suspend fun clear(target: String) = withContext(Dispatchers.IO) {
-        val editor = prefs.edit().remove("version_$target")
+        val editor = prefs.edit().remove("version_$target").remove("answer_$target").remove("sent_$target")
         SyncBase.entries.forEach { domain ->
             if (prefs.getString(domain.keyPrefix + KEY_TARGET, null) == target) {
                 editor.remove(domain.keyPrefix + KEY_TARGET).remove(domain.keyPrefix + KEY_SIGNATURE)
-                    .remove(domain.keyPrefix + KEY_LOCAL_SIGNATURE)
+                    .remove(domain.keyPrefix + KEY_LOCAL_SIGNATURE).remove(domain.keyPrefix + KEY_PAIRS)
             }
         }
         editor.apply()
@@ -84,12 +93,24 @@ class SharedPreferencesSyncBaseStore @Inject constructor(@ApplicationContext pri
     override suspend fun markPairsRestored(target: String) = withContext(Dispatchers.IO) {
         prefs.edit { putBoolean("pairs_restored_$target", true) }
     }
+    override suspend fun answer(target: String): PlaylistAnswer? = withContext(Dispatchers.IO) {
+        val (choice, local, remote) = prefs.getString("answer_$target", null)?.split(' ')?.takeIf { it.size == 3 } ?: return@withContext null
+        PlaylistChoice.entries.firstOrNull { it.name == choice }?.let { PlaylistAnswer(local, remote, it) }
+    }
+    override suspend fun setAnswer(target: String, answer: PlaylistAnswer?) = withContext(Dispatchers.IO) {
+        prefs.edit { putString("answer_$target", answer?.run { "$choice $local $remote" }) }
+    }
+    override suspend fun sentPlaylists(target: String): String? = withContext(Dispatchers.IO) { prefs.getString("sent_$target", null) }
+    override suspend fun setSentPlaylists(target: String, signature: String?) = withContext(Dispatchers.IO) {
+        prefs.edit { putString("sent_$target", signature) }
+    }
     private companion object {
         // Retain legacy storage so the first snapshot can verify and re-key old agreements.
         const val FILE = "sync_app_state_base"
         const val KEY_TARGET = "target"
         const val KEY_SIGNATURE = "signature"
         const val KEY_LOCAL_SIGNATURE = "local_signature"
+        const val KEY_PAIRS = "pairs"
     }
 }
 
@@ -127,12 +148,13 @@ internal fun appStateSignature(current: Track?, queue: List<Track>, shuffle: Boo
 /**
  * Playlists namespace content, independent of the exporting client's formatting: playlists ordered by id,
  * tracks and union sources by position, song pairs by endpoint, file-local row `id`s and null fields
- * dropped, keys sorted. Empty pairs are omitted. A missing namespace is the empty list.
+ * dropped, keys sorted. Empty pairs are omitted. A missing namespace is the empty list. Credentials in
+ * addresses are left out, as some devices still send them; older versions signed them too ([withCredentials]).
  */
-internal fun playlistsSignature(playlists: JsonElement?): String {
+internal fun playlistsSignature(playlists: JsonElement?, withCredentials: Boolean = false): String {
     fun rows(element: JsonElement?) = JsonArray((element as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
         .sortedBy { it.number("position") }.map { JsonObject(it - "id") })
-    val entries = (playlists as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+    val entries = ((if (withCredentials) playlists else playlists?.withoutCredentials()) as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
         .map { entry ->
             val pairs = (entry["pairs"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
             JsonObject(entry.toMutableMap().apply {

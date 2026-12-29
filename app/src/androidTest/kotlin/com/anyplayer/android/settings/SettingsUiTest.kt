@@ -237,7 +237,7 @@ class SettingsUiTest {
         click("Connect")
         status("Connected. Pushed local data to server.")
         server.namespaces["playlists"] = JsonArray(emptyList())
-        sync.get().pull(false)
+        sync.get().pull()
         status("Sync cancelled: playlist overwrite requires confirmation.")
         assertEquals(listOf("Keep after reset"), playlists.customPlaylists.first().map { it.name })
         click("Force Pull from Server")

@@ -16,6 +16,7 @@ import com.anyplayer.android.core.model.normalizePlaylistId
 import com.anyplayer.android.data.catalog.CatalogRepository
 import com.anyplayer.android.data.playlists.PlaylistEntry
 import com.anyplayer.android.data.playlists.PlaylistRepository
+import com.anyplayer.android.data.playlists.PlaylistRow
 import com.anyplayer.android.playback.PlaybackEngine
 import com.anyplayer.android.ui.components.ComputeDispatcher
 import com.anyplayer.android.ui.components.PlaylistChoice
@@ -100,11 +101,12 @@ class CustomPlaylistViewModel @Inject constructor(
         .map { CustomHeader(it, loaded = true) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, CustomHeader(null, loaded = false))
 
-    private val tracks: StateFlow<List<Track>> = playlists.observeTracks(playlistId)
+    private val rows: StateFlow<List<PlaylistRow>> = playlists.observeRows(playlistId)
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    private val tracks: Flow<List<Track>> = rows.map { list -> list.map { it.track } }
 
     private val tableController = TrackTableController(
-        savedStateHandle, "playlist_custom_track", tracks, viewModelScope, computeDispatcher,
+        savedStateHandle, "playlist_custom_track", rows, viewModelScope, computeDispatcher,
     )
     val filter: StateFlow<String> = tableController.filter
 
@@ -127,7 +129,7 @@ class CustomPlaylistViewModel @Inject constructor(
 
     private val distinct: Flow<Boolean> = header.map { it.playlist?.isDistinct == true }.distinctUntilChanged()
 
-    private val duplicates: Flow<List<DuplicateGroupUi>> = combine(tracks, distinct) { list, d -> list to d }
+    private val duplicates: Flow<List<DuplicateGroupUi>> = combine(rows, distinct) { list, d -> list to d }
         .map { (list, d) -> if (d) DuplicateGroups.build(list) else emptyList() }
         .flowOn(computeDispatcher)
 
@@ -200,9 +202,6 @@ class CustomPlaylistViewModel @Inject constructor(
         _messages.send("Added to ${choice.name}")
     }
 
-    /** STANDARD only: what to remove once the user confirms, since a sync can move it until then. */
-    suspend fun entryAt(originalIndex: Int, song: SongKey): PlaylistEntry? = playlists.entryAt(playlistId, originalIndex, song)
-
     fun hasEntry(entry: PlaylistEntry): Flow<Boolean> = playlists.observeHasEntry(playlistId, entry)
 
     fun remove(entry: PlaylistEntry) = launchCatching("Could not remove track") { playlists.removeEntry(playlistId, entry) }
@@ -251,8 +250,8 @@ class CustomPlaylistViewModel @Inject constructor(
     }
 
     suspend fun clipboardText(): String {
-        val snapshot = tracks.value
-        return withContext(computeDispatcher) { TrackTables.clipboardText(snapshot) }
+        val snapshot = rows.value
+        return withContext(computeDispatcher) { TrackTables.clipboardText(snapshot.map { it.track }) }
     }
 
     private fun launchCatching(fallback: String, block: suspend () -> Unit) {

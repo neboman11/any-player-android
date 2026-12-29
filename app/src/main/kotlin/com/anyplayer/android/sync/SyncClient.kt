@@ -48,11 +48,14 @@ class SyncClient @Inject constructor(private val http: OkHttpClient) {
         }
     }
 
-    internal suspend fun snapshot(preferences: SyncPreferences, since: Long? = null): JsonObject? =
-        get(preferences, "/v1/snapshot" + (since?.let { "?since_version=$it" } ?: ""))
+    /** The whole document, or null when it can't be read. */
+    internal suspend fun snapshot(preferences: SyncPreferences): JsonObject? = safely { get(preferences, "/v1/snapshot") }
+
+    /** The document if it is newer than [since], else null. Throws [IOException] when that can't be read. */
+    internal suspend fun changes(preferences: SyncPreferences, since: Long): JsonObject? = get(preferences, "/v1/snapshot?since_version=$since")
 
     internal suspend fun appState(preferences: SyncPreferences): JsonObject? {
-        val response = get(preferences, "/v1/state/app-state") ?: return null
+        val response = safely { get(preferences, "/v1/state/app-state") } ?: return null
         val data = response["data"] as? JsonObject ?: return null
         return buildJsonObject {
             response["version"]?.let { put("version", it) }
@@ -60,16 +63,16 @@ class SyncClient @Inject constructor(private val http: OkHttpClient) {
         }
     }
 
-    private suspend fun get(preferences: SyncPreferences, path: String): JsonObject? = safely {
+    /** Null for "not modified". */
+    private suspend fun get(preferences: SyncPreferences, path: String): JsonObject? =
         http.newCall(request(preferences, path).get().build()).await().use { response ->
             when {
                 response.code == 304 -> null
                 !response.isSuccessful -> throw IOException("Sync HTTP ${response.code}")
-                else -> AppJson.parseToJsonElement(response.body?.string() ?: "") as? JsonObject
+                else -> (try { AppJson.parseToJsonElement(response.body?.string() ?: "") } catch (_: SerializationException) { null }) as? JsonObject
                     ?: throw IOException("Invalid sync response")
             }
         }
-    }
 
     internal suspend fun push(preferences: SyncPreferences, namespace: String, clientId: String, data: JsonElement): Boolean =
         write(preferences, namespace, clientId, data, merge = false, expectedVersion = null, readVersion = false) is WriteResult.Stored

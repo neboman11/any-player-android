@@ -32,7 +32,8 @@ class ExoBackend @Inject constructor(
     private var byPlayer = false
     private var changing = false
     private var volume = 1f
-    private var repeatOne = false
+    /** The item to loop; other items play once. */
+    private var repeatKey: ItemKey? = null
     private var retries = 0
     private var retryKey: ItemKey? = null
     private var retryJob: Job? = null
@@ -68,6 +69,7 @@ class ExoBackend @Inject constructor(
     private val listener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             if (changing) return
+            applyRepeat()
             syncOverlay()
             val key = mediaItem?.let { key(it.mediaId) } ?: return
             if (retryKey != key) { retryKey = key; retries = 0; retryJob?.cancel() }
@@ -123,7 +125,6 @@ class ExoBackend @Inject constructor(
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             .setHandleAudioBecomingNoisy(true).setWakeMode(C.WAKE_MODE_NETWORK).build().also {
                 it.volume = volume
-                it.repeatMode = if (repeatOne) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
                 it.addListener(listener); player = it
             }
     }
@@ -144,6 +145,7 @@ class ExoBackend @Inject constructor(
                 val end = minOf(startIndex + 2, run.items.size)
                 p.setMediaItems(run.items.subList(startIndex, end).map(::toMediaItem), 0, positionMs)
             }
+            applyRepeat()
             p.playWhenReady = playWhenReady
             p.prepare()
         } finally { changing = false }
@@ -156,11 +158,12 @@ class ExoBackend @Inject constructor(
             this.run = run; updateTimeline(run, currentKey); syncOverlay(); prefetch()
         }
     }
-    override suspend fun moveToCopy(loadId: Long, run: Run, key: ItemKey) = commands.withLock {
+    override suspend fun moveToCopy(loadId: Long, run: Run, from: ItemKey, key: ItemKey) = commands.withLock {
         val p = player
         val current = p?.currentMediaItem
-        if (loadId != this.loadId || p == null || current == null || key !is ItemKey.Song) return@withLock
+        if (loadId != this.loadId || p == null || current == null || key !is ItemKey.Song || key(current.mediaId) != from) return@withLock
         this.run = run
+        if (repeatKey == from) repeatKey = key
         changing = true
         try {
             // Only the id changes, so the player keeps the source it is playing.
@@ -542,13 +545,23 @@ class ExoBackend @Inject constructor(
         syncOverlay()
     }
     override suspend fun pause() = commands.withLock { byPlayer = false; player?.pause(); syncOverlay() }
-    override suspend fun seekTo(ms: Long) = commands.withLock { player?.seekTo(ms); syncOverlay(allowRewind = true) }
+    override suspend fun seekTo(key: ItemKey, ms: Long) = commands.withLock {
+        val p = player ?: return@withLock
+        if (p.currentMediaItem?.let { key(it.mediaId) } != key) return@withLock
+        p.seekTo(ms)
+        syncOverlay(allowRewind = true)
+    }
     override suspend fun setVolume(effectivePercent: Int) = commands.withLock {
         volume = effectivePercent / 100f
         voicePlayer?.volume = volume
         updateVolumeRamp()
     }
-    override suspend fun setRepeatOne(on: Boolean) = commands.withLock { repeatOne = on; player?.repeatMode = if (on) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF; Unit }
+    override suspend fun setRepeatOne(key: ItemKey?) = commands.withLock { repeatKey = key; applyRepeat() }
+    private fun applyRepeat() {
+        val p = player ?: return
+        val loops = repeatKey != null && p.currentMediaItem?.let { key(it.mediaId) } == repeatKey
+        p.repeatMode = if (loops) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+    }
     override suspend fun stop() = commands.withLock {
         retryJob?.cancel(); prefetchJob?.cancel(); prefetchedUid = null
         changing = true
@@ -577,7 +590,7 @@ class ExoBackend @Inject constructor(
     private fun key(id: String): ItemKey? = if (id.startsWith("dj-filler:")) ItemKey.Break(id.removePrefix("dj-filler:")) else id.toLongOrNull()?.let(ItemKey::Song)
     private fun toMediaItem(item: PlanItem): MediaItem = when (item) {
         is PlanItem.Song -> MediaItem.Builder().setMediaId(item.entry.uid.toString()).setUri(item.entry.streamUri())
-            .setCustomCacheKey("${item.entry.track.source}:${item.entry.track.id}")
+            .setCustomCacheKey(item.entry.songCacheKey())
             .setMediaMetadata(MediaMetadata.Builder().setTitle(item.entry.track.title).setArtist(item.entry.track.artist).setAlbumTitle(item.entry.track.album).build()).build()
         is PlanItem.Break -> MediaItem.Builder().setMediaId("dj-filler:${item.breakId}").setUri(item.audioUri).setTag(item)
             .setMediaMetadata(MediaMetadata.Builder().setTitle("AnyPlayer DJ").build()).build()

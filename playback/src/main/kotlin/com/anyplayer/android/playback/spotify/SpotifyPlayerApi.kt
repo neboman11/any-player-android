@@ -60,7 +60,7 @@ class SpotifyCommandException(message: String, cause: Throwable? = null, val htt
  * legacy token messages.
  */
 interface SpotifyPlayerApi {
-    /** Null on 204/empty/non-2xx ("nothing to report"). Throws on token or transport failure. */
+    /** Null on 204/empty: nothing plays on the account. Throws when Spotify gives no answer to that question. */
     suspend fun playbackState(): SpotifyPlaybackSnapshot?
     /** Empty on non-2xx. Throws on token or transport failure. */
     suspend fun devices(): List<SpotifyDevice>
@@ -128,7 +128,10 @@ class OkHttpSpotifyPlayerApi internal constructor(
     }
 
     override suspend fun devices(): List<SpotifyDevice> {
-        val root = getJson("me/player/devices", "devices") ?: return emptyList()
+        val root = try { getJson("me/player/devices", "devices") } catch (e: SpotifyCommandException) {
+            if (e.httpStatus == null) throw e
+            null
+        } ?: return emptyList()
         val devices = root["devices"] as? JsonArray ?: return emptyList()
         return devices.mapNotNull { entry ->
             val obj = entry as? JsonObject ?: return@mapNotNull null
@@ -181,10 +184,13 @@ class OkHttpSpotifyPlayerApi internal constructor(
         authorized(action) { token ->
             Request.Builder().url(url(path, emptyMap())).headers(token).get().build()
         }.use { response ->
-            if (!response.isSuccessful || response.code == 204) return@withContext null
+            if (!response.isSuccessful) throw SpotifyCommandException(
+                SpotifyMessages.commandFailed(action, "HTTP ${response.code}"), httpStatus = response.code)
+            if (response.code == 204) return@withContext null
             val body = response.body?.string().orEmpty()
             if (body.isBlank()) return@withContext null
             runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+                ?: throw SpotifyCommandException(SpotifyMessages.commandFailed(action, "Unexpected answer"))
         }
     }
 

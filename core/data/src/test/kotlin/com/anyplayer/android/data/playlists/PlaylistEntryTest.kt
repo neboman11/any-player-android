@@ -6,6 +6,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaylistEntryTest {
+    private fun playlistEntry(rows: List<Pair<SongKey, Long>>, index: Int) = playlistEntries(rows).getOrNull(index)
     private fun row(id: String, addedAt: Long = 1) = SongKey(SourceType.PLEX, id) to addedAt
 
     @Test fun chosenEntryIsFoundWhereverItMoves() {

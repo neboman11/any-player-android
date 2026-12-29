@@ -2,6 +2,7 @@ package com.anyplayer.android.data.auth
 
 import com.anyplayer.android.core.model.ProviderConnectionProfile
 import com.anyplayer.android.core.model.SourceType
+import com.anyplayer.android.core.model.serverAddress
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
 
@@ -23,6 +24,12 @@ data class StoredConnection(
     val playlistPageSize: Int = DEFAULT_PAGE_SIZE,
     val jellyfinUserId: String? = null,
 ) {
+    /** With the server address [received] from another device or a file, unless it is blank or the one already here. */
+    fun withServer(received: String?): StoredConnection {
+        val address = received?.let(::serverAddress)
+        return if (address.isNullOrBlank() || serverUrl?.let(::serverAddress) == address) this else copy(serverUrl = address)
+    }
+
     companion object {
         const val DEFAULT_PAGE_SIZE = 300
     }

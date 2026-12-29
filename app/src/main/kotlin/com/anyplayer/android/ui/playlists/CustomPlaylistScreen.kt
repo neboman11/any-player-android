@@ -29,7 +29,6 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -59,7 +58,6 @@ import com.anyplayer.android.ui.components.TrackSortColumn
 import com.anyplayer.android.ui.components.TrackTable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 
 private val StandardRowActions = listOf(
     TrackRowAction.PLAY,
@@ -102,7 +100,6 @@ fun CustomPlaylistRoute(viewModel: CustomPlaylistViewModel = hiltViewModel()) {
             onPlayFrom = viewModel::playFrom,
             onAddToQueue = viewModel::addToQueue,
             onAddToPlaylist = viewModel::addToPlaylist,
-            entryAt = viewModel::entryAt,
             hasEntry = viewModel::hasEntry,
             onRemove = viewModel::remove,
             pairChoices = viewModel::pairChoices,
@@ -125,7 +122,6 @@ class CustomPlaylistActions(
     val onPlayFrom: (Int) -> Unit,
     val onAddToQueue: (Track) -> Unit,
     val onAddToPlaylist: (PlaylistChoice, Track) -> Unit,
-    val entryAt: suspend (Int, SongKey) -> PlaylistEntry?,
     val hasEntry: (PlaylistEntry) -> Flow<Boolean>,
     val onRemove: (PlaylistEntry) -> Unit,
     val pairChoices: (SongKey) -> Flow<List<PairChoice>>,
@@ -147,10 +143,7 @@ fun CustomPlaylistScreen(state: CustomDetailUi, filter: String, actions: CustomP
     var pickerTrack by remember { mutableStateOf<Track?>(null) }
     var pairTrack by remember { mutableStateOf<Track?>(null) }
     var pendingRemoval by rememberSaveable(stateSaver = PendingRemovalSaver) { mutableStateOf<PendingRemoval?>(null) }
-    val scope = rememberCoroutineScope()
-    fun askToRemove(row: TrackRowUi, duplicate: Boolean) {
-        scope.launch { pendingRemoval = actions.entryAt(row.originalIndex, row.track.songKey())?.let { PendingRemoval(it, duplicate) } }
-    }
+    fun askToRemove(row: TrackRowUi, duplicate: Boolean) { pendingRemoval = row.entry?.let { PendingRemoval(it, duplicate) } }
     var editingSources by rememberSaveable { mutableStateOf(false) }
 
     TrackTable(

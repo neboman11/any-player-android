@@ -27,12 +27,16 @@ internal class FakePlayerSettings : PlayerSettingsStore {
 }
 internal class FakeSync : SyncEngine {
     override val state = MutableStateFlow(SyncUiState())
-    val pulls = mutableListOf<Boolean>()
+    var pulls = 0
+    val answers = mutableListOf<Boolean>()
     val connects = Channel<Unit>(Channel.UNLIMITED)
     override fun start() = Unit
     override fun connect() { connects.trySend(Unit) }
-    override fun pull(confirmPlaylistOverwrite: Boolean) { pulls += confirmPlaylistOverwrite }
-    override fun resolveConflict(useLocal: Boolean) { state.value = state.value.copy(conflictPending = false) }
+    override fun pull() { pulls++ }
+    override fun resolveConflict(useLocal: Boolean) {
+        answers += useLocal
+        state.value = state.value.copy(conflictPending = false, playlistConfirmationRequired = false)
+    }
     override fun dismissConflict() { state.value = state.value.copy(conflictPending = false, status = "Sync connect cancelled.") }
 }
 internal class FakeEngine : PlaybackEngine {
@@ -68,6 +72,7 @@ internal class FakeTransfer : StateTransfer, ConfigFiles {
     override suspend fun importJson(config: JsonElement, policy: MergePolicy, dryRun: Boolean) = summary
     override suspend fun importMissingPairs(playlists: JsonElement): Unit = error("Not exercised")
     override suspend fun exportPlaylistsJson(): JsonElement = error("Not exercised")
+    override suspend fun exportPlaylistsWithCredentials(): JsonElement = error("Not exercised")
     override suspend fun exportProviderConfigJson(): JsonElement = error("Not exercised")
 }
 internal class FakeDocuments : SettingsDocuments {

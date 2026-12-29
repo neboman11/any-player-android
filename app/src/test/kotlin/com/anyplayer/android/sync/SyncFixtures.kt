@@ -20,6 +20,13 @@ internal val song = Track("one", "One", "Artist", source = SourceType.JELLYFIN)
 internal val secondSong = song.copy(id = "two", title = "Two")
 internal val localPlaylist = CustomPlaylist("local", "Local", createdAt = "2026-01-01T00:00:00Z", updatedAt = "2026-01-01T00:00:00Z", trackCount = 0, playlistType = PlaylistType.STANDARD)
 
+private fun remoteQueue(data: JsonObject, queue: List<Track>, current: Track? = null) = RemoteQueue(JsonObject(data + buildJsonObject {
+    put("queue", AppJson.encodeToJsonElement(queue))
+    current?.let { put("current_track", AppJson.encodeToJsonElement(it)) }
+}))
+internal fun decodeQueueLinks(data: JsonObject, queue: List<Track>): Set<Int>? = remoteQueue(data, queue).links
+internal fun decodeCurrentIndex(data: JsonObject, queue: List<Track>, current: Track?): Int? = remoteQueue(data, queue, current).currentIndex
+
 internal class FakeEngine : PlaybackEngine {
     override val queue = MutableStateFlow(QueueState())
     override val player = MutableStateFlow(PlayerState())
@@ -71,9 +78,17 @@ internal class FakeSyncBase : SyncBaseStore {
     val restoredTargets = MutableStateFlow(emptySet<String>())
     var onMarkPairsRestored: suspend () -> Unit = {}
     override suspend fun get(domain: SyncBase, target: String) = values.value[domain to target]?.let {
-        SyncSignatures(it, localValues[domain to target] ?: it)
+        SyncSignatures(it, localValues[domain to target] ?: it, target in paired)
     }
-    override suspend fun set(domain: SyncBase, target: String, signature: String, localSignature: String) {
+    private val paired = mutableSetOf<String>()
+    val answers = mutableMapOf<String, PlaylistAnswer>()
+    val sent = mutableMapOf<String, String>()
+    override suspend fun answer(target: String) = answers[target]
+    override suspend fun setAnswer(target: String, answer: PlaylistAnswer?) { if (answer == null) answers -= target else answers[target] = answer }
+    override suspend fun sentPlaylists(target: String) = sent[target]
+    override suspend fun setSentPlaylists(target: String, signature: String?) { if (signature == null) sent -= target else sent[target] = signature }
+    override suspend fun set(domain: SyncBase, target: String, signature: String, localSignature: String, pairs: Boolean) {
+        if (domain == SyncBase.PLAYLISTS) { if (pairs) paired += target else paired -= target }
         localValues[domain to target] = localSignature
         values.value += (domain to target) to signature
     }
@@ -82,7 +97,7 @@ internal class FakeSyncBase : SyncBaseStore {
     override suspend fun clear(target: String) {
         values.value = values.value.filterKeys { it.second != target }
         localValues.keys.removeAll { it.second == target }
-        versions.remove(target)
+        versions.remove(target); answers -= target; sent -= target; paired -= target
     }
     override suspend fun legacyTargets() = values.value.keys.map { it.second }.filterNot { '#' in it }.toSet()
     override suspend fun pairsRestored(target: String) = target in restoredTargets.value
@@ -120,7 +135,8 @@ internal class FakeConfig : ConfigFiles {
         try { block(); onCommit() } catch (e: Throwable) { playlists = before; throw e }
     }
     override suspend fun importMissingPairs(playlists: JsonElement) {
-        val remote = playlists.jsonArray.associate { it.jsonObject.getValue("playlist").jsonObject.string("id") to it.jsonObject["pairs"] }
+        val remote = (playlists as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+            .associate { (it["playlist"] as? JsonObject)?.string("id") to it["pairs"] }
         this.playlists = JsonArray(this.playlists.jsonArray.map { it.jsonObject }.map { entry ->
             val incoming = links(remote[entry.getValue("playlist").jsonObject.string("id")])
             val local = links(entry["pairs"])
@@ -140,7 +156,9 @@ internal class FakeConfig : ConfigFiles {
         return summary
     }
     override suspend fun import(input: InputStream, policy: MergePolicy, dryRun: Boolean): ImportSummary = error("unused")
-    override suspend fun exportPlaylistsJson(): JsonElement = playlists
+    /** Like the real one, exports what it has without credentials. */
+    override suspend fun exportPlaylistsJson(): JsonElement = playlists.withoutCredentials()
+    override suspend fun exportPlaylistsWithCredentials(): JsonElement = playlists
     override suspend fun exportProviderConfigJson(): JsonElement = JsonObject(emptyMap())
 
     private fun normalize(data: JsonElement): JsonElement {

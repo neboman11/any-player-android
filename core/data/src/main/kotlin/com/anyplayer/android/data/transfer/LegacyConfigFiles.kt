@@ -36,7 +36,7 @@ class LegacyConfigFiles @Inject constructor(
             val p = entry.playlist
             val type = p.playlistType.toConfigPlaylistTypeOrNull()
             if (type == null) warnings += "Unknown playlist_type '${p.playlistType}' for playlist '${p.id}'; defaulted to 'standard'"
-            CustomPlaylist(p.id, p.name, p.description, p.imageUrl, iso(p.createdAt), iso(p.updatedAt), p.trackCount, type ?: PlaylistType.STANDARD, p.isDistinct)
+            CustomPlaylist(p.id, p.name, p.description, p.imageUrl?.let(::withoutCredentials), iso(p.createdAt), iso(p.updatedAt), p.trackCount, type ?: PlaylistType.STANDARD, p.isDistinct)
         }
         val occurrences = HashMap<String, Int>()
         val tracks = config.customPlaylists.flatMap { it.tracks }.mapNotNull { t ->
@@ -48,7 +48,7 @@ class LegacyConfigFiles @Inject constructor(
                 occurrences[key] = occurrence + 1
                 // First occurrence retains the legacy natural-key id; duplicates need their own stable row id.
                 val id = stableId(if (occurrence == 0) key else "$key:occurrence:$occurrence")
-                PlaylistTrack(id, t.playlistId, source, t.trackId, t.position, iso(t.addedAt), t.title, t.artist, t.album, t.durationMs, t.imageUrl)
+                PlaylistTrack(id, t.playlistId, source, t.trackId, t.position, iso(t.addedAt), t.title, t.artist, t.album, t.durationMs, t.imageUrl?.let(::withoutCredentials))
             }
         }
         val sourceOccurrences = HashMap<String, Int>()
@@ -80,7 +80,7 @@ class LegacyConfigFiles @Inject constructor(
         try {
             for ((source, url) in listOf(SourceType.JELLYFIN to config.providerConfigs.jellyfin?.baseUrl, SourceType.PLEX to config.providerConfigs.plex?.baseUrl)) {
                 if (url.isNullOrBlank()) continue
-                if (!dryRun) connections.update(source) { (it ?: StoredConnection(source)).copy(serverUrl = url) }
+                if (!dryRun) connections.update(source) { (it ?: StoredConnection(source)).withServer(url) }
                 imported++
             }
         } catch (cancelled: CancellationException) { throw cancelled }
@@ -100,7 +100,10 @@ class LegacyConfigFiles @Inject constructor(
         if (links.isNotEmpty()) importer.importMissingLinks(links)
     }
 
-    override suspend fun exportPlaylistsJson(): JsonElement = withContext(Dispatchers.IO) {
+    override suspend fun exportPlaylistsJson(): JsonElement = withContext(Dispatchers.IO) { playlistsJson().withoutCredentials() }
+    override suspend fun exportPlaylistsWithCredentials(): JsonElement = withContext(Dispatchers.IO) { playlistsJson() }
+
+    private suspend fun playlistsJson(): JsonElement {
         val data = importer.snapshot()
         val tracks = data.playlistTracks.groupBy { it.playlistId }
         val sources = data.unionPlaylistSources.groupBy { it.unionPlaylistId }
@@ -115,13 +118,13 @@ class LegacyConfigFiles @Inject constructor(
                     ConfigSongPair(it.first.source.name.lowercase(), it.first.id, it.second.source.name.lowercase(), it.second.id)
                 })
         }
-        syncJson.encodeToJsonElement(entries)
+        return syncJson.encodeToJsonElement(entries)
     }
     override suspend fun exportProviderConfigJson(): JsonElement = withContext(Dispatchers.IO) {
         val stored = connections.awaitLoaded()
         syncJson.encodeToJsonElement(ConfigProviderConfigs(
-            jellyfin = stored[SourceType.JELLYFIN]?.serverUrl?.takeIf { it.isNotBlank() }?.let { ConfigJellyfin(it) },
-            plex = stored[SourceType.PLEX]?.serverUrl?.takeIf { it.isNotBlank() }?.let { ConfigPlex(it) }))
+            jellyfin = stored[SourceType.JELLYFIN]?.serverUrl?.let(::serverAddress)?.takeIf { it.isNotBlank() }?.let { ConfigJellyfin(it) },
+            plex = stored[SourceType.PLEX]?.serverUrl?.let(::serverAddress)?.takeIf { it.isNotBlank() }?.let { ConfigPlex(it) }))
     }
     private fun ConfigSongPair.toSongLinkOrNull(): SongLink? {
         val first = firstSource.toConfigSourceTypeOrNull() ?: return null

@@ -39,6 +39,17 @@ Playlists synced from another device or read from a config file carry no stream 
 Their Jellyfin and Plex songs play once that provider is connected: the app asks the server
 for each song by its id shortly before it plays. A song the server no longer has is skipped.
 
+## What leaves the device
+
+Sync, portable exports and config files hold addresses without tokens or passwords; each device
+uses its own connection to play the songs and show their pictures. A private export also holds
+the tokens of your music servers, encrypted with your passphrase. Portable files exported by
+earlier versions may contain a Plex token: do not share those.
+
+While the AI DJ is on, the app sends the stream addresses of the songs that play, together with their Plex
+token or your Jellyfin sign-in, to your own sync server, which fetches them to find where the
+vocals start. With the AI DJ off, nothing sent to the sync server contains these credentials.
+
 ## Module layout
 
 | Module | Responsibility |

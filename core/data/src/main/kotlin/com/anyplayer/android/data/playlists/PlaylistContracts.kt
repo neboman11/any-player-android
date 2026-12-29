@@ -8,6 +8,7 @@ import com.anyplayer.android.core.model.SongKey
 import com.anyplayer.android.core.model.SongLink
 import com.anyplayer.android.core.model.UnionPlaylistSource
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
 /** Tracks to hand to the playback engine (`setQueue(tracks, startIndex)`). */
 data class PlaybackSelection(val tracks: List<Track>, val startIndex: Int, val links: Set<Int> = emptySet())
@@ -21,8 +22,12 @@ interface PlaylistRepository {
     val customPlaylists: Flow<List<CustomPlaylist>>
 
     fun observePlaylist(id: String): Flow<CustomPlaylist?>
-    /** STANDARD: stored tracks. UNION: cached materialization (empty until materialized). */
-    fun observeTracks(id: String): Flow<List<Track>>
+    /**
+     * STANDARD: stored tracks with their entries, so that an action on a shown row can name exactly that one.
+     * UNION: cached materialization (empty until materialized).
+     */
+    fun observeRows(id: String): Flow<List<PlaylistRow>>
+    fun observeTracks(id: String): Flow<List<Track>> = observeRows(id).map { rows -> rows.map { it.track } }
     fun observeUnionSources(id: String): Flow<List<UnionPlaylistSource>>
     fun observeLinks(id: String): Flow<List<SongLink>>
     suspend fun linkSongs(playlistId: String, first: SongKey, second: SongKey): Boolean
@@ -34,8 +39,6 @@ interface PlaylistRepository {
     suspend fun setDistinct(id: String, distinct: Boolean)
 
     suspend fun addTrack(playlistId: String, track: Track)
-    /** The entry of a STANDARD playlist at [index]; null when another song is there by now. */
-    suspend fun entryAt(playlistId: String, index: Int, song: SongKey): PlaylistEntry?
     /** Whether the playlist still has [entry]. */
     fun observeHasEntry(playlistId: String, entry: PlaylistEntry): Flow<Boolean>
     /** Removes exactly [entry]; false when it is gone. */

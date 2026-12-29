@@ -11,10 +11,13 @@ import kotlinx.serialization.json.*
  */
 internal suspend fun restorePairs(snapshot: JsonObject, target: String, base: SyncBaseStore, config: ConfigFiles) {
     val before = playlistsSignature(config.exportPlaylistsJson())
+    val oldBefore = playlistsSignature(config.exportPlaylistsWithCredentials(), withCredentials = true)
     config.importMissingPairs(snapshot["playlists"] ?: JsonArray(emptyList()))
+    val after = playlistsSignature(config.exportPlaylistsJson())
+    if (after == before) return
     val agreed = base.get(SyncBase.PLAYLISTS, target)
     // With unsynced edits the base stays, so they still count as a local change.
-    if (agreed != null && before == agreed.local) {
-        base.set(SyncBase.PLAYLISTS, target, agreed.remote, playlistsSignature(config.exportPlaylistsJson()))
-    }
+    if (agreed != null && (before == agreed.local || oldBefore == agreed.local)) base.set(SyncBase.PLAYLISTS, target, agreed.remote, after, pairs = true)
+    // The user answered for these playlists; the restored pairs are no edit that asks for a new answer.
+    base.answer(target)?.takeIf { it.local == before }?.let { base.setAnswer(target, it.copy(local = after)) }
 }

@@ -8,7 +8,6 @@ plugins {
 android {
     namespace = "com.anyplayer.android.data"
     compileSdk = 35
-    buildFeatures { buildConfig = true }
 
     defaultConfig {
         minSdk = 26
@@ -45,7 +44,6 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     api(libs.okhttp)
-    implementation(libs.okhttp.logging)
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.okhttp.mockwebserver)

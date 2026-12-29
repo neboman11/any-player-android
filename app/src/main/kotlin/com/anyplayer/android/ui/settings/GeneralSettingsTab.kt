@@ -104,7 +104,7 @@ private fun DataWorkflows(viewModel: GeneralSettingsViewModel, busy: Boolean) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ExportMode.entries.forEach { choice -> FilterChip(mode == choice, { modeName = choice.name }, enabled = !busy, label = { Text(choice.name.lowercase()) }) }
         }
-        Text(if (mode == ExportMode.PORTABLE) "Portable: playlists and server URLs only, no auth tokens. Safe to share." else "Private: includes auth tokens. Encrypt with a passphrase.")
+        Text(if (mode == ExportMode.PORTABLE) "Portable: playlists, queue and server addresses, without tokens or passwords. Files exported by earlier versions may contain a Plex token; do not share those." else "Private: also includes the tokens of your music servers. Encrypted with your passphrase.")
         if (mode == ExportMode.PRIVATE) SettingsField(passphrase, { passphrase = it }, "Passphrase", secret = true)
         Button(onClick = { exportLauncher.launch("any-player-state.json") }, enabled = !busy && (mode == ExportMode.PORTABLE || passphrase.isNotBlank())) { Text("Choose location & Export") }
     } else {

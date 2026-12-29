@@ -3,10 +3,15 @@ package com.anyplayer.android.dj
 import com.anyplayer.android.core.model.AppJson
 import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.core.model.needsLookup
+import com.anyplayer.android.core.model.songKey
 import com.anyplayer.android.data.auth.ConnectionStore
 import com.anyplayer.android.data.net.await
+import com.anyplayer.android.data.providers.StreamLookup
+import com.anyplayer.android.data.settings.PlayerSettingsStore
 import com.anyplayer.android.data.settings.SyncSettingsStore
 import com.anyplayer.android.playback.backend.StreamHeaders
+import java.io.IOException
 import java.net.URI
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
@@ -59,6 +64,8 @@ class IntroRepository internal constructor(
     private val sync: SyncSettingsStore,
     private val connections: ConnectionStore,
     private val streamHeaders: StreamHeaders,
+    private val streams: StreamLookup,
+    private val player: PlayerSettingsStore,
     private val diagnostics: DjDiagnostics,
 ) {
     private val client = http.newBuilder().readTimeout(2, TimeUnit.MINUTES).callTimeout(2, TimeUnit.MINUTES)
@@ -72,15 +79,26 @@ class IntroRepository internal constructor(
         val headers: Map<String, String>,
     )
 
+    /**
+     * This is the only request that gives the sync server credentials of a music server: the server fetches
+     * the audio itself, with the same credentials the app's player uses. It only gets them while the AI DJ is
+     * on; without them it can still answer for songs it has analysed before.
+     */
     suspend fun lookup(track: Track): IntroInfo? = request("lookup") { account ->
-        val url = track.url?.trim()?.let(::parseUri)?.takeIf {
-            it.rawAuthority != null && (it.scheme.equals("http", true) || it.scheme.equals("https", true))
-        }
-        // The server fetches the audio itself, with the same credentials the app's player uses.
+        val url = if (player.awaitLoaded().aiDjEnabled) address(track) else null
         val headers = url?.let { connections.awaitLoaded(); streamHeaders.forUrl(it.toString()) }.orEmpty()
         val body = Json.encodeToString(Lookup(introTrackKey(track), track.title, track.artist, url?.toString(), headers))
         client.newCall(account.request("v1/dj-intros/lookup").post(body.toRequestBody(JSON)).build()).await().use {
             it.decode<IntroInfo>()
+        }
+    }
+
+    /** Songs from other devices have no address that works here, so it comes from this device's own connection. */
+    private suspend fun address(track: Track): URI? {
+        val url = if (!track.needsLookup()) track.url else
+            try { streams.url(track.songKey()) } catch (_: IOException) { null }
+        return url?.trim()?.let(::parseUri)?.takeIf {
+            it.rawAuthority != null && (it.scheme.equals("http", true) || it.scheme.equals("https", true))
         }
     }
 

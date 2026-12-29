@@ -349,6 +349,62 @@ class TransferTest {
         assertEquals(12, java.util.Base64.getDecoder().decode(root.getValue("nonceBase64").jsonPrimitive.content).size)
     }
 
+    private val token = "FAKE-PLEX-TOKEN"
+    private fun leaky(path: String) = "http://me:FAKE-PASSWORD@plex:32400/$path?X-Plex-Token=$token"
+    /** A library whose every address holds credentials, as Plex addresses do on this device. */
+    private fun leakyLibrary(paired: Boolean) = AnyPlayerStateData(
+        customPlaylists = listOf(playlist().copy(imageUrl = leaky("playlists/1/composite/2"), trackCount = 2)),
+        playlistTracks = plexTracks("one", "two").map { it.copy(url = leaky("parts/${it.id}.mp3"), imageUrl = leaky("library/metadata/1/thumb/${it.position}")) },
+        playlistLinks = if (paired) listOf(plexPair("one", "two")) else emptyList())
+    private val leakySong = Track("one", "One", "Artist", source = SourceType.PLEX, url = leaky("parts/one.mp3"), imageUrl = leaky("library/metadata/1/thumb/1"))
+    private val leakyPlayback = PlaybackStatus(PlaybackStateType.PLAYING, false, RepeatMode.OFF, 50, leakySong, 1, 2, listOf(leakySong), listOf(leakySong))
+    private val leakyConnections = mapOf(
+        SourceType.PLEX to StoredConnection(SourceType.PLEX, leaky("base"), username = "me", token = token),
+        SourceType.JELLYFIN to StoredConnection(SourceType.JELLYFIN, "https://me:FAKE-PASSWORD@jf/base?api_key=$token", token = token, refreshToken = token))
+
+    @Test fun noExportContainsACredential() = runTest {
+        for (paired in listOf(true, false)) {
+            val store = MemoryTransferStore(leakyLibrary(paired))
+            val connections = MemoryConnections(leakyConnections)
+            val config = LegacyConfigFiles(PlaylistImporter(store), connections)
+            val portable = ByteArrayOutputStream().also { transferOf(store, connections).export(it, ExportMode.PORTABLE, null, leakyPlayback) }.toString("UTF-8")
+            val private = ByteArrayOutputStream().also { transferOf(store, connections).export(it, ExportMode.PRIVATE, "passphrase", leakyPlayback) }.toString("UTF-8")
+            for (text in listOf(portable, private, config.exportPlaylistsJson().toString(), config.exportProviderConfigJson().toString())) {
+                assertFalse(text.take(200), token in text || "FAKE-PASSWORD" in text)
+            }
+            assertTrue("songs keep their address", "plex:32400/parts/one.mp3" in portable)
+            // Inside the encrypted file only the connections may hold tokens.
+            val file = AppJson.decodeFromString<EncryptedStateFile>(private)
+            val data = AppJson.parseToJsonElement(StateTransferCrypto().decrypt(file, "passphrase")).jsonObject.getValue("data").jsonObject
+            assertFalse(token in JsonObject(data - "connections").toString() || "FAKE-PASSWORD" in data.toString())
+            assertEquals(token, data.getValue("connections").jsonObject.getValue("plex").jsonObject.getValue("token").jsonPrimitive.content)
+        }
+    }
+
+    @Test fun tokensInFilesOfOlderVersionsAreDroppedOnImport() = runTest {
+        val old = signed(leakyLibrary(paired = true).copy(playbackState = leakyPlayback,
+            connections = mapOf(SourceType.PLEX to ExportedConnection(SourceType.PLEX, serverUrl = leaky("base")))))
+        val store = MemoryTransferStore(); val connections = MemoryConnections()
+        transferOf(store, connections).import(old.byteInputStream(), MergePolicy.REPLACE_ALL, null, false)
+        val stored = store.data.copy(connections = emptyMap()).toString()
+        assertFalse(token in stored || "FAKE-PASSWORD" in stored)
+        assertEquals("http://plex:32400/base", connections.connections.value.getValue(SourceType.PLEX).serverUrl)
+        val oldConfig = config(ConfigCustomPlaylist(entry().playlist.copy(imageUrl = leaky("playlists/1/composite/2")),
+            listOf(ConfigTrack(1, "p", "plex", "one", 0, 1700000000, "T", "A", imageUrl = leaky("library/metadata/1/thumb/1")))),
+            providers = ConfigProviderConfigs(plex = ConfigPlex(leaky("base"))))
+        val synced = MemoryTransferStore(); val syncedConnections = MemoryConnections()
+        LegacyConfigFiles(PlaylistImporter(synced), syncedConnections).importJson(oldConfig, MergePolicy.REPLACE_ALL, false)
+        assertFalse(token in synced.data.toString() || "FAKE-PASSWORD" in synced.data.toString())
+        assertEquals("http://plex:32400/base", syncedConnections.connections.value.getValue(SourceType.PLEX).serverUrl)
+    }
+
+    @Test fun aReceivedServerAddressThatIsTheSameKeepsTheLocalOne() = runTest {
+        val connections = MemoryConnections(leakyConnections)
+        val files = LegacyConfigFiles(PlaylistImporter(MemoryTransferStore()), connections)
+        files.importJson(config(providers = ConfigProviderConfigs(plex = ConfigPlex("http://plex:32400/base"))), MergePolicy.MERGE_KEEP_LOCAL, false)
+        assertEquals(leakyConnections, connections.connections.value)
+    }
+
     @Test fun privateStateFileKeepsPairsThereAndBack() = runTest {
         val source = MemoryTransferStore(AnyPlayerStateData(listOf(playlist()), plexTracks("a", "b", "c"),
             playlistLinks = listOf(plexPair("a", "b"), plexPair("b", "c"))))

@@ -10,6 +10,7 @@ import coil.memory.MemoryCache
 import com.anyplayer.android.history.PlayHistory
 import com.anyplayer.android.playback.PlaybackNotifications
 import dagger.hilt.android.HiltAndroidApp
+import com.anyplayer.android.data.providers.PlexArtwork
 import com.anyplayer.android.data.sync.AppStartup
 import javax.inject.Inject
 
@@ -17,6 +18,7 @@ import javax.inject.Inject
 class AnyPlayerApplication : Application(), ImageLoaderFactory {
     @Inject lateinit var startup: AppStartup
     @Inject lateinit var playHistory: PlayHistory
+    @Inject lateinit var artwork: PlexArtwork
     override fun onCreate() {
         super.onCreate()
         createPlaybackNotificationChannel()
@@ -29,6 +31,7 @@ class AnyPlayerApplication : Application(), ImageLoaderFactory {
         // Never raise Coil's budget on low-RAM devices (its default there is 15%).
         val cacheBytes = (minOf(16.0, memoryClassMiB * 0.15) * 1024 * 1024).toInt()
         return ImageLoader.Builder(this)
+            .okHttpClient { artwork.client }
             .memoryCache { MemoryCache.Builder(this).maxSizeBytes(cacheBytes).build() }
             .build()
     }

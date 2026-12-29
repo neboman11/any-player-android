@@ -83,4 +83,15 @@ class AuthRepositoryTest {
             assertFalse(saved.serverUrl!!.endsWith('/'))
         }
     }
+
+    @Test fun aTokenOrPasswordTypedIntoTheServerAddressIsNotKept() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"MediaContainer":{}}"""))
+            val store = FakeConnections()
+            val address = server.url("/").toString().replace("://", "://me:password@")
+            repository(store, server).connectPlex("$address?X-Plex-Token=pasted", "own", 300)
+            assertEquals(server.url("/").toString().trimEnd('/'), store.connections.value.getValue(SourceType.PLEX).serverUrl)
+            assertEquals("/identity?X-Plex-Token=own", server.takeRequest().path)
+        }
+    }
 }

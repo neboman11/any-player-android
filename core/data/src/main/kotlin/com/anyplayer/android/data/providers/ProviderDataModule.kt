@@ -1,6 +1,5 @@
 package com.anyplayer.android.data.providers
 
-import com.anyplayer.android.data.BuildConfig
 import com.anyplayer.android.data.auth.*
 import com.anyplayer.android.data.catalog.CatalogRepository
 import com.anyplayer.android.data.catalog.RoomCatalogRepository
@@ -14,7 +13,6 @@ import dagger.hilt.components.SingletonComponent
 import java.util.concurrent.TimeUnit
 import javax.inject.Singleton
 import okhttp3.OkHttpClient
-import okhttp3.logging.HttpLoggingInterceptor
 
 @Module
 @InstallIn(SingletonComponent::class)
@@ -31,9 +29,9 @@ abstract class ProviderDataModule {
 
     companion object {
         @Provides @Singleton
+        // No request logging: Plex addresses contain the access token.
         fun http(): OkHttpClient = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS).writeTimeout(30, TimeUnit.SECONDS).pingInterval(30, TimeUnit.SECONDS)
-            .apply { if (BuildConfig.DEBUG) addInterceptor(HttpLoggingInterceptor().setLevel(HttpLoggingInterceptor.Level.BASIC)) }
             .build()
     }
 }

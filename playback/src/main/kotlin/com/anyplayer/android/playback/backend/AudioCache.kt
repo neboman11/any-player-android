@@ -41,12 +41,22 @@ class AudioCache @Inject constructor(
                     val headers = streamHeaders.forUrl(spec.uri.toString())
                     if (headers.isEmpty()) spec else spec.withRequestHeaders(spec.httpRequestHeaders + headers)
                 }
-                CacheDataSource.Factory().setCache(cache)
+                CacheDataSource.Factory().setCache(cache).setCacheKeyFactory(::cacheKey)
                     .setUpstreamDataSourceFactory(DefaultDataSource.Factory(context, resolving))
                     .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
                     .also { cachedFactory = it }
             }
         }
+    }
+    /**
+     * Where the bytes of [spec] are kept. Ids of Plex and Jellyfin songs mean something only on one server, so
+     * their key names the server and account; it is made when the stream opens, as those can change until then.
+     */
+    private fun cacheKey(spec: DataSpec): String {
+        val song = spec.key ?: return CacheKeyFactory.DEFAULT.buildCacheKey(spec)
+        val source = listOf(SourceType.PLEX, SourceType.JELLYFIN).firstOrNull { song.startsWith("${it.name}:") } ?: return song
+        val host = if (spec.uri.scheme == LOOKUP_SCHEME) "" else "${spec.uri.host}:${spec.uri.port}"
+        return "$song@$host#${streams.connectionKey(source)}"
     }
     /** Replaces a [streamUri] that stands for a song by its real address. Runs on a loading thread. */
     private fun lookedUp(spec: DataSpec): DataSpec {
@@ -62,7 +72,7 @@ class AudioCache @Inject constructor(
         val factory = factory()
         withContext(Dispatchers.IO) {
             val writer = CacheWriter(factory.createDataSource(), DataSpec.Builder().setUri(url)
-                .setKey("${track.source}:${track.id}").setLength(2L * 1024 * 1024).build(), null, null)
+                .setKey(entry.songCacheKey()).setLength(2L * 1024 * 1024).build(), null, null)
             val cancellation = CoroutineScope(currentCoroutineContext()).launch(start = CoroutineStart.UNDISPATCHED) {
                 try { awaitCancellation() } finally { writer.cancel() }
             }
@@ -78,6 +88,9 @@ private const val LOOKUP_SCHEME = "anyplayer-song"
 internal fun QueueEntry.streamUri(): Uri? =
     if (lookUpStream) Uri.Builder().scheme(LOOKUP_SCHEME).authority(track.source.name).appendPath(track.id).build()
     else track.url?.let(Uri::parse)
+
+/** The part of the cache key that names the song; [AudioCache] adds the server. */
+internal fun QueueEntry.songCacheKey(): String = "${track.source}:${track.id}"
 
 private fun Uri.lookedUpSong(): SongKey? =
     if (scheme == LOOKUP_SCHEME) SongKey(SourceType.valueOf(checkNotNull(authority)), checkNotNull(lastPathSegment)) else null

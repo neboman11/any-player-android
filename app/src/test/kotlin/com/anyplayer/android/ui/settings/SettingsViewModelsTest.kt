@@ -100,16 +100,17 @@ class SettingsViewModelsTest {
         assertTrue(vm.state.value.confirmOverwrite)
         vm.resolveConflict(true); runCurrent()
         assertFalse(vm.state.value.confirmOverwrite)
-        assertEquals("Keep must not issue a destructive pull", listOf(false), sync.pulls)
+        assertEquals("Keep must not issue a destructive pull", 1, sync.pulls)
+        assertEquals(listOf(true), sync.answers)
     }
 
     @Test fun manualPlaylistPullRunsMergeBeforeAskingForConfirmation() = runTest(dispatcher) {
         val sync = FakeSync(); val vm = general(sync = sync)
         runCurrent(); vm.requestPull()
         assertFalse(vm.state.value.confirmOverwrite)
-        assertEquals(listOf(false), sync.pulls)
+        assertEquals(1, sync.pulls)
         vm.cancelPull()
-        assertEquals(listOf(false), sync.pulls)
+        assertEquals(1, sync.pulls)
     }
     @Test fun playlistDialogOnlyFollowsEngineConflictAndContinueForcesOverwrite() = runTest(dispatcher) {
         val sync = FakeSync(); val vm = general(sync = sync)
@@ -120,19 +121,25 @@ class SettingsViewModelsTest {
         assertTrue(vm.state.value.confirmOverwrite)
         vm.cancelPull()
         assertFalse(vm.state.value.confirmOverwrite)
-        assertEquals(listOf(false), sync.pulls)
+        assertEquals(1, sync.pulls)
         sync.state.value = sync.state.value.copy(playlistConfirmationRequired = false)
         runCurrent(); vm.requestPull()
         sync.state.value = sync.state.value.copy(playlistConfirmationRequired = true)
         runCurrent(); vm.confirmPull()
         assertFalse(vm.state.value.confirmOverwrite)
-        assertEquals(listOf(false, false, true), sync.pulls)
+        assertEquals(2, sync.pulls)
+        assertEquals("the answer belongs to the question that was shown", listOf(false), sync.answers)
+        runCurrent()
+        // Playlists changed since: the engine asks again, and so does the dialog.
+        sync.state.value = sync.state.value.copy(playlistConfirmationRequired = true)
+        runCurrent()
+        assertTrue(vm.state.value.confirmOverwrite)
     }
     @Test fun disabledPlaylistDomainPullsWithoutConfirmation() = runTest(dispatcher) {
         val settings = FakeSyncSettings().apply { preferences.value = SyncPreferences(syncPlaylists = false) }
         val sync = FakeSync(); val vm = general(settings, sync)
         runCurrent(); vm.requestPull()
-        assertFalse(vm.state.value.confirmOverwrite); assertEquals(listOf(false), sync.pulls)
+        assertFalse(vm.state.value.confirmOverwrite); assertEquals(1, sync.pulls)
     }
     @Test fun providerConnectUsesLegacyFeedback() = runTest(dispatcher) {
         val auth = FakeAuth(); val catalog = FakeCatalog().apply {

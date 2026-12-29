@@ -1,9 +1,11 @@
 package com.anyplayer.android.sync
 
+import com.anyplayer.android.core.model.AppJson
 import com.anyplayer.android.core.model.QueueState
 import com.anyplayer.android.core.model.SongKey
 import com.anyplayer.android.core.model.Track
 import com.anyplayer.android.core.model.songKey
+import com.anyplayer.android.core.model.withoutCredentials
 import kotlinx.serialization.json.*
 
 /** The `queue_links` list sent next to `queue`: each item's song at `index` is linked to the next entry. */
@@ -28,34 +30,50 @@ internal fun encodeCurrentIndex(queue: QueueState): Int? {
     return queue.order[queue.cursor].takeIf { isRepeated(queue.entries.map { it.track }, current) }
 }
 
-/** The position of [current] in [queue] if the sender named a valid one; without it the first copy counts. */
-internal fun decodeCurrentIndex(data: JsonObject, queue: List<Track>, current: Track?): Int? {
-    if (current == null) return null
-    val index = data["current_queue_index"].wholeNumber() ?: return null
-    return index.takeIf { queue.getOrNull(it)?.let { track -> sameTrack(track, current) } == true && isRepeated(queue, current) }
+/**
+ * The queue in a received app state. Entries this version can't read are left out of [tracks], while the sender's
+ * indices count them. Addresses are cleaned: older versions send them with credentials, which are not for this device.
+ */
+internal class RemoteQueue(private val data: JsonObject) {
+    val current: Track? = decodeTrack(data["current_track"])
+    private val sent: List<Track?> = (data["queue"] as? JsonArray)?.map(::decodeTrack).orEmpty()
+    val tracks: List<Track> = sent.filterNotNull()
+
+    /** The position in [tracks] of the copy of [current] the sender plays, if it named one; without it the first copy counts. */
+    val currentIndex: Int? get() {
+        val index = data["current_queue_index"].wholeNumber() ?: return null
+        val named = sent.getOrNull(index) ?: return null
+        return position(index).takeIf { current != null && sameTrack(named, current) && isRepeated(tracks, current) }
+    }
+
+    /**
+     * Ascending indices into [tracks] that are linked to the next entry; null when the sender does not know links.
+     * Items whose songs do not match the queue are dropped: an older app may have replaced the queue under them.
+     */
+    val links: Set<Int>? get() {
+        val items = data["queue_links"] as? JsonArray ?: return null
+        return items.mapNotNullTo(sortedSetOf<Int>()) { item ->
+            val link = item as? JsonObject ?: return@mapNotNullTo null
+            val index = link["index"].wholeNumber() ?: return@mapNotNullTo null
+            val first = sent.getOrNull(index)?.songKey() ?: return@mapNotNullTo null
+            val second = sent.getOrNull(index + 1)?.songKey() ?: return@mapNotNullTo null
+            position(index).takeIf {
+                link.text("first_source") == first.wireSource && link.text("first_track_id") == first.id &&
+                    link.text("second_source") == second.wireSource && link.text("second_track_id") == second.id
+            }
+        }
+    }
+
+    private fun position(sentIndex: Int) = if (sent.size == tracks.size) sentIndex else sent.subList(0, sentIndex).count { it != null }
 }
+
+private fun decodeTrack(element: JsonElement?): Track? = try {
+    element?.let { AppJson.decodeFromJsonElement(Track.serializer(), it) }?.withoutCredentials()
+} catch (_: Exception) { null }
 
 private fun isRepeated(queue: List<Track>, track: Track): Boolean {
     val first = queue.indexOfFirst { sameTrack(it, track) }
     return first >= 0 && (first + 1 until queue.size).any { sameTrack(queue[it], track) }
-}
-
-/**
- * Ascending indices into [queue] that are linked to the next entry; null when the sender does not know links.
- * Items whose songs do not match [queue] are dropped: an older app may have replaced the queue under them.
- */
-internal fun decodeQueueLinks(data: JsonObject, queue: List<Track>): Set<Int>? {
-    val items = data["queue_links"] as? JsonArray ?: return null
-    return items.mapNotNullTo(sortedSetOf<Int>()) { item ->
-        val link = item as? JsonObject ?: return@mapNotNullTo null
-        val index = link["index"].wholeNumber() ?: return@mapNotNullTo null
-        val first = queue.getOrNull(index)?.songKey() ?: return@mapNotNullTo null
-        val second = queue.getOrNull(index + 1)?.songKey() ?: return@mapNotNullTo null
-        index.takeIf {
-            link.text("first_source") == first.wireSource && link.text("first_track_id") == first.id &&
-                link.text("second_source") == second.wireSource && link.text("second_track_id") == second.id
-        }
-    }
 }
 
 private val SongKey.wireSource get() = source.name.lowercase()

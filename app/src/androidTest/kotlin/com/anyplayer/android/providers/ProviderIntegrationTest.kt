@@ -194,6 +194,53 @@ class ProviderIntegrationTest {
         player.pause()
     }
 
+    @Test fun songsAndArtworkOfAnotherDevicePlayAndShowWithThisDevicesToken() = runBlocking {
+        auth.get().connectPlex(plex.url, plex.token, 300)
+        val picture = "/library/metadata/1/thumb/2"
+        server.route("GET", "/plex$picture") { okhttp3.mockwebserver.MockResponse().setResponseCode(if (it.query("X-Plex-Token") == plex.token) 200 else 401) }
+        val art = foreign ?: TestServer().also { foreign = it }
+        app = ActivityScenario.launch(MainActivity::class.java)
+        // As synced by a device that reaches the same Plex server under another address, without its token.
+        val synced = Track("px-1", "Synced song", "Artist", durationMs = 60_000, source = SourceType.PLEX,
+            url = art.url("/library/parts/px-1/file.wav"), imageUrl = art.url(picture))
+        val local = synced.copy(id = "px-2", title = "Local song", url = "${plex.url}/library/parts/px-2/file.wav?X-Plex-Token=${plex.token}",
+            imageUrl = "${plex.url}/library/metadata/2/thumb/2?X-Plex-Token=${plex.token}")
+        val player = engine.get()
+        player.awaitRestored()
+        player.setQueue(listOf(synced, local))
+        awaitPlaying("px-1")
+        awaitUntil(message = "artwork signed in") { server.requestsTo("/plex$picture").any { it.query("X-Plex-Token") == plex.token } }
+        assertTrue("nothing is asked of the other address", art.log.isEmpty())
+        assertTrue(server.requestsTo("/plex/library/parts/px-1/").all { it.query("X-Plex-Token") == plex.token })
+        // Other apps read the session's items.
+        val controller = Device.connectController()
+        awaitUntil { onMain { controller.mediaItemCount } == 2 }
+        val shown = onMain { (0..1).map { controller.getMediaItemAt(it).mediaMetadata.artworkUri.toString() } }
+        onMain { controller.release() }
+        assertTrue("$shown", shown.none { plex.token in it } && shown[1].endsWith("/library/metadata/2/thumb/2"))
+        player.pause()
+    }
+
+    @Test fun anotherServerNeverPlaysTheKeptBytesOfTheFirst() = runBlocking {
+        val other = TestServer().also { foreign = it }
+        val second = FakePlex(other)
+        auth.get().connectPlex(plex.url, plex.token, 300)
+        app = ActivityScenario.launch(MainActivity::class.java)
+        val song = Track("px-1", "Song", "Artist", durationMs = 60_000, source = SourceType.PLEX)
+        val player = engine.get()
+        player.awaitRestored()
+        player.setQueue(listOf(song))
+        awaitPlaying("px-1")
+        val path = "/plex/library/parts/px-1/file.wav"
+        awaitUntil { server.log.any { it.path == path } }
+        player.pause()
+        auth.get().connectPlex(second.url, second.token, 300)
+        player.setQueue(listOf(song))
+        awaitPlaying("px-1")
+        assertTrue("the same id is another song there", other.log.any { it.path == path })
+        player.pause()
+    }
+
     @Test fun disconnectPlexBlocksCurrentPlaybackButNextStillWorks() = runBlocking { disconnectGate(SourceType.PLEX) }
 
     @Test fun searchAllAndProviderChipsFilterTracksAndPlaylists() = runBlocking {

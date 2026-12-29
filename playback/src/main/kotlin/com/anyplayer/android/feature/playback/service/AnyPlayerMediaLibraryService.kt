@@ -9,8 +9,12 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.media3.common.*
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSourceBitmapLoader
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.session.*
 import com.anyplayer.android.core.model.*
+import com.anyplayer.android.data.providers.PlexArtwork
 import com.anyplayer.android.playback.PlaybackEngine
 import com.anyplayer.android.playback.PlaybackNotifications
 import com.anyplayer.android.playback.R
@@ -31,6 +35,7 @@ import kotlinx.coroutines.*
 @AndroidEntryPoint
 class AnyPlayerMediaLibraryService : MediaLibraryService() {
     @Inject lateinit var engine: PlaybackEngine
+    @Inject lateinit var artwork: PlexArtwork
     private var session: MediaLibrarySession? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val projection = HashSet<MediaSession.ControllerInfo>()
@@ -59,6 +64,8 @@ class AnyPlayerMediaLibraryService : MediaLibraryService() {
             }
         })
         val builder = MediaLibrarySession.Builder(this, SessionPlayer(engine), LibraryCallback())
+            .setBitmapLoader(CacheBitmapLoader(DataSourceBitmapLoader(DataSourceBitmapLoader.DEFAULT_EXECUTOR_SERVICE.get(),
+                DefaultDataSource.Factory(this, OkHttpDataSource.Factory(artwork.client)))))
         packageManager.getLaunchIntentForPackage(packageName)?.let { launch ->
             builder.setSessionActivity(PendingIntent.getActivity(this, 0, launch, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
         }

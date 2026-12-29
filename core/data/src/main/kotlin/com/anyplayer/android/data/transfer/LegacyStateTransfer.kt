@@ -36,7 +36,7 @@ class LegacyStateTransfer @Inject constructor(
                 StateSongPair(id, link.first.source.name.lowercase(), link.first.id, link.second.source.name.lowercase(), link.second.id)
             }
         val data = snapshot.copy(connections = stored.mapValues { (_, connection) -> connection.toExport(mode) },
-            playbackState = playback, playlistLinks = emptyList())
+            playbackState = playback, playlistLinks = emptyList()).withoutCredentials()
         val seed = AnyPlayerStateEnvelope(createdAt = Instant.now().toString(), sourceApp = SourceAppInfo("android", appVersionName), data = data, integrity = Integrity(""))
         val envelope = seed.copy(integrity = integrityOf(seed, pairs))
         val plain = encodeEnvelope(envelope, pairs)
@@ -49,7 +49,7 @@ class LegacyStateTransfer @Inject constructor(
         val raw = input.reader(Charsets.UTF_8).use { it.readText() }
         val warnings = mutableListOf<String>()
         val envelope = decodeAndVerify(raw, passphrase, warnings)
-        val summary = importer.import(envelope.data, policy, dryRun, "import")
+        val summary = importer.import(envelope.data.withoutCredentials(), policy, dryRun, "import")
         var imported = 0
         for (connection in envelope.data.connections.values) {
             val token = if (passphrase != null) connection.token ?: connection.apiKey else null
@@ -58,8 +58,7 @@ class LegacyStateTransfer @Inject constructor(
             if (connection.serverUrl.isNullOrBlank() && acceptedToken == null && connection.spotifyConnected != true) continue
             if (!dryRun) connections.update(connection.source) { existing ->
                 val local = existing ?: StoredConnection(connection.source)
-                local.copy(
-                    serverUrl = connection.serverUrl?.takeIf { it.isNotBlank() } ?: local.serverUrl,
+                local.withServer(connection.serverUrl).copy(
                     username = connection.username ?: local.username,
                     token = acceptedToken ?: local.token,
                     spotifyPremium = connection.spotifyPremium ?: local.spotifyPremium,
@@ -129,9 +128,13 @@ class LegacyStateTransfer @Inject constructor(
     )
 
     private fun StoredConnection.toExport(mode: ExportMode) = ExportedConnection(
-        source, serverUrl, username,
+        source, serverUrl?.let(::serverAddress), username,
         token = token.takeIf { mode == ExportMode.PRIVATE && source != SourceType.SPOTIFY },
         apiKey = token.takeIf { mode == ExportMode.PRIVATE && source == SourceType.JELLYFIN },
         spotifyConnected = source == SourceType.SPOTIFY, spotifyPremium = spotifyPremium,
     )
 }
+
+/** The addresses of playlists and songs, of files written by older versions, or for a file that is to leave the device. */
+private fun AnyPlayerStateData.withoutCredentials() = copy(customPlaylists = customPlaylists.map { it.withoutCredentials() },
+    playlistTracks = playlistTracks.map { it.withoutCredentials() }, playbackState = playbackState?.withoutCredentials())

@@ -2,6 +2,7 @@ package com.anyplayer.android.ui.components
 
 import androidx.lifecycle.SavedStateHandle
 import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.data.playlists.PlaylistRow
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -20,7 +21,7 @@ import kotlinx.coroutines.flow.stateIn
 class TrackTableController(
     private val savedStateHandle: SavedStateHandle,
     private val keyPrefix: String,
-    tracks: Flow<List<Track>>,
+    tracks: Flow<List<PlaylistRow>>,
     scope: CoroutineScope,
     computeDispatcher: CoroutineDispatcher,
 ) {
@@ -43,7 +44,7 @@ class TrackTableController(
 
     /** Rows are built once per track list and sorted once per sort; a filter keystroke only selects. */
     val table: StateFlow<TrackTableUi> = combine(
-        tracks.map { list -> Built(list, list.mapIndexed(TrackTables::rowFor)) },
+        tracks.map { list -> Built(list.map { it.track }, list.mapIndexed { i, row -> TrackTables.rowFor(i, row.track, row.entry) }) },
         sort.distinctUntilChanged(),
     ) { built, s -> Sorted(built, s, TrackTables.sortedOrder(built.tracks, s)) }
         .combine(filter) { sorted, f ->

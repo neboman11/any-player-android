@@ -87,6 +87,20 @@ class ProviderStreamLookupTest {
         connections.update(SourceType.PLEX) { it!!.copy(serverUrl = "http://other") }
         assertEquals("http://other/1?token=new", lookup.url(key("1")))
     }
+    @Test fun answersOfAReplacedConnectionSayNothing() = runTest {
+        plex.library -= "1"
+        plex.gate = CompletableDeferred()
+        val ahead = async { lookup.prepare(listOf(key("1"))) }
+        runCurrent()
+        val before = lookup.connectionKey(SourceType.PLEX)
+        connections.update(SourceType.PLEX) { it!!.copy(token = "new") }
+        plex.gate!!.complete(Unit)
+        assertEquals(emptySet<SongKey>(), ahead.await())
+        assertNotEquals("bytes and addresses are kept per account", before, lookup.connectionKey(SourceType.PLEX))
+        assertFalse("new" in lookup.connectionKey(SourceType.PLEX))
+        plex.gate = null
+        assertEquals("the new connection is asked itself", setOf(key("1")), lookup.prepare(listOf(key("1"))))
+    }
     @Test fun idsThatCouldChangeTheRequestAreNotSent() = runTest {
         val odd = listOf("../playlists", "1/2", "1,2", "a?b", "", "%2e")
         assertEquals(odd.map(::key).toSet(), lookup.prepare(odd.map(::key)))

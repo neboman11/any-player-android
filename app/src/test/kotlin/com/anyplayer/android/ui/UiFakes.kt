@@ -62,7 +62,9 @@ internal class UiPlaylists : PlaylistRepository {
     val removals = mutableListOf<Int>()
     var replacementSources: List<Pair<SourceType, String>>? = null
     override fun observePlaylist(id: String) = customPlaylists.map { list -> list.firstOrNull { it.id == id } }
-    override fun observeTracks(id: String) = tracks
+    override fun observeRows(id: String) = tracks.map { list ->
+        list.mapIndexed { i, track -> PlaylistRow(track, PlaylistEntry(track.songKey(), i.toLong(), 0, 1)) }
+    }
     override fun observeUnionSources(id: String) = sources
     val links = MutableStateFlow<List<SongLink>>(emptyList())
     val linkCalls = mutableListOf<Triple<String, SongKey, SongKey>>()
@@ -89,8 +91,6 @@ internal class UiPlaylists : PlaylistRepository {
     override suspend fun delete(id: String) { customPlaylists.value = customPlaylists.value.filterNot { it.id == id } }
     override suspend fun setDistinct(id: String, distinct: Boolean) { customPlaylists.value = customPlaylists.value.map { if (it.id == id) it.copy(isDistinct = distinct) else it } }
     override suspend fun addTrack(playlistId: String, track: Track) { additions += playlistId to track }
-    override suspend fun entryAt(playlistId: String, index: Int, song: SongKey) =
-        if (tracks.value.getOrNull(index)?.songKey() == song) PlaylistEntry(song, index.toLong(), 0, 1) else null
     override fun observeHasEntry(playlistId: String, entry: PlaylistEntry) = tracks.map { list -> list.any { it.songKey() == entry.song } }
     override suspend fun removeEntry(playlistId: String, entry: PlaylistEntry): Boolean { removals += entry.addedAt.toInt(); return true }
     override suspend fun reorderTracks(playlistId: String, orderedTrackIds: List<String>) = Unit

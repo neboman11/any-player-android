@@ -16,6 +16,7 @@ import com.anyplayer.android.data.transfer.MergePolicy
 import com.anyplayer.android.data.transfer.ImportSummary
 import com.anyplayer.android.playback.ChangeOrigin
 import com.anyplayer.android.playback.PlaybackEngine
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
@@ -96,8 +97,18 @@ class DefaultSyncEngine internal constructor(
     /** The newest version whose copy of each namespace was applied; a read for one can already hold changes of others. */
     private val seenVersions = HashMap<String, Long>()
     private var versionTarget: Pair<String, String>? = null
-    private var conflictPreferences: SyncPreferences? = null
-    private var playlistConfirmationPreferences: SyncPreferences? = null
+    /** The open question about all selected domains, from Connect or about the settings. */
+    @Volatile private var conflict: Conflict? = null
+    /** Its answer, until every domain followed it. Nothing is sent or applied automatically before that. */
+    @Volatile private var choice: Choice? = null
+    private val choiceRetry = Retry { carryOut(it) }
+    /** The open question about playlists alone. */
+    @Volatile private var question: Question? = null
+    /** The account whose playlists answer is still to be carried out; works without a confirmed connection, too. */
+    @Volatile private var answering: SyncPreferences? = null
+    /** Updates whose namespace could not be read yet, by namespace. */
+    private val missedUpdates = HashMap<String, SyncUpdate>()
+    private val missedRetry = Retry(::readMissedUpdates)
     @Volatile private var confirmedPreferences: SyncPreferences? = null
     @Volatile private var pendingStartup: SyncPreferences? = null
     private var legacyBasesChecked = false
@@ -115,7 +126,7 @@ class DefaultSyncEngine internal constructor(
             settings.awaitLoaded()
             action(startup = true) {
                 pendingStartup = it
-                pullNow(it, confirm = false, startup = true)
+                pullNow(it, startup = true)
             }
             beginRealtime()
         }
@@ -127,6 +138,7 @@ class DefaultSyncEngine internal constructor(
         val previous = confirmedPreferences
         pendingStartup = null
         confirmedPreferences = null
+        forgetConflict()
         // Even a failed explicit Connect ends continuity with the previous server.
         invalidateTransport()
         observeLocalChanges()
@@ -142,14 +154,14 @@ class DefaultSyncEngine internal constructor(
                     status("Sync server unavailable.")
                 } else {
                     confirmedPreferences = preferences
-                    if (hasServerData(snapshot, preferences)) {
-                        conflictPreferences = preferences
-                        mutableState.update { it.copy(conflictPending = true, status = "Server already has synced data - choose which side to keep.") }
-                    } else {
-                        conflictPreferences = null
-                        mutableState.update { it.copy(conflictPending = false) }
-                        status(if (pushLocal(preferences, snapshot)) "Connected. Pushed local data to server." else "Connected, but some local data failed to push.")
-                    }
+                    val asked = preferences.takeIf { it.syncPlaylists }?.let { compare(snapshot, it) }
+                    val open = if (asked == null || asked.local != asked.remote || (snapshot["playlists"] as? JsonArray).isNullOrEmpty()) preferences
+                        else preferences.copy(syncPlaylists = false).also {
+                            restorePairsOnce(snapshot, asked.target)
+                            playlistPush.record(asked.target, snapshot.playlists(), config.exportPlaylistsJson())
+                        }
+                    if (hasServerData(snapshot, open)) ask(Conflict(preferences, asked))
+                    else status(if (pushLocal(open, snapshot, toEmptyServer = true)) "Connected. Pushed local data to server." else "Connected, but some local data failed to push.")
                 }
             }
             operation.withLock {
@@ -167,47 +179,130 @@ class DefaultSyncEngine internal constructor(
         }
     }
 
-    override fun pull(confirmPlaylistOverwrite: Boolean) {
+    override fun pull() {
         observeLocalChanges()
+        // The user turns to the server again, so an answer still waiting for it is out of date.
+        choice = null
         mutableState.update { it.copy(playlistConfirmationRequired = false) }
-        scope.launch { engine.awaitRestored(); action { pullNow(it, confirmPlaylistOverwrite, startup = false) } }
+        scope.launch { engine.awaitRestored(); action { pullNow(it, startup = false) } }
     }
 
+    private class Question(val target: String, val local: String, val remote: String, val preferences: SyncPreferences)
+    /** [playlists]: the copies the question was asked about, when playlists are synced. */
+    private class Conflict(val preferences: SyncPreferences, val playlists: Question?)
+    private class Choice(val preferences: SyncPreferences, val useLocal: Boolean)
+
+    private suspend fun compare(snapshot: JsonObject, preferences: SyncPreferences) = Question(syncBaseTarget(preferences),
+        playlistsSignature(config.exportPlaylistsJson()), playlistsSignature(snapshot.playlists()), preferences)
+
+    private fun ask(asked: Conflict) {
+        conflict = asked
+        mutableState.update { it.copy(conflictPending = true, status = "Server already has synced data - choose which side to keep.") }
+    }
+
+    /** Whether the user has to decide first, or has decided and the server does not know yet. */
+    private fun undecided() = state.value.conflictPending || choice != null
+
+    /**
+     * The answer belongs to the exact playlists that were compared for the question. It is kept, over a restart
+     * too, until the server has confirmed the result; if either copy changed meanwhile, it is decided again.
+     */
     override fun resolveConflict(useLocal: Boolean) {
+        val all = conflict?.takeIf { state.value.conflictPending }
+        val playlists = if (all != null) all.playlists else question
+        val preferences = all?.preferences ?: playlists?.preferences ?: return
+        val made = Choice(preferences, useLocal)
+        if (all != null) choice = made
+        conflict = null
+        question = null
+        mutableState.update { it.copy(conflictPending = false, playlistConfirmationRequired = false) }
         scope.launch {
-            val playlistOnly = !state.value.conflictPending && playlistPush.awaitingConfirmation
-            val selected = (if (playlistOnly) playlistConfirmationPreferences else conflictPreferences) ?: return@launch
-            action { preferences ->
-                if (target(selected) != target(preferences)) {
-                    dismissConflict()
+            action { current ->
+                if (target(preferences) != target(current)) {
+                    cancelConnect()
                     return@action
                 }
-                if (playlistOnly) {
-                    if (useLocal) status(if (playlistPush.push(preferences, overwrite = true)) "Pushed local data to server." else "Some local data failed to push to server.")
-                    else pullNow(preferences, confirm = true, startup = false)
-                    return@action
-                }
-                conflictPreferences = null
-                mutableState.update { it.copy(conflictPending = false) }
-                if (useLocal) status(if (pushLocal(preferences)) "Pushed local data to server." else "Some local data failed to push to server.")
-                else pullNow(preferences, confirm = true, startup = false)
+                playlists?.let { base.setAnswer(it.target, PlaylistAnswer(it.local, it.remote, if (useLocal) PlaylistChoice.LOCAL else PlaylistChoice.SERVER)) }
+                if (all == null) {
+                    answering = preferences
+                    playlistPush.carryOutAnswer(current, useLocal)
+                } else if (choice === made) carryOut(current)
             }
         }
     }
 
-    /** Cancel undoes Connect: no automatic push or remote apply until the next Connect or app start. */
-    override fun dismissConflict() {
-        if (!state.value.conflictPending && playlistPush.awaitingConfirmation) {
-            mutableState.update { it.copy(playlistConfirmationRequired = false, status = "Playlist sync paused: confirm in Settings") }
+    /** Applies [choice] to every selected domain, now and again until that worked. Requires [operation]. */
+    private suspend fun carryOut(preferences: SyncPreferences) {
+        val made = choice ?: return choiceRetry.stop()
+        if (target(preferences) != target(made.preferences)) { choice = null; return }
+        val snapshot = client.snapshot(preferences)
+        if (snapshot == null) {
+            status(CHOICE_WAITS)
+            choiceRetry.schedule(preferences)
             return
         }
+        // Lets the uploads below pass; no other can run meanwhile.
+        choice = null
+        var done = false
+        try {
+            if (made.useLocal) {
+                done = pushLocal(preferences, snapshot)
+                if (!state.value.playlistSyncPaused) status(if (done) "Pushed local data to server." else "Some local data failed to push to server.")
+            } else {
+                if (applySnapshot(snapshot, preferences)) status("Sync pull complete.")
+                done = true
+            }
+        } finally {
+            if (done) choiceRetry.stop() else { choice = made; choiceRetry.schedule(preferences) }
+        }
+    }
+
+    override fun dismissConflict() {
+        val asked = if (state.value.conflictPending) conflict?.playlists else question
+        // Not asked again about these copies, neither now nor after a restart.
+        asked?.let { scope.launch { operation.withLock { base.setAnswer(it.target, PlaylistAnswer(it.local, it.remote, PlaylistChoice.DISMISSED)) } } }
+        question = null
+        if (!state.value.conflictPending && playlistPush.held) {
+            mutableState.update { it.copy(playlistConfirmationRequired = false, status = "Playlist sync paused: confirm in Settings") }
+        } else cancelConnect()
+    }
+
+    /** Cancel undoes Connect: no automatic push or remote apply until the next Connect or app start. */
+    private fun cancelConnect() {
         synchronized(realtimeLock) {
             pendingStartup = null
             confirmedPreferences = null
             realtimeJob?.cancel()
         }
-        conflictPreferences = null
+        forgetConflict()
         mutableState.update { it.copy(conflictPending = false, status = "Sync connect cancelled.") }
+    }
+
+    private fun forgetConflict() {
+        conflict = null
+        choice = null
+        answering = null
+    }
+
+    /** Runs [block] again, later each time, until [stop]. */
+    private inner class Retry(private val block: suspend (SyncPreferences) -> Unit) {
+        private var job: Job? = null
+        private var wait = MIN_PUSH_INTERVAL_MS
+        /** Requires [operation], as does [stop]. */
+        fun schedule(preferences: SyncPreferences) {
+            job?.cancel()
+            val backoff = wait
+            wait = (wait * 2).coerceAtMost(60_000)
+            job = scope.launch {
+                delay(backoff)
+                operation.withLock {
+                    // Rescheduling from here on must not cancel this attempt.
+                    job = null
+                    block(preferences)
+                }
+            }
+        }
+        fun stop() { job?.cancel(); job = null; wait = MIN_PUSH_INTERVAL_MS }
     }
 
     private suspend fun action(startup: Boolean = false, selected: SyncPreferences? = null, block: suspend (SyncPreferences) -> Unit) = operation.withLock {
@@ -236,7 +331,7 @@ class DefaultSyncEngine internal constructor(
     }
     private fun status(value: String) { mutableState.update { it.copy(status = value) } }
 
-    private suspend fun pullNow(preferences: SyncPreferences, confirm: Boolean, startup: Boolean) {
+    private suspend fun pullNow(preferences: SyncPreferences, startup: Boolean) {
         val beforeQueue = engine.queue.value
         val beforeRevision = revisions.get()
         val snapshot = client.snapshot(preferences)
@@ -252,8 +347,8 @@ class DefaultSyncEngine internal constructor(
         val unchanged = beforeRevision == revisions.get() &&
             beforeQueue.contentVersion == afterQueue.contentVersion &&
             beforeQueue.current?.uid == afterQueue.current?.uid && beforeQueue.shuffle == afterQueue.shuffle
-        val applied = applySnapshot(snapshot, preferences, confirm, preserveEmpty = startup, applyPlayback = !startup || unchanged,
-            merge = startup, startup = startup)
+        val applied = applySnapshot(snapshot, preferences, if (startup) PlaylistTrigger.START else PlaylistTrigger.PULL,
+            preserveEmpty = startup, applyPlayback = !startup || unchanged, merge = startup, startup = startup)
         if (applied) status(if (!preferences.anyDomain()) "Sync completed with no selected domains." else "Sync pull complete.")
     }
 
@@ -294,25 +389,29 @@ class DefaultSyncEngine internal constructor(
 
     /** All playback commands execute together on Main, preserving the legacy ordering. False when nothing was applied. */
     internal suspend fun applyAppState(data: JsonObject, preserveEmpty: Boolean = false): Boolean = withContext(Dispatchers.IO) {
-        val current = decodeTrack(data["current_track"])
-        val remoteQueue = (data["queue"] as? JsonArray)?.mapNotNull(::decodeTrack).orEmpty()
+        val remote = RemoteQueue(data)
+        val current = remote.current
+        val remoteQueue = remote.tracks
         if (preserveEmpty && current == null && remoteQueue.isEmpty()) return@withContext false
         suppressUntil = now() + ECHO_WINDOW_MS
         val prepend = current != null && remoteQueue.none { sameTrack(it, current) }
         val tracks = if (prepend) listOf(current) + remoteQueue else remoteQueue
-        val remoteIndex = decodeCurrentIndex(data, remoteQueue, current)
-        val remoteLinks = decodeQueueLinks(data, remoteQueue)?.let { links -> if (prepend) links.mapTo(LinkedHashSet()) { it + 1 } else links }
+        val remoteIndex = remote.currentIndex
+        val remoteLinks = remote.links?.let { links -> if (prepend) links.mapTo(LinkedHashSet()) { it + 1 } else links }
         withContext(applyDispatcher) {
             data.number("volume")?.let { engine.setVolume(it.toInt(), ChangeOrigin.SYNC) }
             data.boolean("shuffle")?.takeIf { it != engine.queue.value.shuffle }?.let { engine.setShuffle(it, ChangeOrigin.SYNC) }
             engine.setRepeat(remoteRepeat(data), ChangeOrigin.SYNC)
             val local = engine.queue.value
             if (current != null) {
-                val localTracks = local.entries.map { it.track }
+                // Only other songs make another queue. Details and addresses can differ between devices, and loading
+                // the queue again for them would interrupt the song.
+                val sameSongs = tracks.map { it.songKey() } == local.entries.map { it.track.songKey() }
                 // A sender that does not know links must not remove them from the same songs.
-                val links = remoteLinks ?: if (tracks.map { it.songKey() } == localTracks.map { it.songKey() }) local.links else emptySet()
-                if (tracks != localTracks || local.current?.track != current || links != local.links) {
-                    engine.setQueue(tracks, remoteIndex ?: tracks.indexOfFirst { sameTrack(it, current) }.coerceAtLeast(0), autoPlay = false,
+                val links = remoteLinks ?: if (sameSongs) local.links else emptySet()
+                if (!sameSongs || local.current?.track?.songKey() != current.songKey() || links != local.links) {
+                    val known = local.entries.asReversed().associate { it.track.songKey() to it.track }
+                    engine.setQueue(tracks.map { it.keepingAddressesOf(known[it.songKey()]) }, remoteIndex ?: tracks.indexOfFirst { sameTrack(it, current) }.coerceAtLeast(0), autoPlay = false,
                         origin = ChangeOrigin.SYNC, links = links)
                 } else if (remoteIndex != null && remoteIndex != local.order[local.cursor]) {
                     engine.moveToCopy(local.entries[remoteIndex].uid, ChangeOrigin.SYNC)
@@ -333,11 +432,10 @@ class DefaultSyncEngine internal constructor(
     private suspend fun applySnapshot(
         snapshot: JsonObject,
         preferences: SyncPreferences,
-        confirm: Boolean,
+        trigger: PlaylistTrigger = PlaylistTrigger.START,
         preserveEmpty: Boolean = false,
         applyPlayback: Boolean = true,
         appStateOnly: Boolean = false,
-        realtime: Boolean = false,
         merge: Boolean = false,
         startup: Boolean = false,
         reconnect: Boolean = false,
@@ -360,8 +458,8 @@ class DefaultSyncEngine internal constructor(
             val localChanged = agreed != null && localSignature != agreed.local
             val remoteChanged = agreed != null && remoteSignature != agreed.remote
             if (merge && localChanged && remoteChanged && localSignature != remoteSignature) {
-                conflictPreferences = preferences
-                mutableState.update { it.copy(conflictPending = true, status = "Server already has synced data - choose which side to keep.") }
+                val selected = selectedFor(preferences)
+                ask(Conflict(preferences, if (selected.syncPlaylists) compare(snapshot, selected) else null))
             } else if (merge && localChanged && !remoteChanged) {
                 settingsPush.push(preferences, localData)
             } else {
@@ -377,7 +475,7 @@ class DefaultSyncEngine internal constructor(
             (snapshot["app_state"] as? JsonObject)?.let { reconcileAppState(it, preferences, preserveEmpty, merge, startup, reconnect) }
         }
         val applied = appStateOnly || (!preferences.syncPlaylists && !preferences.syncProviderConfiguration) ||
-            applyPlaylistSnapshot(snapshot, preferences, confirm, realtime)
+            applyPlaylistSnapshot(snapshot, preferences, trigger)
         snapshot.number("version")?.let { version ->
             // The version belongs to the whole document, but only the namespaces applied here are up to date.
             lastSyncVersion = maxOf(lastSyncVersion, version)
@@ -400,43 +498,79 @@ class DefaultSyncEngine internal constructor(
         }
     }
 
-    /** [realtime] and [askWhenBothChanged] as in [mergePlaylists]. */
-    private suspend fun applyPlaylistSnapshot(
-        snapshot: JsonObject, preferences: SyncPreferences, confirm: Boolean, realtime: Boolean, askWhenBothChanged: Boolean = false,
-    ): Boolean {
+    /**
+     * Follows [decidePlaylists] for the playlists in [snapshot]. False when that could not be done, or when the user
+     * has to decide and [trigger] is no update.
+     */
+    private suspend fun applyPlaylistSnapshot(snapshot: JsonObject, preferences: SyncPreferences, trigger: PlaylistTrigger): Boolean {
         val target = syncBaseTarget(preferences)
-        var decision = PlaylistMerge.UNCHANGED
+        var step = PlaylistStep.UNCHANGED
         var upload: JsonElement? = null
         val applied = imports.apply {
             var summary: ImportSummary? = null
             if (preferences.syncPlaylists) restorePairsOnce(snapshot, target)
             // Compare and capture the exact local export to write in the same transaction as the merge.
             playlistTransaction {
-                val local = if (preferences.syncPlaylists && !confirm) config.exportPlaylistsJson() else null
-                decision = if (local == null) PlaylistMerge.APPLY_REMOTE else mergePlaylists(snapshot, target, realtime, askWhenBothChanged, local)
-                if (decision == PlaylistMerge.CONFIRM) {
-                    playlistPush.awaitingConfirmation = true
-                    playlistConfirmationPreferences = preferences
-                    mutableState.update { it.copy(playlistConfirmationRequired = true, playlistSyncPaused = true) }
-                    status(if (realtime) "Playlist sync paused: confirm in Settings" else "Sync cancelled: playlist overwrite requires confirmation.")
-                } else {
-                    if (decision == PlaylistMerge.PUSH_LOCAL) upload = local
-                    val replace = preferences.syncPlaylists && decision == PlaylistMerge.APPLY_REMOTE
-                    if (replace || preferences.syncProviderConfiguration) {
-                        val file = buildJsonObject {
-                            put("export_version", 1)
-                            put("provider_configs", if (preferences.syncProviderConfiguration) snapshot["provider_configuration"] ?: JsonObject(emptyMap()) else JsonObject(emptyMap()))
-                            put("custom_playlists", if (replace) snapshot["playlists"] ?: JsonArray(emptyList()) else JsonArray(emptyList()))
-                        }
-                        summary = config.importJson(file, if (replace) MergePolicy.REPLACE_ALL else MergePolicy.MERGE_KEEP_LOCAL, dryRun = false)
-                        if (replace) playlistPush.record(target, snapshot["playlists"] ?: JsonArray(emptyList()), config.exportPlaylistsJson())
+                val local = if (preferences.syncPlaylists) config.exportPlaylistsJson() else null
+                if (local != null) step = playlistStep(snapshot, target, trigger, local)
+                when (step) {
+                    PlaylistStep.UPLOAD -> { upload = local; playlistPush.held = false; question = null }
+                    PlaylistStep.ASK, PlaylistStep.WAIT -> {
+                        playlistPush.held = true
+                        answering = null
+                        question = if (step == PlaylistStep.WAIT) null else compare(snapshot, preferences).also { base.setAnswer(target, null) }
+                        mutableState.update { it.copy(playlistConfirmationRequired = step == PlaylistStep.ASK, playlistSyncPaused = true) }
+                        status(if (step == PlaylistStep.WAIT || trigger == PlaylistTrigger.REALTIME) "Playlist sync paused: confirm in Settings"
+                            else "Sync cancelled: playlist overwrite requires confirmation.")
                     }
+                    else -> Unit
+                }
+                val replace = step == PlaylistStep.TAKE_SERVER
+                // Server addresses have nothing to do with a question about playlists.
+                val asking = step == PlaylistStep.ASK || step == PlaylistStep.WAIT
+                if (replace || preferences.syncProviderConfiguration && (!asking || !(snapshot["provider_configuration"] as? JsonObject).isNullOrEmpty())) {
+                    val file = buildJsonObject {
+                        put("export_version", 1)
+                        put("provider_configs", if (preferences.syncProviderConfiguration) snapshot["provider_configuration"] ?: JsonObject(emptyMap()) else JsonObject(emptyMap()))
+                        put("custom_playlists", if (replace) snapshot.playlists() else JsonArray(emptyList()))
+                    }
+                    summary = config.importJson(file, if (replace) MergePolicy.REPLACE_ALL else MergePolicy.MERGE_KEEP_LOCAL, dryRun = false)
+                    if (replace) playlistPush.record(target, snapshot.playlists(), config.exportPlaylistsJson())
                 }
             }
             summary
         }
+        // The user's answer stands until the import works.
+        if (!applied && base.answer(target)?.choice == PlaylistChoice.SERVER) {
+            answering = preferences
+            playlistPush.failed(target)
+        }
         upload?.let { playlistPush.push(preferences, it, expectedVersion = snapshot.number("version")) }
-        return applied && (decision != PlaylistMerge.CONFIRM || realtime)
+        return applied && (step != PlaylistStep.ASK && step != PlaylistStep.WAIT || trigger == PlaylistTrigger.REALTIME)
+    }
+
+    /** Collects the facts for [decidePlaylists] and remembers what the server is now known to have. */
+    private suspend fun playlistStep(snapshot: JsonObject, target: String, trigger: PlaylistTrigger, local: JsonElement): PlaylistStep {
+        val remote = snapshot.playlists()
+        val localSignature = playlistsSignature(local)
+        val remoteSignature = playlistsSignature(remote)
+        val agreed = base.get(SyncBase.PLAYLISTS, target)
+        val sent = base.sentPlaylists(target)
+        val pairs = hasPairs(local) || hasPairs(remote) || agreed?.pairs == true
+        // The agreement can stem from a version that signed addresses with their credentials.
+        val facts = PlaylistFacts(localSignature, remoteSignature, localEmpty = (local as? JsonArray).isNullOrEmpty(),
+            remoteEmpty = (remote as? JsonArray).isNullOrEmpty(), agreed = agreed != null,
+            localChanged = agreed != null && localSignature != agreed.local &&
+                playlistsSignature(config.exportPlaylistsWithCredentials(), withCredentials = true) != agreed.local,
+            remoteChanged = agreed != null && remoteSignature != agreed.remote && playlistsSignature(remote, withCredentials = true) != agreed.remote,
+            pairs, sent, base.answer(target), questioned = playlistPush.held, uncertain = playlistPush.uncertain)
+        val step = decidePlaylists(facts, trigger)
+        when {
+            step == PlaylistStep.AGREED -> playlistPush.record(target, remote, local)
+            step == PlaylistStep.UNCHANGED -> if (agreed != SyncSignatures(remoteSignature, localSignature, pairs) || playlistPush.held) playlistPush.record(target, remote, local)
+            remoteSignature == sent -> base.set(SyncBase.PLAYLISTS, target, sent, pairs = pairs)
+        }
+        return step
     }
 
     /**
@@ -455,7 +589,7 @@ class DefaultSyncEngine internal constructor(
         val target = syncBaseTarget(preferences)
         val signatures = mapOf(
             SyncBase.APP_STATE to remoteSignature(snapshot["app_state"] as? JsonObject ?: JsonObject(emptyMap())),
-            SyncBase.PLAYLISTS to playlistsSignature(snapshot["playlists"]),
+            SyncBase.PLAYLISTS to playlistsSignature(snapshot["playlists"], withCredentials = true),
             SyncBase.SETTINGS to settingsSignature(snapshot["settings"] ?: JsonObject(emptyMap())),
         )
         for (legacy in base.legacyTargets()) {
@@ -466,48 +600,6 @@ class DefaultSyncEngine internal constructor(
                 }
             }
             base.clear(legacy)
-        }
-    }
-
-    private enum class PlaylistMerge { APPLY_REMOTE, PUSH_LOCAL, UNCHANGED, CONFIRM }
-
-    /**
-     * Three-way merge against the playlists base. When only one side changed since the base, that side
-     * wins silently. When both changed, [realtime] (server updates and automatic uploads) keeps this device's
-     * copy (it made the latest edit), unless either side has pairs or [askWhenBothChanged] is set. Those ask,
-     * and so do startup and manual pulls, any pull before the first sync with this target (no base) with
-     * local playlists, or one while an earlier pull still awaits that confirmation.
-     */
-    private suspend fun mergePlaylists(
-        snapshot: JsonObject, target: String, realtime: Boolean, askWhenBothChanged: Boolean, local: JsonElement,
-    ): PlaylistMerge {
-        val localPlaylists = (local as? JsonArray)?.isNotEmpty() == true
-        val agreed = base.get(SyncBase.PLAYLISTS, target)
-        if (localPlaylists && (snapshot["playlists"] as? JsonArray).isNullOrEmpty() &&
-            (agreed == null || playlistsSignature(snapshot["playlists"]) != agreed.remote)) return PlaylistMerge.CONFIRM
-        if (agreed == null) {
-            val remote = snapshot["playlists"] ?: JsonArray(emptyList())
-            if (playlistsSignature(local) == playlistsSignature(remote)) {
-                playlistPush.record(target, remote, local)
-                return PlaylistMerge.UNCHANGED
-            }
-            return if (localPlaylists) PlaylistMerge.CONFIRM else PlaylistMerge.APPLY_REMOTE
-        }
-        if (playlistPush.awaitingConfirmation) return PlaylistMerge.CONFIRM
-        val remote = snapshot["playlists"] ?: JsonArray(emptyList())
-        val localSignature = playlistsSignature(local)
-        val remoteSignature = playlistsSignature(remote)
-        val localChanged = localSignature != agreed.local
-        val remoteChanged = remoteSignature != agreed.remote
-        return when {
-            !remoteChanged -> if (localChanged) PlaylistMerge.PUSH_LOCAL else PlaylistMerge.UNCHANGED
-            !localChanged -> PlaylistMerge.APPLY_REMOTE
-            realtime && localSignature == remoteSignature -> {
-                playlistPush.record(target, remote, local)
-                PlaylistMerge.UNCHANGED
-            }
-            realtime && !askWhenBothChanged && !hasPairs(local) && !hasPairs(remote) -> PlaylistMerge.PUSH_LOCAL
-            else -> PlaylistMerge.CONFIRM
         }
     }
 
@@ -550,7 +642,7 @@ class DefaultSyncEngine internal constructor(
         }
     }
 
-    private fun canPush() = confirmedPreferences != null && observedQueue && now() >= suppressUntil && !state.value.conflictPending
+    private fun canPush() = confirmedPreferences != null && observedQueue && now() >= suppressUntil && !undecided()
 
     private fun canWriteAppState(preferences: SyncPreferences): Boolean {
         if (canPush()) return true
@@ -560,8 +652,11 @@ class DefaultSyncEngine internal constructor(
     }
 
     private fun realtimePreferences(): SyncPreferences? = confirmedPreferences?.let { confirmed ->
-        settings.preferences.value.copy(serverTarget = confirmed.serverTarget, authToken = confirmed.authToken)
+        selectedFor(confirmed)
     }
+    /** The domains selected now, for the account of [account]. */
+    private fun selectedFor(account: SyncPreferences) =
+        settings.preferences.value.copy(serverTarget = account.serverTarget, authToken = account.authToken)
 
     private suspend fun pushAppState(preferences: SyncPreferences): Boolean {
         if (!canWriteAppState(preferences)) return true
@@ -614,17 +709,21 @@ class DefaultSyncEngine internal constructor(
         ++connectionEpoch
     }
 
-    /** [emptySnapshot]: what an account without data returned on Connect. Without it the user chose this device's data. */
-    private suspend fun pushLocal(preferences: SyncPreferences, emptySnapshot: JsonObject? = null): Boolean = supervisorScope {
+    /**
+     * Uploads this device's data after the user chose it, or [toEmptyServer] on Connect. Playlists follow
+     * [decidePlaylists] like everywhere, so a choice made for other copies than these is not carried out blindly.
+     */
+    private suspend fun pushLocal(preferences: SyncPreferences, snapshot: JsonObject, toEmptyServer: Boolean = false): Boolean = supervisorScope {
         val id = settings.clientId()
         // Goes first: the other uploads move the version it expects.
         val playlistsStored = !preferences.syncPlaylists || domainPush {
-            if (emptySnapshot == null) playlistPush.push(preferences, overwrite = true)
-            else {
+            if (toEmptyServer) {
                 val target = syncBaseTarget(preferences)
-                restorePairsOnce(emptySnapshot, target)
+                restorePairsOnce(snapshot, target)
                 playlistPush.record(target, JsonArray(emptyList()))
-                playlistPush.push(preferences, expectedVersion = emptySnapshot.number("version"))
+                playlistPush.push(preferences, expectedVersion = snapshot.number("version"))
+            } else {
+                applyPlaylistSnapshot(snapshot, preferences.copy(syncProviderConfiguration = false), PlaylistTrigger.REALTIME) && !playlistPush.retrying
             }
         }
         val pushes = buildList {
@@ -640,7 +739,7 @@ class DefaultSyncEngine internal constructor(
         false
     }
 
-    private fun canPushDomains() = confirmedPreferences != null && !state.value.conflictPending
+    private fun canPushDomains() = confirmedPreferences != null && !undecided()
 
     /**
      * Playlists or settings. While sync is confirmed, local changes are pushed at least
@@ -657,17 +756,21 @@ class DefaultSyncEngine internal constructor(
         val signature: (JsonElement) -> String,
     ) {
         val requests = Channel<Unit>(Channel.CONFLATED)
-        /** A pull is waiting for the user to confirm a playlist overwrite; pushing would bypass that choice. */
-        @Volatile var awaitingConfirmation = false
+        /** A question about playlists is open or was dismissed; pushing would bypass the user's choice. */
+        @Volatile var held = false
         private var lastPushAt = Long.MIN_VALUE
         private var retryJob: Job? = null
         private var retryDelay = MIN_PUSH_INTERVAL_MS
         private var pendingTarget: String? = null
-        private var reconcileBeforePush = false
+        /** The last attempt failed, so the server has to be read before the next. */
+        var retrying = false
+            private set
         /** The last attempt failed without a version conflict, so edits on both sides since then are for the user to decide. */
-        private var askWhenBothChanged = false
+        var uncertain = false
+            private set
 
-        fun request() { if (canPushDomains()) requests.trySend(Unit) }
+        private fun answered() = domain == SyncBase.PLAYLISTS && answering != null && !undecided()
+        fun request() { if (canPushDomains() || answered()) requests.trySend(Unit) }
 
         suspend fun consume() {
             for (ignored in requests) {
@@ -675,24 +778,26 @@ class DefaultSyncEngine internal constructor(
                 // Consume changes coalesced during the throttle delay; export the latest state once.
                 while (requests.tryReceive().isSuccess) Unit
                 operation.withLock {
-                    val preferences = realtimePreferences() ?: return@withLock
+                    val answered = answered()
+                    val preferences = (if (answered) answering?.let(::selectedFor) else realtimePreferences()) ?: return@withLock
                     val target = syncBaseTarget(preferences)
-                    if (!canPushDomains() || !selected(preferences) || target.isEmpty() || awaitingConfirmation) return@withLock
+                    if (!(answered || canPushDomains()) || !selected(preferences) || target.isEmpty() || held) return@withLock
                     val agreed = base.get(domain, target)
-                    if (agreed == null && requireBase && pendingTarget != target) return@withLock
+                    if (agreed == null && requireBase && pendingTarget != target && !answered) return@withLock
                     if (domain == SyncBase.PLAYLISTS) {
-                        if (!domainPush { mergeAndPush(preferences, target, agreed) }) failed(target)
+                        if (!answered && !retrying && signature(export()) == agreed?.local) return@withLock
+                        if (!domainPush { reconcile(preferences) }) failed(target)
                         return@withLock
                     }
-                    if (reconcileBeforePush) {
+                    if (retrying) {
                         val snapshot = client.snapshot(preferences)
                         if (snapshot == null) {
                             scheduleRetry()
                         } else {
-                            reconcileBeforePush = false
+                            retrying = false
                             val domains = preferences.copy(syncAppState = false, syncProviderConfiguration = false,
                                 syncPlaylists = domain == SyncBase.PLAYLISTS, syncSettings = domain == SyncBase.SETTINGS)
-                            applySnapshot(snapshot, domains, confirm = false, applyPlayback = false, merge = true)
+                            applySnapshot(snapshot, domains, applyPlayback = false, merge = true)
                         }
                         return@withLock
                     }
@@ -705,43 +810,47 @@ class DefaultSyncEngine internal constructor(
         }
 
         /**
-         * Playlists only: reads the server right before an automatic upload, so that the merge decides about
-         * edits this device has not seen. False when nothing was decided and it has to run again.
+         * Playlists only: reads the server right before an automatic upload or for the user's answer, so that
+         * [decidePlaylists] knows what this device has not seen. False when nothing was decided and it has to run again.
          */
-        private suspend fun mergeAndPush(preferences: SyncPreferences, target: String, agreed: SyncSignatures?): Boolean {
-            if (!reconcileBeforePush && signature(export()) == agreed?.local) return true
+        private suspend fun reconcile(preferences: SyncPreferences): Boolean {
             val snapshot = client.snapshot(preferences)
             if (snapshot?.number("version") == null) return false
-            forgetRolledBackServer(snapshot, target)
-            reconcileBeforePush = false
+            forgetRolledBackServer(snapshot, syncBaseTarget(preferences))
+            retrying = false
             // The snapshot's version is not recorded: only its playlists are applied here.
-            val applied = applyPlaylistSnapshot(snapshot, preferences.copy(syncProviderConfiguration = false),
-                confirm = false, realtime = true, askWhenBothChanged = askWhenBothChanged)
+            val applied = applyPlaylistSnapshot(snapshot, preferences.copy(syncProviderConfiguration = false), PlaylistTrigger.REALTIME)
             // A failed upload has scheduled its own retry.
-            if (applied && !reconcileBeforePush) stopRetrying()
+            if (applied && !retrying) stopRetrying()
             return applied
         }
 
-        /** Playlists need [expectedVersion], or [overwrite] for the user's explicit choice of this device's copy. */
-        suspend fun push(
-            preferences: SyncPreferences, data: JsonElement? = null, expectedVersion: Long? = null, overwrite: Boolean = false,
-        ): Boolean {
+        suspend fun carryOutAnswer(preferences: SyncPreferences, useLocal: Boolean) {
+            held = false
+            when {
+                !domainPush { reconcile(preferences) } -> { failed(syncBaseTarget(preferences)); status(CHOICE_WAITS) }
+                held -> Unit
+                retrying -> status("Some local data failed to push to server.")
+                else -> status(if (useLocal) "Pushed local data to server." else "Sync pull complete.")
+            }
+        }
+
+        /** Playlists always need the [expectedVersion] their upload was decided on. */
+        suspend fun push(preferences: SyncPreferences, data: JsonElement? = null, expectedVersion: Long? = null): Boolean {
             throttle()
             val target = syncBaseTarget(preferences)
             pendingTarget = target
             var payload = data
             var conflict = false
             val success = domainPush {
-                if (domain == SyncBase.PLAYLISTS && !overwrite && expectedVersion == null) return@domainPush false
-                if (domain == SyncBase.PLAYLISTS && overwrite && !base.pairsRestored(target)) {
-                    // Pairs an older version of this app did not import are not part of the user's choice.
-                    client.snapshot(preferences)?.let { restorePairsOnce(it, target) }
-                }
                 val current = payload ?: export().also { payload = it }
                 val id = settings.clientId()
-                if (domain == SyncBase.PLAYLISTS && expectedVersion != null) {
+                if (domain == SyncBase.PLAYLISTS) {
+                    if (expectedVersion == null) return@domainPush false
+                    base.setSentPlaylists(target, signature(current))
                     val result = client.pushPlaylists(preferences, id, current, expectedVersion)
                     conflict = result == WriteResult.Conflict
+                    if (conflict) base.setSentPlaylists(target, null)
                     result is WriteResult.Stored
                 } else client.push(preferences, namespace, id, current)
             }
@@ -754,11 +863,11 @@ class DefaultSyncEngine internal constructor(
             return success
         }
 
-        private fun failed(target: String, conflict: Boolean = false) {
+        fun failed(target: String, conflict: Boolean = false) {
             lastPushAt = now()
             pendingTarget = target
-            askWhenBothChanged = !conflict
-            reconcileBeforePush = true
+            uncertain = !conflict
+            retrying = true
             scheduleRetry()
         }
 
@@ -767,8 +876,8 @@ class DefaultSyncEngine internal constructor(
             retryJob = null
             retryDelay = MIN_PUSH_INTERVAL_MS
             pendingTarget = null
-            reconcileBeforePush = false
-            askWhenBothChanged = false
+            retrying = false
+            uncertain = false
         }
 
         private fun scheduleRetry() {
@@ -784,10 +893,15 @@ class DefaultSyncEngine internal constructor(
 
         /** Remote wire data and its locally applied representation may differ after a lossy import. */
         suspend fun record(target: String, data: JsonElement, local: JsonElement = data) {
-            base.set(domain, target, signature(data), signature(local))
-            awaitingConfirmation = false
-            reconcileBeforePush = false
-            if (domain == SyncBase.PLAYLISTS) mutableState.update { it.copy(playlistConfirmationRequired = false, playlistSyncPaused = false) }
+            retrying = false
+            if (domain != SyncBase.PLAYLISTS) return base.set(domain, target, signature(data), signature(local))
+            base.set(domain, target, signature(data), signature(local), hasPairs(data) || hasPairs(local))
+            base.setAnswer(target, null)
+            base.setSentPlaylists(target, null)
+            held = false
+            question = null
+            answering = null
+            mutableState.update { it.copy(playlistConfirmationRequired = false, playlistSyncPaused = false) }
         }
 
         private suspend fun throttle() {
@@ -804,7 +918,7 @@ class DefaultSyncEngine internal constructor(
                     if (!online) { mutableState.update { it.copy(realtimeConnected = false) }; return@collectLatest }
                     var backoff = MIN_PUSH_INTERVAL_MS
                     while (pendingStartup != null) {
-                        action(startup = true, selected = initial) { pullNow(it, confirm = false, startup = true) }
+                        action(startup = true, selected = initial) { pullNow(it, startup = true) }
                         if (pendingStartup == null) break
                         delay(jitter(backoff))
                         backoff = (backoff * 2).coerceAtMost(60_000)
@@ -825,15 +939,15 @@ class DefaultSyncEngine internal constructor(
                         is SocketMessage.Open -> {
                             openedAt = now()
                             operation.withLock {
-                                if (!state.value.conflictPending) {
+                                if (!undecided()) {
                                     // Local playback changed since the last push (e.g. started from the car while sync was
                                     // still connecting) is newer than the server's copy: store it before the pull can rewind it.
                                     val current = realtimePreferences() ?: preferences
                                     if (current.syncAppState && revisions.get() != pushedRevision.get() && canPush()) pushAppState(current)
                                     val revision = revisions.get()
-                                    val snapshot = client.snapshot(preferences) ?: throw java.io.IOException("Sync server unavailable.")
+                                    val snapshot = client.snapshot(preferences) ?: throw IOException("Sync server unavailable.")
                                     // Changes made while the snapshot loads are newer than it; their own push follows.
-                                    applySnapshot(snapshot, realtimePreferences() ?: preferences, confirm = false,
+                                    applySnapshot(snapshot, realtimePreferences() ?: preferences,
                                         applyPlayback = revision == revisions.get(), merge = true, reconnect = true)
                                 }
                             }
@@ -857,13 +971,34 @@ class DefaultSyncEngine internal constructor(
         }
     }
 
+    /**
+     * Reads the namespace of [event] unless its version was seen. If it can't be read, that version still counts
+     * as unseen, and it is tried again until it, or a later read of the namespace, succeeds.
+     */
     internal suspend fun receiveUpdate(preferences: SyncPreferences, event: SyncUpdate) {
-        if (state.value.conflictPending) return
+        if (undecided()) return
         val current = realtimePreferences() ?: preferences
         if (target(preferences) != target(current)) return
         resetVersionIfNeeded(preferences)
+        try { readUpdate(preferences, current, event) } catch (_: IOException) {
+            val earlier = missedUpdates[event.namespace]
+            if (earlier?.version == null || event.version == null || event.version > earlier.version) missedUpdates[event.namespace] = event
+            missedRetry.schedule(preferences)
+        }
+    }
+
+    private suspend fun readMissedUpdates(preferences: SyncPreferences) {
+        // A reconnect can have read them meanwhile.
+        val events = missedUpdates.values.filter { it.version == null || it.version > (seenVersions[it.namespace] ?: 0) }
+        missedUpdates.clear()
+        if (confirmedPreferences == null) return
+        for (event in events) receiveUpdate(preferences, event)
+        if (missedUpdates.isEmpty()) missedRetry.stop()
+    }
+
+    private suspend fun readUpdate(preferences: SyncPreferences, current: SyncPreferences, event: SyncUpdate) {
         if (event.version != null && event.version < lastSyncVersion) {
-            client.snapshot(preferences)?.let { applySnapshot(it, current, confirm = false, merge = true) }
+            applySnapshot(client.snapshot(preferences) ?: throw IOException("Sync server unavailable."), current, merge = true)
             return
         }
         if (event.sourceClientId == settings.clientId()) return
@@ -871,17 +1006,17 @@ class DefaultSyncEngine internal constructor(
         if (event.version != null && event.version <= seen) return
         when (event.namespace) {
             APP_STATE -> if (current.syncAppState) {
-                val snapshot = client.appState(preferences) ?: client.snapshot(preferences, seen) ?: return
-                applySnapshot(snapshot, current, confirm = false, appStateOnly = true, merge = true)
+                val snapshot = client.appState(preferences) ?: client.changes(preferences, seen) ?: return
+                applySnapshot(snapshot, current, appStateOnly = true, merge = true)
             }
             "playlists", "provider_configuration", "settings" -> {
-                if (event.namespace in current.namespaces()) client.snapshot(preferences, seen)?.let {
+                if (event.namespace in current.namespaces()) client.changes(preferences, seen)?.let {
                     val domain = current.copy(
                         syncAppState = false, syncPlaylists = event.namespace == "playlists",
                         syncSettings = event.namespace == "settings",
                         syncProviderConfiguration = event.namespace == "provider_configuration",
                     )
-                    applySnapshot(it, domain, confirm = false, applyPlayback = false, realtime = true)
+                    applySnapshot(it, domain, PlaylistTrigger.REALTIME, applyPlayback = false)
                 }
             }
         }
@@ -902,6 +1037,9 @@ class DefaultSyncEngine internal constructor(
 }
 
 private const val APP_STATE = "app_state"
+internal const val CHOICE_WAITS = "Sync server unavailable. Your choice will be applied when it can be reached."
+
+private fun JsonObject.playlists(): JsonElement = get("playlists") ?: JsonArray(emptyList())
 
 /** The document namespaces the user syncs, by their wire names. */
 private fun SyncPreferences.namespaces() = listOfNotNull(APP_STATE.takeIf { syncAppState }, "playlists".takeIf { syncPlaylists },
@@ -909,29 +1047,24 @@ private fun SyncPreferences.namespaces() = listOfNotNull(APP_STATE.takeIf { sync
 
 private fun SyncPreferences.anyDomain() = syncAppState || syncPlaylists || syncSettings || syncProviderConfiguration
 
-private fun decodeTrack(element: JsonElement?): Track? = try {
-    element?.let { AppJson.decodeFromJsonElement(Track.serializer(), it) }
-} catch (_: Exception) { null }
-
 /**
  * [appStateSignature] of a received app state. [missingLinks] and [missingIndex] stand in for what the
  * sender left out; the links index the queue as applied, current track included.
  */
 internal fun remoteSignature(data: JsonObject, missingLinks: Set<Int> = emptySet(), missingIndex: Int? = null): String {
-    val current = decodeTrack(data["current_track"])
-    val queue = (data["queue"] as? JsonArray)?.mapNotNull(::decodeTrack).orEmpty()
-    val links = decodeQueueLinks(data, queue)?.toList() ?: run {
+    val remote = RemoteQueue(data)
+    val links = remote.links?.toList() ?: run {
         // appStateSignature counts a prepended current track itself.
-        val offset = if (current != null && queue.none { sameTrack(it, current) }) 1 else 0
+        val offset = if (remote.current != null && remote.tracks.none { sameTrack(it, remote.current) }) 1 else 0
         missingLinks.map { it - offset }
     }
-    return appStateSignature(current, queue, data.boolean("shuffle"), remoteRepeat(data).name.lowercase(), links,
-        decodeCurrentIndex(data, queue, current) ?: missingIndex)
+    return appStateSignature(remote.current, remote.tracks, data.boolean("shuffle"), remoteRepeat(data).name.lowercase(), links,
+        remote.currentIndex ?: missingIndex)
 }
 
 private fun remoteRepeat(data: JsonObject) = when (data.string("repeat_mode")) { "one" -> RepeatMode.ONE; "all" -> RepeatMode.ALL; else -> RepeatMode.OFF }
 
-/** Legacy payload: queue is insertion order, not shuffled play order. Defaults omit null/empty data. */
+/** Legacy payload: queue is insertion order, not shuffled play order. Defaults omit null/empty data. Addresses go without credentials. */
 internal data class AppStateSyncPayload(
     val state: String,
     val shuffle: Boolean,
@@ -965,7 +1098,7 @@ internal data class AppStateSyncPayload(
             return AppStateSyncPayload(
                 when (player.status) { PlaybackStateType.PLAYING -> "playing"; PlaybackStateType.PAUSED -> "paused"; else -> "stopped" },
                 queue.shuffle, queue.repeat.name.lowercase(), player.volume, engine.positionMs(), player.durationMs,
-                queue.current?.track, queue.entries.map { it.track }, queue.links.toList(), encodeQueueLinks(queue),
+                queue.current?.track?.withoutCredentials(), queue.entries.map { it.track.withoutCredentials() }, queue.links.toList(), encodeQueueLinks(queue),
                 encodeCurrentIndex(queue),
             )
         }

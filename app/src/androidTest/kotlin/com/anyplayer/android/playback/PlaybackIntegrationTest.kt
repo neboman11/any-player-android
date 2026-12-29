@@ -754,6 +754,32 @@ class PlaybackIntegrationTest {
         assertEquals(listOf(0, 2, 3), seen.distinct())
     }
 
+    @Test fun commandsForASongThePlayerHasLeftDoNotTouchTheNextOne() = runBlocking {
+        val songs = songs(3, 4_000)
+        queue(songs)
+        // Audio needs the app's session, as the test itself is in the background.
+        val car = connect()
+        onMain { car.play() }
+        playing(songs[1])
+        val (first, second, third) = engine.queue.value.entries.map { com.anyplayer.android.playback.backend.ItemKey.Song(it.uid) }
+        awaitUntil { onMain { exo.positionMs() } > 1_000 }
+        val run = com.anyplayer.android.core.model.planRun(engine.queue.value, 0, null)!!
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+            val before = exo.positionMs()
+            exo.seekTo(first, 0)
+            exo.setRepeatOne(first)
+            // The engine's loads are numbered from one, and nothing was reloaded.
+            for (load in 1L..5L) exo.moveToCopy(load, run, from = first, key = third)
+            assertTrue(exo.positionMs() >= before)
+        }
+        playing(songs[2])
+        assertEquals(2, engine.queue.value.cursor)
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { exo.setRepeatOne(third) }
+        kotlinx.coroutines.delay(5_500)
+        assertEquals("the song it is for loops", PlaybackStateType.PLAYING, engine.player.value.status)
+        assertNotEquals(second, third)
+    }
+
     private fun songs(count: Int, durationMs: Long = 30_000) = (1..count).map { n ->
         Track("playback-$n", "Playback Song $n", "Integration Artist", album = "Integration Album", durationMs = durationMs,
             source = SourceType.CUSTOM, url = server.audio("/audio/playback-$n.wav", durationMs))

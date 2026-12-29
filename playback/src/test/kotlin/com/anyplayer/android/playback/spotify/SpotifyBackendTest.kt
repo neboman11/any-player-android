@@ -121,7 +121,7 @@ class SpotifyBackendTest {
         val e = env()
         e.backend.load(1, run(e.entry(1, durationMs = 60_000)), 0, 0, playWhenReady = true)
         advance(4_100)
-        e.backend.seekTo(50_000)
+        e.backend.seekTo(ItemKey.Song(1), 50_000)
         advance(3_000)
         e.backend.pause()
         advance(20_000)
@@ -412,7 +412,7 @@ class SpotifyBackendTest {
         assertTrue(calls.indexOf("shuffle:false") in 0 until calls.indexOfFirst { it.startsWith("start:") })
         assertTrue(calls.contains("repeat:OFF"))
 
-        e.backend.setRepeatOne(true)
+        e.backend.setRepeatOne(ItemKey.Song(1))
         assertEquals("repeat:ONE", e.api.calls.last())
     }
 

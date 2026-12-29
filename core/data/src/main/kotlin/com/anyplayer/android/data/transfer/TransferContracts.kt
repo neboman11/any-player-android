@@ -33,7 +33,10 @@ fun ImportSummary.format(prefix: String): String =
         "union +$unionSourcesAdded/~$unionSourcesUpdated, connections +$connectionsImported/skip $connectionsSkipped, " +
         (warnings.takeIf { it.isNotEmpty() }?.joinToString(" | ") ?: "no warnings")
 
-/** Device-to-device state file (legacy `any-player-state` envelope, byte-compatible). */
+/**
+ * Device-to-device state file (legacy `any-player-state` envelope, byte-compatible). Addresses in it hold no
+ * credentials; only a private file has tokens, in its `connections`.
+ */
 interface StateTransfer {
     suspend fun export(output: OutputStream, mode: ExportMode, passphrase: String?, playback: PlaybackStatus?)
     suspend fun import(input: InputStream, policy: MergePolicy, passphrase: String?, dryRun: Boolean): ImportSummary
@@ -53,7 +56,12 @@ interface ConfigFiles {
      */
     suspend fun importMissingPairs(playlists: JsonElement)
 
-    /** Sync push payloads (legacy encoding with explicit nulls). */
+    /** Sync push payloads (legacy encoding with explicit nulls), without credentials. */
     suspend fun exportPlaylistsJson(): JsonElement
+    /**
+     * As versions before the removal of credentials exported it. Only for recognising the signature such a
+     * version stored; it must never leave the device.
+     */
+    suspend fun exportPlaylistsWithCredentials(): JsonElement
     suspend fun exportProviderConfigJson(): JsonElement
 }

@@ -81,6 +81,8 @@ fun breakRun(pendingBreak: PendingBreak): Run =
  * With a [pendingBreak], an EXO run splices the break right before `beforeUid`; a SPOTIFY run
  * stops before `beforeUid` (unless it is the run's first item — the engine plays [breakRun]
  * before starting a run at the break target).
+ *
+ * [shouldSkip] leaves songs out; a run never goes on to a song of [stopAt], where playback has to pause.
  */
 fun planRun(
     state: QueueState,
@@ -88,6 +90,7 @@ fun planRun(
     pendingBreak: PendingBreak?,
     maxItems: Int = 50,
     shouldSkip: (orderPos: Int) -> Boolean = { false },
+    stopAt: (orderPos: Int) -> Boolean = { false },
 ): Run? {
     require(maxItems > 0) { "maxItems must be positive" }
     if (fromOrderPos < 0) return null
@@ -98,6 +101,7 @@ fun planRun(
     val repeatEnd = if (state.repeat == RepeatMode.ONE && blockEnd > state.blockStart(fromOrderPos)) blockEnd else state.order.lastIndex
     while (pos < state.order.size && pos <= repeatEnd &&
         (items.size < maxItems || !state.isBlockStart(pos))) {
+        if (items.isNotEmpty() && stopAt(pos)) break
         val entry = state.entryAt(pos)
         val entryKind = backendFor(entry)
         if (entryKind == BackendKind.UNPLAYABLE || shouldSkip(pos)) {

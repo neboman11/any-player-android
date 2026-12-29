@@ -22,15 +22,21 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 
 /**
- * Finds the stream URL of a Plex or Jellyfin song by its id. Songs that came from another device have none,
- * because sync data and exports of playlists leave URLs out. URLs found here carry credentials: they are kept
- * in the local track cache only.
+ * Finds the stream URL of a Plex or Jellyfin song by its id. Songs that came from another device have none
+ * that works here, because sync data and exports leave URLs or their tokens out. URLs found here carry
+ * credentials: they are kept in the local track cache only.
  */
 interface StreamLookup {
     /** Whether the server of [source] can be asked. */
     fun canLookUp(source: SourceType): Boolean
 
-    /** Looks up [songs] before they play and returns those the server no longer has. Never throws for a server that fails. */
+    /** Names the server and account [source] is connected to, without giving either away; changes with them. */
+    fun connectionKey(source: SourceType): String
+
+    /**
+     * Looks up [songs] before they play and returns those the server no longer has. Never throws for a server
+     * that fails, and says nothing about songs whose server was replaced meanwhile.
+     */
     suspend fun prepare(songs: List<SongKey>): Set<SongKey>
 
     /** The URL of [song], or null when the server no longer has it. Throws [IOException] when the server cannot be asked. */
@@ -77,6 +83,8 @@ class ProviderStreamLookup internal constructor(
     override fun canLookUp(source: SourceType): Boolean =
         source in SOURCES && (!connections.isLoaded || connections.connections.value[source]?.usable() == true)
 
+    override fun connectionKey(source: SourceType): String = connections.connections.value[source]?.let(::key).orEmpty()
+
     override suspend fun prepare(songs: List<SongKey>): Set<SongKey> {
         val missing = HashSet<SongKey>()
         for ((source, keys) in songs.distinct().groupBy { it.source }) {
@@ -84,7 +92,8 @@ class ProviderStreamLookup internal constructor(
                 val conn = connection(source)
                 locks.getValue(source).withLock {
                     val wanted = keys.filter { cached(conn, it)?.isFresh() != true }
-                    for (batch in wanted.chunked(BATCH)) missing += batch - fetch(conn, batch).keys
+                    val gone = wanted.chunked(BATCH).flatMap { batch -> batch - fetch(conn, batch).keys }
+                    if (gone.isNotEmpty() && key(connection(source)) == key(conn)) missing += gone
                 }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { /* Asked again, and reported, when the song plays. */ }
@@ -137,10 +146,10 @@ class ProviderStreamLookup internal constructor(
     private fun StoredConnection.usable() = !serverUrl.isNullOrBlank() && !token.isNullOrBlank()
 
     /** URLs belong to one server, account and token, so another connection never sees them. */
-    private fun owner(conn: StoredConnection, song: SongKey): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest("${conn.serverUrl}\n${conn.token}".toByteArray())
-        return providerSongKey(song.source, digest.take(8).joinToString("") { "%02x".format(it) }, song.id)
-    }
+    private fun owner(conn: StoredConnection, song: SongKey): String = providerSongKey(song.source, key(conn), song.id)
+
+    private fun key(conn: StoredConnection): String = MessageDigest.getInstance("SHA-256")
+        .digest("${conn.serverUrl}\n${conn.token}".toByteArray()).take(8).joinToString("") { "%02x".format(it) }
 
     private companion object {
         val SOURCES = setOf(SourceType.PLEX, SourceType.JELLYFIN)

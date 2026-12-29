@@ -128,19 +128,19 @@ class GeneralSettingsViewModel @Inject constructor(
         }
     }
     fun connect() { viewModelScope.launch { if (persistFields()) syncEngine.connect() } }
-    fun requestPull() { pullPending = true; pullAfterCommit(false) }
-    fun confirmPull() { pullPending = false; mutableState.update { it.copy(confirmOverwrite = false) }; pullAfterCommit(true) }
+    fun requestPull() {
+        pullPending = true
+        if (!targetDirty && !tokenDirty) syncEngine.pull()
+        else viewModelScope.launch { if (persistFields()) syncEngine.pull() }
+    }
+    fun confirmPull() = resolveConflict(useLocal = false)
     fun cancelPull() {
         pullPending = false
         mutableState.update { it.copy(confirmOverwrite = false) }
         syncEngine.dismissConflict()
     }
-    private fun pullAfterCommit(overwrite: Boolean) {
-        if (!targetDirty && !tokenDirty) syncEngine.pull(overwrite)
-        else viewModelScope.launch { if (persistFields()) syncEngine.pull(overwrite) }
-    }
     fun resolveConflict(useLocal: Boolean) {
-        pullPending = false
+        // [pullPending] stays: if the playlists changed since the question, the new one is shown at once.
         mutableState.update { it.copy(confirmOverwrite = false) }
         syncEngine.resolveConflict(useLocal)
     }

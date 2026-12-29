@@ -16,7 +16,12 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
     /** Track id → relinked id reported as `item.id` (with the original in `linked_from`). */
     val relinked = mutableMapOf<String, String>()
 
+    /** False: Spotify reports that nothing plays (HTTP 204), whatever the device does. */
     var available = true
+    /** No request gets an answer; the device plays on. */
+    var unreachable = false
+    /** Plays by itself after the last song of the list, like Spotify's Autoplay. */
+    var autoplay: String? = null
     var shuffle = false
     var repeat = RepeatMode.OFF
     var volume = 50
@@ -83,6 +88,7 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
 
     override suspend fun playbackState(): SpotifyPlaybackSnapshot? {
         calls += "state"
+        failIfUnreachable()
         if (!available) return null
         settle()
         val stale = staleSeek?.takeIf { (at) -> clock() < at + seekReportDelayMs }
@@ -162,7 +168,12 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
 
     fun startCalls(): List<String> = calls.filter { it.startsWith("start:") }
 
+    private fun failIfUnreachable() {
+        if (unreachable) throw SpotifyCommandException("offline", httpStatus = null)
+    }
+
     private fun maybeFail(action: String) {
+        failIfUnreachable()
         val remaining = failures[action] ?: return
         if (remaining <= 0) return
         failures[action] = remaining - 1
@@ -210,6 +221,12 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
         }
         while (uris.isNotEmpty() && repeat != RepeatMode.ONE && progress >= playedMs()) {
             progress -= playedMs()
+            if (index == uris.lastIndex && autoplay != null) {
+                foreignTrack = autoplay
+                baseProgress = progress
+                baseAt = now
+                return
+            }
             if (index == uris.lastIndex) {
                 index = 0
                 playing = false

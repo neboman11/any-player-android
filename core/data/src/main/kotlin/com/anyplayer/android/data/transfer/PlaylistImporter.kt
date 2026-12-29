@@ -46,14 +46,15 @@ internal fun planPlaylistImport(
         val local = existing[playlist.id]
         when {
             local == null -> { added++; playlist }
-            policy != MergePolicy.MERGE_KEEP_LOCAL -> { updated++; playlist }
+            policy != MergePolicy.MERGE_KEEP_LOCAL -> { updated++; playlist.copy(imageUrl = keptAddress(local.imageUrl, playlist.imageUrl)) }
             local.name != playlist.name || local.updatedAt != playlist.updatedAt ||
                 checkedLinks[playlist.id].orEmpty() != localLinks[playlist.id]?.let { SongLinks.check(it).kept }.orEmpty() -> {
-                // The same file again replaces its earlier copy, unless the file brings that copy itself.
+                // The id depends on the file alone, so the same file again replaces its earlier copy. A file
+                // can bring such a copy itself; then the next number is free for this one.
                 val original = remapped(playlist.id)
                 var id = original
                 var n = 1
-                while (id in fileIds || (id != original && id in existing)) id = "${original}_${n++}"
+                while (id in fileIds) id = "${original}_${n++}"
                 remap[playlist.id] = id
                 added++
                 playlist.copy(id = id)
@@ -63,16 +64,19 @@ internal fun planPlaylistImport(
     }
     val oldTracks = existingTracks.associateBy { it.id }
     val oldSources = existingSources.associateBy { it.id }
+    // Received addresses hold no credentials, so the addresses this device has stay.
     val localUrls = HashMap<String, MutableMap<SongKey, String>>()
+    val localImages = HashMap<Pair<String, SongKey>, String>()
     for (track in existingTracks) {
-        val url = track.url ?: continue
-        localUrls.getOrPut(track.playlistId, ::HashMap).putIfAbsent(track.songKey(), url)
+        track.url?.let { localUrls.getOrPut(track.playlistId, ::HashMap).putIfAbsent(track.songKey(), it) }
+        track.imageUrl?.let { localImages.putIfAbsent(track.playlistId to track.songKey(), it) }
     }
     val tracks = incoming.playlistTracks.map { track ->
         val parent = remap[track.playlistId] ?: track.playlistId
         val id = if (parent != track.playlistId || oldTracks[track.id]?.playlistId?.let { it != parent } == true)
             remapped("${track.id}:$parent") else track.id
-        track.copy(id = id, playlistId = parent, url = localUrls[parent]?.get(track.songKey()) ?: track.url)
+        track.copy(id = id, playlistId = parent, url = localUrls[parent]?.get(track.songKey()) ?: track.url,
+            imageUrl = keptAddress(localImages[parent to track.songKey()], track.imageUrl))
     }
     val sources = incoming.unionPlaylistSources.map { source ->
         val parent = remap[source.unionPlaylistId] ?: source.unionPlaylistId

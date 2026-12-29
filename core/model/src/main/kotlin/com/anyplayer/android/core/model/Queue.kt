@@ -257,13 +257,13 @@ object QueueOps {
     /**
      * On: history and the entire current block stay put; the remaining blocks are shuffled.
      * Off: order becomes the identity and the cursor follows the current entry.
-     * [spreadArtists] as in [replace].
+     * [spreadArtists] as in [replace]. The next [settled] songs keep their place too.
      */
-    fun setShuffle(s: QueueState, on: Boolean, random: Random, spreadArtists: Boolean = false): QueueState {
+    fun setShuffle(s: QueueState, on: Boolean, random: Random, spreadArtists: Boolean = false, settled: Int = 0): QueueState {
         if (on == s.shuffle) return s
         val currentEntry = if (s.cursor in s.order.indices) s.order[s.cursor] else -1
         val order = if (on) {
-            val keep = s.blockEnd(s.cursor) + 1
+            val keep = maxOf(s.blockEnd(s.cursor), s.cursor + settled) + 1
             shuffleUpcoming(s, keep, unitHeads(s, keep), random, spreadArtists)
         } else {
             s.entries.indices.toList()
@@ -278,12 +278,12 @@ object QueueOps {
     }
 
     /**
-     * Re-shuffles the upcoming blocks with artist spreading. History, the current block and
-     * stacked "play next" entries keep their positions. No-op with shuffle off.
+     * Re-shuffles the upcoming blocks with artist spreading. History, the current block,
+     * stacked "play next" entries and the next [settled] songs keep their positions. No-op with shuffle off.
      */
-    fun spreadUpcoming(s: QueueState, random: Random): QueueState {
+    fun spreadUpcoming(s: QueueState, random: Random, settled: Int = 0): QueueState {
         if (!s.shuffle) return s
-        val keep = (s.blockEnd(s.cursor) + 1 + s.playNextOffset).coerceIn(0, s.order.size)
+        val keep = maxOf(s.blockEnd(s.cursor) + 1 + s.playNextOffset, s.cursor + 1 + settled).coerceIn(0, s.order.size)
         if (s.order.size - keep < 2) return s
         val units = unitHeads(s, keep)
         if (units.size < 2) return s

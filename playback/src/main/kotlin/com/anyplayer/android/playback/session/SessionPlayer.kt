@@ -159,7 +159,8 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
 }
 
 fun QueueEntry.toMediaItem(): MediaItem {
-    val track = track
+    // Every media app on the device can read these, and the session's own picture loader signs in by itself.
+    val track = track.withoutCredentials()
     return MediaItem.Builder().setMediaId(uid.toString()).apply { track.url?.let { setUri(it) } }
         .setMediaMetadata(MediaMetadata.Builder().setTitle(track.title).setArtist(track.artist).setAlbumTitle(track.album)
             .setArtworkUri(track.imageUrl?.toUri()).setIsBrowsable(false).setIsPlayable(true).build()).build()
