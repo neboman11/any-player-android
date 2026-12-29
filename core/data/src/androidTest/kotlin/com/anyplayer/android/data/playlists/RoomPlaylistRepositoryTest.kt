@@ -27,6 +27,12 @@ class RoomPlaylistRepositoryTest {
     }
     @After fun tearDown() { db.close() }
 
+    /** Removes the entry that is at [index] now, as the playlist screen does after asking. */
+    private suspend fun PlaylistRepository.removeTrackAt(playlistId: String, index: Int) {
+        val song = observeTracks(playlistId).first()[index].songKey()
+        assertTrue(removeEntry(playlistId, entryAt(playlistId, index, song)!!))
+    }
+
     @Test fun appendUsesMaximumPositionAndConcurrentAddsAreNotLost() = runBlocking {
         val p = repo.create("", PlaylistType.STANDARD)
         assertEquals("Untitled Playlist", p.name)
@@ -342,6 +348,62 @@ class RoomPlaylistRepositoryTest {
         db.customPlaylistDao().upsert(db.customPlaylistDao().get(p.id)!!.copy(updatedAt = old))
         repo.unlinkSong(p.id, key("a"))
         assertNotEquals(old, db.customPlaylistDao().get(p.id)?.updatedAt)
+    }
+
+    @Test fun runningLinksCollectorSeesAHiddenLinkReplacedByOneWithTheSameFollower() = runBlocking {
+        val p = repo.create("Union", PlaylistType.UNION)
+        catalog.values[SourceType.PLEX to "source"] = listOf(song("a"), song("b"), song("c"))
+        repo.replaceUnionSources(p.id, listOf(SourceType.PLEX to "source"))
+        assertTrue(repo.linkSongs(p.id, key("a"), key("b")))
+        val seen = kotlinx.coroutines.channels.Channel<List<SongLink>>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        val collector = launch(Dispatchers.IO) { repo.observeLinks(p.id).collect { seen.send(it) } }
+        suspend fun awaitLinks(expected: List<SongLink>) = withTimeout(10_000) { while (seen.receive() != expected) Unit }
+        awaitLinks(listOf(link("a", "b")))
+        catalog.values[SourceType.PLEX to "source"] = listOf(song("b"), song("c"))
+        repo.materializeUnion(p.id, true)
+        assertTrue("a is hidden, so b is free for c", repo.linkSongs(p.id, key("c"), key("b")))
+        awaitLinks(listOf(link("c", "b")))
+        collector.cancelAndJoin()
+    }
+
+    @Test fun unlinkingAnEndOfAChainKeepsTheRest() = runBlocking {
+        for ((song, left) in listOf("a" to link("b", "c"), "c" to link("a", "b"))) {
+            val p = pairedPlaylist("a", "b", "c")
+            assertTrue(repo.linkSongs(p.id, key("a"), key("b")))
+            assertTrue(repo.linkSongs(p.id, key("b"), key("c")))
+            repo.unlinkSong(p.id, key(song))
+            assertEquals(song, listOf(left), repo.observeLinks(p.id).first())
+        }
+    }
+
+    @Test fun removeEntryFollowsTheChosenCopyThroughASync() = runBlocking {
+        val p = repo.create("Copies", PlaylistType.STANDARD)
+        fun row(id: String, track: String, position: Int, second: Int) = PlaylistTrackEntity(id, p.id, SourceType.PLEX, track, position,
+            "2026-01-01T00:00:0$second.123Z", track, "Artist")
+        val dao = db.customPlaylistDao()
+        dao.replaceTracks(p.id, listOf(row("1", "a", 0, 1), row("2", "b", 1, 2), row("3", "a", 2, 3)))
+        val chosen = repo.entryAt(p.id, 2, key("a"))!!
+        assertNull(repo.entryAt(p.id, 1, key("a")))
+        // A sync writes new row ids, drops the milliseconds and brings another order.
+        fun synced(id: String, track: String, second: Int) = row(id, track, 0, second).copy(addedAt = "2026-01-01T00:00:0${second}Z")
+        dao.replaceTracks(p.id, listOf(synced("x", "a", 3), synced("y", "b", 2), synced("z", "a", 1)))
+        assertTrue(repo.observeHasEntry(p.id, chosen).first())
+        assertTrue(repo.removeEntry(p.id, chosen))
+        assertEquals(listOf("y", "z"), dao.tracks(p.id).map { it.id })
+        assertFalse(repo.observeHasEntry(p.id, chosen).first())
+        assertFalse("the other copy stays", repo.removeEntry(p.id, chosen))
+        assertEquals(listOf("y", "z"), dao.tracks(p.id).map { it.id })
+        assertEquals(2, dao.get(p.id)?.trackCount)
+    }
+
+    @Test fun removeEntryWorksWithoutAReadableTime() = runBlocking {
+        val p = repo.create("Imported", PlaylistType.STANDARD)
+        val dao = db.customPlaylistDao()
+        dao.replaceTracks(p.id, listOf("1", "2").mapIndexed { i, id ->
+            PlaylistTrackEntity(id, p.id, SourceType.PLEX, "a", i, "yesterday", "a", "Artist")
+        })
+        assertTrue(repo.removeEntry(p.id, repo.entryAt(p.id, 1, key("a"))!!))
+        assertEquals(listOf("1"), dao.tracks(p.id).map { it.id })
     }
 
     private class FakeCatalog : CatalogRepository {

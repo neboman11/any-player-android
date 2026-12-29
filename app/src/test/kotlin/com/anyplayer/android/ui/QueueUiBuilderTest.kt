@@ -1,10 +1,13 @@
 package com.anyplayer.android.ui
 
+import com.anyplayer.android.core.model.BreakSchedule
 import com.anyplayer.android.core.model.QueueEntry
 import com.anyplayer.android.core.model.QueueOps
 import com.anyplayer.android.core.model.QueueState
+import com.anyplayer.android.core.model.ScheduleEvent
 import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.core.model.reduce
 import com.anyplayer.android.dj.PreparationStatus
 import com.anyplayer.android.ui.nowplaying.DjQueueHint
 import com.anyplayer.android.ui.nowplaying.QueueRowKind
@@ -159,5 +162,25 @@ class QueueUiBuilderTest {
                 assertEquals(started.cursor, started.blockStart(started.cursor))
             }
         }
+    }
+
+    @Test fun djRowStandsInFrontOfTheScheduledBlock() {
+        // X, a three-song block, Y, another one, Z
+        val tracks = songs("X", "A", "B", "C", "Y", "D", "E", "F", "Z").map { it.copy(url = "http://localhost/${it.id}") }
+        val links = setOf(1, 2, 5, 6)
+        for (shuffle in listOf(false, true)) for (current in tracks.indices) for (songsUntilBreak in 0..4) {
+            val queue = queue(tracks, links, current, shuffle)
+            val schedule = reduce(BreakSchedule(enabled = true, songsUntilBreak = songsUntilBreak, anchorOrderPos = queue.cursor,
+                orderVersion = queue.contentVersion), ScheduleEvent.CursorMoved, queue, Random(1))
+            val target = schedule.targetUid ?: continue
+            val rows = QueueUiBuilder.build(queue, DjQueueHint(showEntries = true, songsAway = schedule.songsAway(queue))).upcoming
+            val dj = rows.indexOfFirst { it.isDj }
+            assertEquals("shuffle=$shuffle current=$current $songsUntilBreak", target, rows[dj + 1].uid)
+        }
+        val first = queue(tracks, links, 1)
+        val schedule = reduce(BreakSchedule(enabled = true, songsUntilBreak = 1, anchorOrderPos = 1, orderVersion = first.contentVersion),
+            ScheduleEvent.CursorMoved, first, Random(1))
+        val rows = QueueUiBuilder.build(first, DjQueueHint(showEntries = true, songsAway = schedule.songsAway(first))).upcoming
+        assertEquals(listOf("then: B → C", "Y", "AnyPlayer DJ", "D → E → F", "Z"), rows.map { it.title })
     }
 }

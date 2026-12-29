@@ -34,7 +34,12 @@ interface PlaylistRepository {
     suspend fun setDistinct(id: String, distinct: Boolean)
 
     suspend fun addTrack(playlistId: String, track: Track)
-    suspend fun removeTrackAt(playlistId: String, index: Int)
+    /** The entry of a STANDARD playlist at [index]; null when another song is there by now. */
+    suspend fun entryAt(playlistId: String, index: Int, song: SongKey): PlaylistEntry?
+    /** Whether the playlist still has [entry]. */
+    fun observeHasEntry(playlistId: String, entry: PlaylistEntry): Flow<Boolean>
+    /** Removes exactly [entry]; false when it is gone. */
+    suspend fun removeEntry(playlistId: String, entry: PlaylistEntry): Boolean
     suspend fun reorderTracks(playlistId: String, orderedTrackIds: List<String>)
 
     suspend fun replaceUnionSources(unionId: String, sources: List<Pair<SourceType, String>>)

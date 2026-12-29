@@ -14,6 +14,7 @@ import com.anyplayer.android.core.model.Track
 import com.anyplayer.android.core.model.UnionPlaylistSource
 import com.anyplayer.android.core.model.normalizePlaylistId
 import com.anyplayer.android.data.catalog.CatalogRepository
+import com.anyplayer.android.data.playlists.PlaylistEntry
 import com.anyplayer.android.data.playlists.PlaylistRepository
 import com.anyplayer.android.playback.PlaybackEngine
 import com.anyplayer.android.ui.components.ComputeDispatcher
@@ -199,10 +200,12 @@ class CustomPlaylistViewModel @Inject constructor(
         _messages.send("Added to ${choice.name}")
     }
 
-    /** STANDARD only; [originalIndex] is the stored position (also used for duplicate removal). */
-    fun removeTrackAt(originalIndex: Int) = launchCatching("Could not remove track") {
-        playlists.removeTrackAt(playlistId, originalIndex)
-    }
+    /** STANDARD only: what to remove once the user confirms, since a sync can move it until then. */
+    suspend fun entryAt(originalIndex: Int, song: SongKey): PlaylistEntry? = playlists.entryAt(playlistId, originalIndex, song)
+
+    fun hasEntry(entry: PlaylistEntry): Flow<Boolean> = playlists.observeHasEntry(playlistId, entry)
+
+    fun remove(entry: PlaylistEntry) = launchCatching("Could not remove track") { playlists.removeEntry(playlistId, entry) }
 
     /** The open picker follows the playlist, including tracks outside the table's filter. */
     fun pairChoices(song: SongKey): Flow<List<PairChoice>> =

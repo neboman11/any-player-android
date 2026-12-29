@@ -301,6 +301,50 @@ class LibraryUiTest {
         compose.onNode(hasText("Obsolete choice") and hasAnyAncestor(isDialog())).assertDoesNotExist()
     }
 
+    private fun confirmRemoval() = compose.onNode(hasText("Remove") and hasAnyAncestor(isDialog())).performClick()
+
+    @Test fun openRemoveDialogKeepsTheChosenTrackWhenASyncMovesIt() = runBlocking {
+        val playlist = seed("Moving mix", listOf("One", "Two", "Three", "Four").map { song(it.lowercase(), it) })
+        openPlaylist(playlist.name)
+        rowAction("3. Three", "Remove")
+        await(hasText("Remove track?")).assertIsDisplayed()
+        app!!.recreate()
+        await(hasText("Remove track?")).assertIsDisplayed()
+        database.customPlaylistDao().removeAt(playlist.id, 0, "2026-01-01T00:00:00Z")
+        compose.waitUntil(30_000) { compose.onAllNodesWithText("Tracks: 3").fetchSemanticsNodes().isNotEmpty() }
+        confirmRemoval()
+        show("Tracks: 2")
+        assertEquals(listOf("two", "four"), playlists.observeTracks(playlist.id).first().map { it.id })
+    }
+
+    @Test fun removeDialogClosesWhenItsTrackIsGone() = runBlocking {
+        val playlist = seed("Shrinking mix", listOf("One", "Two", "Three").map { song(it.lowercase(), it) })
+        openPlaylist(playlist.name)
+        rowAction("2. Two", "Remove")
+        await(hasText("Remove track?")).assertIsDisplayed()
+        database.customPlaylistDao().removeAt(playlist.id, 1, "2026-01-01T00:00:00Z")
+        waitAbsent("Remove track?")
+        show("Tracks: 2")
+        assertEquals(listOf("one", "three"), playlists.observeTracks(playlist.id).first().map { it.id })
+    }
+
+    @Test fun removeDuplicateDialogKeepsTheChosenCopy() = runBlocking {
+        val playlist = seed("Copies mix", listOf(song("one", "One"), song("two", "Two"), song("one", "One")))
+        playlists.setDistinct(playlist.id, true)
+        val dao = database.customPlaylistDao()
+        val rows = dao.tracks(playlist.id).mapIndexed { i, row -> row.copy(addedAt = "2026-01-01T00:00:0${i}Z") }
+        dao.replaceTracks(playlist.id, rows)
+        openPlaylist(playlist.name)
+        clickList("Remove")
+        await(hasText("Remove duplicate?")).assertIsDisplayed()
+        // The chosen last copy moves to the front.
+        dao.replaceTracks(playlist.id, listOf(rows[2], rows[0], rows[1]))
+        compose.waitForIdle()
+        confirmRemoval()
+        show("Tracks: 2")
+        assertEquals(listOf(rows[0].addedAt, rows[1].addedAt), dao.tracks(playlist.id).map { it.addedAt })
+    }
+
     @Test fun unpairRemovesMarks() = runBlocking {
         val songs = listOf("One", "Two", "Three", "Four", "Five").map { song(it.lowercase(), it) }
         val keys = songs.map { it.songKey() }
@@ -483,6 +527,12 @@ class LibraryUiTest {
         tab("PLAYLISTS")
         compose.onNodeWithContentDescription("Back").performClick()
         show("Navigation mix")
+    }
+
+    /** Removes the entry that is at [index] now, as the playlist screen does after asking. */
+    private suspend fun PlaylistRepository.removeTrackAt(playlistId: String, index: Int) {
+        val song = observeTracks(playlistId).first()[index].songKey()
+        assertTrue(removeEntry(playlistId, entryAt(playlistId, index, song)!!))
     }
 
     private fun open() { app = ActivityScenario.launch(MainActivity::class.java) }

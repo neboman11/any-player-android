@@ -15,6 +15,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -28,6 +29,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.anyplayer.android.ui.components.SourceBadge
 import com.anyplayer.android.ui.components.TrackSearchField
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private const val SHORT_GAP = "These songs use different players, so there may be a short gap between them"
 
@@ -40,9 +43,13 @@ fun PairSongDialog(
     onDismiss: () -> Unit,
 ) {
     var search by remember { mutableStateOf("") }
-    val matches = remember(choices, search) {
+    // Null until the first search is done; after that the last matches stay until the next ones are found.
+    var matches by remember { mutableStateOf<List<PairChoice>?>(null) }
+    LaunchedEffect(choices, search) {
         val needle = search.trim()
-        choices.filter { it.title.contains(needle, ignoreCase = true) || it.subtitle.contains(needle, ignoreCase = true) }
+        matches = withContext(Dispatchers.Default) {
+            choices.filter { it.title.contains(needle, ignoreCase = true) || it.subtitle.contains(needle, ignoreCase = true) }
+        }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -58,8 +65,8 @@ fun PairSongDialog(
                     item { Text("No other song in this playlist can play after this one.") }
                 } else {
                     item { TrackSearchField(value = search, onValueChange = { search = it }) }
-                    if (matches.isEmpty()) item { Text("No tracks match your search") }
-                    items(matches, key = { "${it.song.source}:${it.song.id}" }) { choice ->
+                    if (matches?.isEmpty() == true) item { Text("No tracks match your search") }
+                    items(matches.orEmpty(), key = { "${it.song.source}:${it.song.id}" }) { choice ->
                         ChoiceRow(choice) {
                             onPick(choice)
                             onDismiss()

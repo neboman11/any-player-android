@@ -84,7 +84,7 @@ internal fun LoadingRow(text: String) {
 }
 
 /** Duplicate groups as lazy items; remove controls only when [onRemove] is non-null (STANDARD). */
-internal fun LazyListScope.duplicateGroupItems(groups: List<DuplicateGroupUi>, onRemove: ((Int) -> Unit)?) {
+internal fun LazyListScope.duplicateGroupItems(groups: List<DuplicateGroupUi>, onRemove: ((TrackRowUi) -> Unit)?) {
     if (groups.isEmpty()) return
     item(key = "duplicates_title", contentType = "title") { SectionTitle("Duplicates") }
     groups.forEach { group ->
@@ -99,7 +99,7 @@ internal fun LazyListScope.duplicateGroupItems(groups: List<DuplicateGroupUi>, o
             Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 DuplicateLine(row, modifier = Modifier.weight(1f))
                 if (onRemove != null) {
-                    TextButton(onClick = { onRemove(row.originalIndex) }) {
+                    TextButton(onClick = { onRemove(row) }) {
                         Text("Remove", color = MaterialTheme.colorScheme.error)
                     }
                 }

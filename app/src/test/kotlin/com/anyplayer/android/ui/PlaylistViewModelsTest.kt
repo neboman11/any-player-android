@@ -84,7 +84,10 @@ class PlaylistViewModelsTest {
         vm.toggleSort(TrackSortColumn.TITLE); vm.setFilter("Alpha"); runCurrent()
         assertEquals(listOf(1, 2), vm.state.value.table.rows.map { it.originalIndex })
         assertEquals("Alpha", handle.get<String>("playlist_custom_track_filter"))
-        vm.removeTrackAt(vm.state.value.table.rows.last().originalIndex); runCurrent()
+        val row = vm.state.value.table.rows.last()
+        val entry = vm.entryAt(row.originalIndex, row.track.songKey())!!
+        assertNull("another song took the row", vm.entryAt(0, row.track.songKey()))
+        vm.remove(entry); runCurrent()
         assertEquals(listOf(2), playlists.removals)
         vm.toggleSort(TrackSortColumn.TITLE); runCurrent()
         assertFalse(vm.state.value.table.sort.ascending)

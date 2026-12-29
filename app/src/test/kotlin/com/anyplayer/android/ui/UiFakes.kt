@@ -89,7 +89,10 @@ internal class UiPlaylists : PlaylistRepository {
     override suspend fun delete(id: String) { customPlaylists.value = customPlaylists.value.filterNot { it.id == id } }
     override suspend fun setDistinct(id: String, distinct: Boolean) { customPlaylists.value = customPlaylists.value.map { if (it.id == id) it.copy(isDistinct = distinct) else it } }
     override suspend fun addTrack(playlistId: String, track: Track) { additions += playlistId to track }
-    override suspend fun removeTrackAt(playlistId: String, index: Int) { removals += index }
+    override suspend fun entryAt(playlistId: String, index: Int, song: SongKey) =
+        if (tracks.value.getOrNull(index)?.songKey() == song) PlaylistEntry(song, index.toLong(), 0, 1) else null
+    override fun observeHasEntry(playlistId: String, entry: PlaylistEntry) = tracks.map { list -> list.any { it.songKey() == entry.song } }
+    override suspend fun removeEntry(playlistId: String, entry: PlaylistEntry): Boolean { removals += entry.addedAt.toInt(); return true }
     override suspend fun reorderTracks(playlistId: String, orderedTrackIds: List<String>) = Unit
     override suspend fun replaceUnionSources(unionId: String, sources: List<Pair<SourceType, String>>) { replacementSources = sources }
     override suspend fun materializeUnion(unionId: String, forceRefresh: Boolean, onProgress: (String) -> Unit): List<Track> {

@@ -29,6 +29,8 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -39,8 +41,10 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.anyplayer.android.core.model.PlaylistType
 import com.anyplayer.android.core.model.SongKey
+import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.Track
 import com.anyplayer.android.core.model.songKey
+import com.anyplayer.android.data.playlists.PlaylistEntry
 import com.anyplayer.android.ui.components.AddToPlaylistDialog
 import com.anyplayer.android.ui.components.ConfirmDialog
 import com.anyplayer.android.ui.components.MessagesEffect
@@ -50,9 +54,12 @@ import com.anyplayer.android.ui.components.RefreshFeedback
 import com.anyplayer.android.ui.components.ScreenPadding
 import com.anyplayer.android.ui.components.SectionTitle
 import com.anyplayer.android.ui.components.TrackRowAction
+import com.anyplayer.android.ui.components.TrackRowUi
 import com.anyplayer.android.ui.components.TrackSortColumn
 import com.anyplayer.android.ui.components.TrackTable
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 private val StandardRowActions = listOf(
     TrackRowAction.PLAY,
@@ -71,6 +78,17 @@ private fun PairsUi.actionsFor(index: Int): List<TrackRowAction> = when {
     else -> emptyList()
 }
 
+/** An open "Remove …?" dialog; [duplicate] tells which of the two. */
+private data class PendingRemoval(val entry: PlaylistEntry, val duplicate: Boolean)
+
+private val PendingRemovalSaver = listSaver<PendingRemoval?, Any>(
+    save = { p -> p?.run { listOf(entry.song.source.name, entry.song.id, entry.addedAt, entry.copy, entry.copies, duplicate) }.orEmpty() },
+    restore = { v ->
+        if (v.isEmpty()) null else PendingRemoval(PlaylistEntry(SongKey(SourceType.valueOf(v[0] as String), v[1] as String),
+            v[2] as Long, v[3] as Int, v[4] as Int), v[5] as Boolean)
+    },
+)
+
 @Composable
 fun CustomPlaylistRoute(viewModel: CustomPlaylistViewModel = hiltViewModel()) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -84,7 +102,9 @@ fun CustomPlaylistRoute(viewModel: CustomPlaylistViewModel = hiltViewModel()) {
             onPlayFrom = viewModel::playFrom,
             onAddToQueue = viewModel::addToQueue,
             onAddToPlaylist = viewModel::addToPlaylist,
-            onRemoveAt = viewModel::removeTrackAt,
+            entryAt = viewModel::entryAt,
+            hasEntry = viewModel::hasEntry,
+            onRemove = viewModel::remove,
             pairChoices = viewModel::pairChoices,
             onPair = viewModel::pair,
             onUnpair = viewModel::unpair,
@@ -105,7 +125,9 @@ class CustomPlaylistActions(
     val onPlayFrom: (Int) -> Unit,
     val onAddToQueue: (Track) -> Unit,
     val onAddToPlaylist: (PlaylistChoice, Track) -> Unit,
-    val onRemoveAt: (Int) -> Unit,
+    val entryAt: suspend (Int, SongKey) -> PlaylistEntry?,
+    val hasEntry: (PlaylistEntry) -> Flow<Boolean>,
+    val onRemove: (PlaylistEntry) -> Unit,
     val pairChoices: (SongKey) -> Flow<List<PairChoice>>,
     val onPair: (SongKey, PairChoice) -> Unit,
     val onUnpair: (SongKey) -> Unit,
@@ -124,8 +146,11 @@ fun CustomPlaylistScreen(state: CustomDetailUi, filter: String, actions: CustomP
     val isUnion = state.type == PlaylistType.UNION
     var pickerTrack by remember { mutableStateOf<Track?>(null) }
     var pairTrack by remember { mutableStateOf<Track?>(null) }
-    var pendingTrackRemoval by rememberSaveable { mutableStateOf<Int?>(null) }
-    var pendingDuplicateRemoval by rememberSaveable { mutableStateOf<Int?>(null) }
+    var pendingRemoval by rememberSaveable(stateSaver = PendingRemovalSaver) { mutableStateOf<PendingRemoval?>(null) }
+    val scope = rememberCoroutineScope()
+    fun askToRemove(row: TrackRowUi, duplicate: Boolean) {
+        scope.launch { pendingRemoval = actions.entryAt(row.originalIndex, row.track.songKey())?.let { PendingRemoval(it, duplicate) } }
+    }
     var editingSources by rememberSaveable { mutableStateOf(false) }
 
     TrackTable(
@@ -138,7 +163,7 @@ fun CustomPlaylistScreen(state: CustomDetailUi, filter: String, actions: CustomP
                 TrackRowAction.ADD_TO_PLAYLIST -> pickerTrack = row.track
                 TrackRowAction.PLAY_AFTER -> pairTrack = row.track
                 TrackRowAction.UNPAIR -> actions.onUnpair(row.track.songKey())
-                TrackRowAction.REMOVE -> pendingTrackRemoval = row.originalIndex
+                TrackRowAction.REMOVE -> askToRemove(row, duplicate = false)
             }
         },
         onSortClick = actions.onSortClick,
@@ -194,7 +219,7 @@ fun CustomPlaylistScreen(state: CustomDetailUi, filter: String, actions: CustomP
         }
         duplicateGroupItems(
             state.duplicates,
-            onRemove = if (isUnion) null else { index -> pendingDuplicateRemoval = index },
+            onRemove = if (isUnion) null else { row -> askToRemove(row, duplicate = true) },
         )
     }
 
@@ -219,22 +244,18 @@ fun CustomPlaylistScreen(state: CustomDetailUi, filter: String, actions: CustomP
             )
         }
     }
-    pendingTrackRemoval?.let { index ->
+    pendingRemoval?.let { (entry, duplicate) ->
+        LaunchedEffect(entry) {
+            actions.hasEntry(entry).first { present -> !present }
+            pendingRemoval = null
+        }
         ConfirmDialog(
-            title = "Remove track?",
-            text = "This removes the track from the playlist.",
+            title = if (duplicate) "Remove duplicate?" else "Remove track?",
+            text = if (duplicate) "This removes the selected duplicate occurrence from the playlist."
+                else "This removes the track from the playlist.",
             confirmLabel = "Remove",
-            onConfirm = { actions.onRemoveAt(index) },
-            onDismiss = { pendingTrackRemoval = null },
-        )
-    }
-    pendingDuplicateRemoval?.let { index ->
-        ConfirmDialog(
-            title = "Remove duplicate?",
-            text = "This removes the selected duplicate occurrence from the playlist.",
-            confirmLabel = "Remove",
-            onConfirm = { actions.onRemoveAt(index) },
-            onDismiss = { pendingDuplicateRemoval = null },
+            onConfirm = { actions.onRemove(entry) },
+            onDismiss = { pendingRemoval = null },
         )
     }
     if (editingSources) {

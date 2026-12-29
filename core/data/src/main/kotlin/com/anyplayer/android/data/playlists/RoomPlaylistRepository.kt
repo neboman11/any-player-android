@@ -108,7 +108,21 @@ class RoomPlaylistRepository @Inject constructor(
         val now = Instant.now().toString()
         dao.append(PlaylistTrackEntity(UUID.randomUUID().toString(), playlistId, track.source, track.id, 0, now, track.title, track.artist, track.album, track.durationMs, track.imageUrl, track.url), now)
     }
-    override suspend fun removeTrackAt(playlistId: String, index: Int) = locked(playlistId) { dao.removeAt(playlistId, index, Instant.now().toString()) }
+    override suspend fun entryAt(playlistId: String, index: Int, song: SongKey): PlaylistEntry? =
+        playlistEntry(dao.tracks(playlistId).identities(), index)?.takeIf { it.song == song.normalized() }
+    override fun observeHasEntry(playlistId: String, entry: PlaylistEntry): Flow<Boolean> =
+        dao.observeTracks(playlistId).map { findEntry(it.identities(), entry) != null }.distinctUntilChanged().flowOn(Dispatchers.Default)
+    override suspend fun removeEntry(playlistId: String, entry: PlaylistEntry): Boolean = locked(playlistId) {
+        db.withTransaction {
+            val index = findEntry(dao.tracks(playlistId).identities(), entry) ?: return@withTransaction false
+            dao.removeAt(playlistId, index, Instant.now().toString())
+            true
+        }
+    }
+    /** Imported files are not checked for readable times; entries without one still count as copies. */
+    private fun List<PlaylistTrackEntity>.identities() = map { row ->
+        row.toTrack().songKey() to runCatching { Instant.parse(row.addedAt).epochSecond }.getOrDefault(0)
+    }
     override suspend fun reorderTracks(playlistId: String, orderedTrackIds: List<String>) = locked(playlistId) { dao.reorder(playlistId, orderedTrackIds, Instant.now().toString()) }
 
     override suspend fun replaceUnionSources(unionId: String, sources: List<Pair<SourceType, String>>) = editSources(unionId) {

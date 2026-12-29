@@ -67,6 +67,23 @@ class NowPlayingViewModelTest {
         assertEquals(listOf(10L, 12L), vm.state.value.queue.history.map { it.uid })
     }
 
+    @Test fun rowsFollowAQueueWhoseLinksAloneChange() = runTest(dispatcher) {
+        val tracks = listOf("x", "a", "b").map { track(it) }
+        fun QueueState.linked(vararg links: Int) = QueueOps.replace(this, tracks, 0, kotlin.random.Random(0), links = links.toSet())
+        val engine = RecordingEngine().apply { queue.value = QueueState().linked() }
+        val vm = NowPlayingViewModel(engine, FakeDj(), dispatcher).also { viewModel = it }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect() }
+        runCurrent()
+        fun titles() = vm.state.value.queue.upcoming.map { it.title }
+        assertEquals(listOf("a", "b"), titles())
+        engine.queue.value = engine.queue.value.linked(1); runCurrent()
+        assertEquals(listOf("a → b"), titles())
+        engine.queue.value = engine.queue.value.linked(0); runCurrent()
+        assertEquals(listOf("then: a", "b"), titles())
+        engine.queue.value = engine.queue.value.linked(); runCurrent()
+        assertEquals(listOf("a", "b"), titles())
+    }
+
     @Test fun cursorMoveInsideBlockReusesRows() = runTest(dispatcher) {
         val engine = RecordingEngine().apply {
             queue.value = QueueState(
