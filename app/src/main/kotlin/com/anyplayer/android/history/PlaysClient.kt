@@ -2,6 +2,7 @@ package com.anyplayer.android.history
 
 import com.anyplayer.android.core.model.AppJson
 import com.anyplayer.android.core.model.SourceType
+import com.anyplayer.android.core.model.withoutCredentials
 import com.anyplayer.android.data.db.entity.PlayOutboxEntity
 import com.anyplayer.android.data.net.HttpFailure
 import com.anyplayer.android.data.net.await
@@ -144,7 +145,8 @@ class PlaysClient @Inject constructor(private val http: OkHttpClient) {
     }
 
     private fun wire(play: PlayOutboxEntity) = PlayWire(play.id, play.source, play.trackId, play.title, play.artist, play.album,
-        play.durationMs, play.imageUrl, Instant.ofEpochMilli(play.startedAtMs).toString(), Instant.ofEpochMilli(play.endedAtMs).toString(),
+        // The row can come from a version that did not clean addresses.
+        play.durationMs, play.imageUrl?.let(::withoutCredentials), Instant.ofEpochMilli(play.startedAtMs).toString(), Instant.ofEpochMilli(play.endedAtMs).toString(),
         play.utcOffsetMinutes, play.listenedMs)
 
     // No default: AppJson omits defaults, and the server requires the field.

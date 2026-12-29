@@ -21,11 +21,14 @@ class PlexArtworkTest {
         assertEquals("an address only the other device uses", "https://plex.example/base/library/metadata/7/thumb/3?X-Plex-Token=own",
             address("http://192.168.1.5:32400/library/metadata/7/thumb/3"))
         assertEquals("https://plex.example/base/playlists/9/composite/3?X-Plex-Token=own", address("http://192.168.1.5:32400/playlists/9/composite/3"))
-        assertEquals("https://plex.example/base/photo/a?width=9&X-Plex-Token=own", address("https://plex.example/base/photo/a?width=9"))
+        assertEquals("https://plex.example/base/library/metadata/7/thumb/3?width=9&X-Plex-Token=own", address("https://plex.example/base/library/metadata/7/thumb/3?width=9"))
     }
 
     @Test fun otherPicturesNeverGetTheToken() {
         for (url in listOf("https://i.scdn.co/image/ab", "https://jf/Items/7/Images/Primary?tag=1", "https://evil/library/metadata/7/thumb/3/../../x",
+            // Another application on the same proxy, also below the path of Plex.
+            "https://plex.example/base/photo/a?width=9", "https://plex.example/photos/cover.jpg", "https://plex.example/base/../photos/cover.jpg",
+            "https://plex.example/base/library/metadata/7/thumb/3/cover.jpg", "https://plex.example/base/library%2Fmetadata%2F7%2Fthumb%2F3",
             "https://plex.example.evil/base/photo/a", "http://plex.example/base/photo/a", "https://plex.example:444/base/photo/a")) assertNull(url, address(url))
         assertNull(plexAddress("https://plex.example/base/a".toHttpUrl(), connection.copy(token = null)))
     }

@@ -76,6 +76,12 @@ class SpotifyBackend internal constructor(
     /** What the Spotify device has loaded, in `uris` order. */
     private var items: List<Item> = emptyList()
     private var currentIndex = -1
+    /**
+     * The first copy the device can be at when equal songs follow each other: its reports do not tell them apart, and a
+     * jump back can be the next copy as well as the user's. [currentIndex] is then the likely copy, not a proven one.
+     */
+    private var provenIndex = -1
+    private val copyProven get() = provenIndex == currentIndex
     /** Last item allowed to play; the end-of-item pause fires after it. */
     private var stopIndex = -1
     private var pendingPositionMs = 0L
@@ -85,11 +91,19 @@ class SpotifyBackend internal constructor(
     private var playingSeen = false
     private var lastPlayingRemainingMs = Long.MAX_VALUE
     private var stoppedAtEndPolls = 0
-    /** The song to loop; others play once. */
+    /** The song to loop, as requested; others play once. */
     private var repeatUid: Long? = null
     private val repeatOne get() = repeatUid != null && items.getOrNull(currentIndex)?.uid == repeatUid
-    /** What the device was last told about [repeatOne]. */
+    /** What the device has last confirmed about [repeatOne]. */
     private var sentRepeatOne: Boolean? = null
+    /** The device loops the current song. Until it has confirmed that, the song ends like any other. */
+    private val looping get() = repeatOne && sentRepeatOne == true
+    /** [repeatOne] could not be sent yet, as nothing told which song the device plays, or the request got no answer. */
+    private var repeatWaits = false
+
+    /** A requested position for the song [uid], until the device is known to play that song and has accepted it. */
+    private class Seek(val uid: Long, val positionMs: Long)
+    private var pendingSeek: Seek? = null
     private var shuffleChecked = false
     private var startedAtMs = 0L
     private var startPositionMs = 0L
@@ -121,8 +135,6 @@ class SpotifyBackend internal constructor(
     private var pollerJob: Job? = null
     private val pollWake = Channel<Unit>(Channel.CONFLATED)
     private var endTimerJob: Job? = null
-    /** The device plays the list this app sent, not one it was already playing. */
-    private var installedUris = false
     /** Some songs of the run are linked: what Spotify plays by itself must follow the run exactly. */
     private var pairedRun = false
     private var reloadJob: Job? = null
@@ -130,7 +142,22 @@ class SpotifyBackend internal constructor(
     private var reloadPending = false
     /** The run ended because the user plays something else on the device; it must not sound over another player. */
     private var foreignPlaying = false
+    /** Stopped here, but the device has not confirmed that it is silent. */
+    private var sounding = false
     private var reloadGeneration = 0L
+    /** When an edit made the song after the current one one that must not follow. */
+    private var nextForbiddenAtMs: Long? = null
+    /**
+     * The run is over, but the device was not silenced yet. That is tried again, less and less often, until it worked or
+     * a command starts something else, whatever fails meanwhile.
+     */
+    private var handOverDue = false
+    private var handOverWaitMs = 0L
+    private var handOverJob: Job? = null
+    /** A pause of [handOverDue] got no answer, so the device may have followed it. */
+    private var pauseUnanswered = false
+    /** Commands that wait for [commandMutex]. They come before what a check was about to do. */
+    private var waitingCommands = 0
     private var volumeJob: Job? = null
     /** Device of the last successful start; settings target it (Spotify 404s untargeted calls until it's active). */
     private var playingDeviceId: String? = null
@@ -140,6 +167,7 @@ class SpotifyBackend internal constructor(
     override suspend fun load(loadId: Long, run: Run, startIndex: Int, positionMs: Long, playWhenReady: Boolean) = command {
         val wasAudible = audible()
         resetRun()
+        sounding = wasAudible
         this.loadId = loadId
         holding = true
         items = run.songs()
@@ -154,6 +182,7 @@ class SpotifyBackend internal constructor(
         val start = run.items.take(startIndex.coerceIn(0, run.items.size)).count { it is PlanItem.Song }
             .coerceAtMost(items.lastIndex)
         currentIndex = start
+        provenIndex = start
         intendedPlaying = playWhenReady
         emit(BackendEvent.ItemStarted(loadId, key(start)))
 
@@ -162,7 +191,7 @@ class SpotifyBackend internal constructor(
             pendingPositionMs = positionMs
             setAnchor(positionMs, playing = false)
             emitPosition()
-            if (wasAudible) pauseQuietly()
+            if (wasAudible) sounding = !pauseQuietly()
             return@command
         }
 
@@ -197,9 +226,11 @@ class SpotifyBackend internal constructor(
             items = songs
             stopIndex = items.lastIndex
             currentIndex = runCurrent
+            provenIndex = runCurrent
             return@command
         }
 
+        val previousStop = stopIndex
         val current = if (items.getOrNull(currentIndex)?.uid == uid) currentIndex else items.indexOfFirst { it.uid == uid }
         if (current < 0) return@command
         val newTail = songs.subList(runCurrent + 1, songs.size)
@@ -226,25 +257,43 @@ class SpotifyBackend internal constructor(
                 stopIndex = current + common
             }
         }
+        if (stopIndex > current) nextForbiddenAtMs = null
+        else if (previousStop > current && current < items.lastIndex) nextForbiddenAtMs = clock()
         armEndTimer()
     }
 
-    override suspend fun moveToCopy(loadId: Long, run: Run, from: ItemKey, key: ItemKey) = command {
-        if (loadId != this.loadId || !holding || ended) return@command
-        // The device can be further than the last report says.
-        if (started && intendedPlaying) readState().snapshot?.let { if (it.isPlaying && locate(it) != currentIndex) onPoll(Report(it)) }
+    override suspend fun moveToCopy(loadId: Long, run: Run, from: ItemKey, key: ItemKey): Boolean = command {
+        if (loadId != this.loadId || !holding || ended || handOverDue) return@command false
         val old = (from as? ItemKey.Song)?.uid
-        if (ended || items.getOrNull(currentIndex)?.uid != old) return@command
-        val uid = (key as? ItemKey.Song)?.uid ?: return@command
+        val uid = (key as? ItemKey.Song)?.uid ?: return@command false
         val songs = run.songs().let { songs -> songs.subList(songs.indexOfFirst { it.uid == uid }.coerceAtLeast(0), songs.size) }
-        if (songs.firstOrNull()?.uid != uid || items.getOrNull(currentIndex)?.trackId != songs[0].trackId) return@command
+        if (songs.firstOrNull()?.uid != uid || items.getOrNull(currentIndex)?.trackId != songs[0].trackId) return@command false
+        if (items[currentIndex].uid != old) return@command false
+        if (started) {
+            // The device can be further than the last report says, and only a report of this very song proves that it is not.
+            val report = readState()
+            val snapshot = report.snapshot
+            val atCurrent = snapshot != null && playsCurrent(snapshot)
+            if (report.failed || !(atCurrent && copyProven) && (intendedPlaying || snapshot?.isPlaying == true)) {
+                if (snapshot != null && !atCurrent) follow(report)
+                return@command false
+            }
+            if (!atCurrent || !copyProven) {
+                // Paused, and nobody knows at which copy: the next start simply uses the new list.
+                started = false
+                cancelEndTimer()
+                pendingPositionMs = pendingSeek?.positionMs ?: positionMs()
+                pendingSeek = null
+            }
+        }
         cancelReload()
         pairedRun = pairedRun || run.hasLinks()
         if (!started) {
             items = songs
             currentIndex = 0
+            provenIndex = 0
             stopIndex = items.lastIndex
-            return@command
+            return@command true
         }
         // The device keeps its list: what it plays as the new run wants it takes over the new keys, and the
         // rest is kept out like any other song that must not follow.
@@ -253,8 +302,11 @@ class SpotifyBackend internal constructor(
         val end = currentIndex + same
         items = items.subList(0, currentIndex) + songs.subList(0, same) + items.subList(end, items.size)
         if (repeatUid == old) repeatUid = uid
+        pendingSeek = pendingSeek?.let { Seek(uid, it.positionMs) }
+        nextForbiddenAtMs = null
         stopIndex = end - 1
         armEndTimer()
+        true
     }
 
     override suspend fun seekToItem(key: ItemKey, positionMs: Long) = command {
@@ -266,9 +318,12 @@ class SpotifyBackend internal constructor(
             return@command
         }
         cancelReload()
+        endHandOver()
+        pendingSeek = null
         ended = false
         stopIndex = maxOf(stopIndex, index)
         currentIndex = index
+        provenIndex = index
         emit(BackendEvent.ItemStarted(loadId, key(index)))
         if (!started || !intendedPlaying) {
             started = false
@@ -300,7 +355,10 @@ class SpotifyBackend internal constructor(
             afterStart()
             return@command
         }
-        val resumed = try {
+        if (handOverDue) return@command scheduleHandOver(0)
+        // A position the device has not got yet: starting the song there also makes sure that it is this song.
+        val seek = pendingSeek
+        val resumed = seek == null && try {
             api.resume()
             true
         } catch (_: SpotifyCommandException) {
@@ -308,7 +366,7 @@ class SpotifyBackend internal constructor(
         }
         if (!resumed) {
             try {
-                startAt(currentIndex, positionMs())
+                startAt(currentIndex, seek?.positionMs ?: positionMs())
             } catch (e: SpotifyCommandException) {
                 fail(e, "Spotify failed to resume playback")
                 return@command
@@ -329,6 +387,7 @@ class SpotifyBackend internal constructor(
     override suspend fun pause() = command {
         if (!holding) return@command
         cancelEndTimer()
+        handOverJob?.cancel()
         if (!started || ended) {
             intendedPlaying = false
             setAnchor(positionMs(), playing = false)
@@ -345,7 +404,7 @@ class SpotifyBackend internal constructor(
             if (e.httpStatus == null || pollState()?.isPlaying == true) {
                 manualPauseUntilMs = 0L
                 fail(e, "Spotify failed to pause")
-                armEndTimer()
+                if (handOverDue) scheduleHandOver(handOverWaitMs) else armEndTimer()
                 return@command
             }
         }
@@ -355,6 +414,8 @@ class SpotifyBackend internal constructor(
         setAnchor(positionMs(), playing = false)
         reportPlaying(isPlaying = false, buffering = false, byPlayer = false)
         emitPosition()
+        // The song was over already, and now the device is silent too.
+        if (handOverDue) endRun()
     }
 
     override suspend fun seekTo(key: ItemKey, ms: Long) = command {
@@ -366,12 +427,60 @@ class SpotifyBackend internal constructor(
             emitPosition()
             return@command
         }
+        pendingSeek = Seek(items[currentIndex].uid, target)
+        if (!handOverDue) return@command sendRequests()
+        handOverWaitMs = BOUNDARY_RETRY_DELAY_MS
+        startAgain()
+    }
+
+    /** The user goes back into a song that was over: that replaces the hand-over, also when it takes several tries. */
+    private suspend fun startAgain() {
         try {
-            api.seek(target)
+            startAt(currentIndex, pendingSeek?.positionMs ?: 0L)
         } catch (e: SpotifyCommandException) {
-            fail(e, "Spotify command failed")
-            return@command
+            if (e.httpStatus != null) {
+                pendingSeek = null
+                fail(e, "Spotify failed to start playback")
+            }
+            return scheduleHandOver(nextHandOverWait())
         }
+        afterStart()
+    }
+
+    /**
+     * Spotify applies a seek or Repeat One to whatever it plays by then. So the device is asked first: if it has gone on to
+     * another song, that one is followed and the request dropped; if nobody knows, the request waits for the next report.
+     * Between the answer and the request the device can still go on; Spotify has no request that names the song.
+     */
+    private suspend fun sendRequests() {
+        val report = readState()
+        if (report.snapshot?.let(::playsCurrent) == false) follow(report) else applyRequests(report)
+        if (pendingSeek != null || repeatWaits) wakePoller()
+    }
+
+    /** Sends what waits, if [report] shows the song it is for. */
+    private suspend fun applyRequests(report: Report) {
+        val runs = holding && started && !ended
+        // A seek into a song that is over is dropped; when the run ends, the engine starts the song at that position.
+        if (!runs || pendingSeek?.uid != items.getOrNull(currentIndex)?.uid) pendingSeek = null
+        if (!runs) repeatWaits = false
+        if (pendingSeek == null && !repeatWaits) return
+        if (report.snapshot?.let(::playsCurrent) != true) return
+        pendingSeek?.let { seek ->
+            pendingSeek = null
+            try {
+                api.seek(seek.positionMs)
+                seekAccepted(seek.positionMs)
+            } catch (e: SpotifyCommandException) {
+                // Without an answer it is tried again; Spotify's own refusal is final.
+                if (e.httpStatus == null) pendingSeek = seek else fail(e, "Spotify command failed")
+            }
+        }
+        if (repeatWaits) sendRepeat(quietly = false)
+    }
+
+    private fun seekAccepted(target: Long) {
+        endHandOver()
         beginSettle(currentIndex, target)
         resetStall()
         stoppedAtEndPolls = 0
@@ -379,6 +488,10 @@ class SpotifyBackend internal constructor(
         emitPosition()
         armEndTimer()
     }
+
+    /** Whether [snapshot] shows the current song, as far as it can tell. */
+    private fun playsCurrent(snapshot: SpotifyPlaybackSnapshot): Boolean =
+        (if (clock() < settleUntilMs) indexOf(snapshot, settleIndex) else locate(snapshot)) == currentIndex
 
     override suspend fun setVolume(effectivePercent: Int) {
         val volume = effectivePercent.coerceIn(0, 100)
@@ -397,23 +510,22 @@ class SpotifyBackend internal constructor(
 
     override suspend fun setRepeatOne(key: ItemKey?) = command {
         repeatUid = (key as? ItemKey.Song)?.uid
+        repeatWaits = false
         if (holding && started && !ended) {
-            try {
-                applyRepeat()
-            } catch (e: SpotifyCommandException) {
-                fail(e, "Spotify command failed")
-            }
+            // Switching it off cannot make a wrong song loop.
+            if (repeatOne) { repeatWaits = true; sendRequests() } else sendRepeat(quietly = false)
         }
         armEndTimer()
     }
 
-    override suspend fun stop() = command {
+    override suspend fun stop(): Boolean = command {
         val audible = audible()
         resetRun()
         holding = false
         intendedPlaying = false
         setAnchor(positionMs(), playing = false)
-        if (audible) pauseQuietly()
+        sounding = audible && !pauseQuietly()
+        !sounding
     }
 
     /**
@@ -462,12 +574,16 @@ class SpotifyBackend internal constructor(
             deviceId = fresh
         }
         playingDeviceId = deviceId
-        installedUris = true
+        endHandOver()
+        pendingSeek = null
+        sounding = false
         started = true
         ended = false
         intendedPlaying = true
         manualPauseUntilMs = 0L
         currentIndex = index
+        provenIndex = index
+        nextForbiddenAtMs = null
         playingSeen = false
         lastPlayingRemainingMs = Long.MAX_VALUE
         stoppedAtEndPolls = 0
@@ -481,7 +597,7 @@ class SpotifyBackend internal constructor(
         setAnchor(positionMs, playing = false)
         // The track is already playing: settings Spotify rejects while the device activates must
         // not report the start as failed.
-        applyRepeatQuietly()
+        sendRepeat(quietly = true)
         applyVolume()
     }
 
@@ -495,13 +611,14 @@ class SpotifyBackend internal constructor(
     /** The device already plays the target near the requested position: take it over as-is. */
     private suspend fun adopt(snapshot: SpotifyPlaybackSnapshot) {
         started = true
+        sounding = false
         playingDeviceId = null // already playing: untargeted calls reach the active device
         manualPauseUntilMs = 0L
         playingSeen = true
         startedAtMs = clock()
         startPositionMs = snapshot.progressMs
         if (snapshot.shuffle) forceShuffleOff()
-        applyRepeatQuietly()
+        sendRepeat(quietly = true)
         applyVolume()
         setAnchor(snapshot.progressMs, playing = true, durationMs = durationFor(snapshot, currentIndex))
         reportPlaying(isPlaying = true, buffering = false, byPlayer = false)
@@ -551,8 +668,15 @@ class SpotifyBackend internal constructor(
     private suspend fun pollState(): SpotifyPlaybackSnapshot? = readState().snapshot
 
     private suspend fun pollOnce() {
-        if (!holding || !started || ended) return
-        onPoll(readState())
+        // While the run is over, only [retryHandOver] asks.
+        if (!holding || !started || ended || handOverDue) return
+        val report = readState()
+        if (waitingCommands == 0) follow(report)
+    }
+
+    private suspend fun follow(report: Report) {
+        onPoll(report)
+        applyRequests(report)
     }
 
     private suspend fun onPoll(report: Report) {
@@ -562,7 +686,7 @@ class SpotifyBackend internal constructor(
         val snapshot = report.snapshot
         if (snapshot == null) {
             if (pastEnd()) {
-                onNoReportAtEnd(report.failed)
+                onNoReportAtEnd(report)
                 return
             }
             nullStreak++
@@ -574,17 +698,20 @@ class SpotifyBackend internal constructor(
         nullStreak = 0
 
         val inSettle = now < settleUntilMs
-        val index = if (inSettle) indexOf(snapshot, settleIndex) else locate(snapshot)
+        var index = if (inSettle) indexOf(snapshot, settleIndex) else locate(snapshot)
+        // Another copy of the same song is no proof that the device has gone on: the user can have sought back.
+        val otherCopy = index != null && index != currentIndex && !inSettle && matches(snapshot, items[currentIndex])
+        if (otherCopy && index!! > stopIndex) index = currentIndex
         val passedStop = index != null && index > stopIndex
         // The device cannot have got there by itself yet, so the user picked this song on it.
         val deviceJump = index != null && passedStop && pairedRun && snapshot.isPlaying && (playingSeen || !inSettle) &&
             !reachedByItself(index, snapshot.progressMs)
         // The edit that put another song first came too late: the device has begun this pair, which plays on.
         val enteredPair = index != null && passedStop && snapshot.isPlaying && playingSeen && !deviceJump &&
-            reloadPending && index == currentIndex + 1 && items[index].linkedToNext
+            pairBegan(index, snapshot.progressMs, now)
         if (passedStop && playingSeen && !deviceJump && !enteredPair) {
             // Crossed the stop point (the end-of-item timer was late), possibly while a seek is settling.
-            finishAtBoundary()
+            finishAtBoundary(report)
             return
         }
         if (inSettle && !deviceJump) {
@@ -600,7 +727,7 @@ class SpotifyBackend internal constructor(
         if (index == null) {
             if (snapshot.isPlaying && endsByItself() && pastEnd(END_TOLERANCE_WINDOW_MS)) {
                 // Autoplay follows the list: it must not play on over what comes next here.
-                finishAtBoundary()
+                finishAtBoundary(report)
                 return
             }
             val id = snapshot.trackId.orEmpty()
@@ -632,14 +759,16 @@ class SpotifyBackend internal constructor(
 
         var trackChanged = false
         if (index != currentIndex) {
+            if (!otherCopy) provenIndex = index
             currentIndex = index
+            nextForbiddenAtMs = null
             playingSeen = false
             lastPlayingRemainingMs = Long.MAX_VALUE
             stoppedAtEndPolls = 0
             resetStall()
             trackChanged = true
             emit(BackendEvent.ItemStarted(loadId, key(index)))
-            if (sentRepeatOne != repeatOne) applyRepeatQuietly()
+            if (sentRepeatOne != repeatOne) sendRepeat(quietly = true)
         }
 
         val duration = durationFor(snapshot, index)
@@ -652,14 +781,16 @@ class SpotifyBackend internal constructor(
         }
         if (snapshot.shuffle) forceShuffleOffQuietly()
 
-        if (!snapshot.isPlaying && playingSeen && !repeatOne) {
+        val inTrackGap = !snapshot.isPlaying && intendedPlaying && index < stopIndex && duration > 0 && snapshot.progressMs >= duration - TRACK_GAP_MS
+        if (!snapshot.isPlaying && playingSeen && !looping) {
             if (index >= stopIndex) {
                 if (stoppedAtEnd(snapshot, duration)) {
                     endRun()
                     return
                 }
-            } else if (intendedPlaying && stoppedBetweenSongs(snapshot, duration)) {
-                if (++stoppedAtEndPolls >= STOPPED_AT_END_POLLS) {
+            } else if (inTrackGap) {
+                // It can be the change of songs, so one report does not count yet. Then it is a pause, unless all was heard.
+                if (++stoppedAtEndPolls >= STOPPED_AT_END_POLLS && duration - snapshot.progressMs <= STOPPED_AT_END_MS) {
                     continueAt(index + 1)
                     return
                 }
@@ -676,8 +807,7 @@ class SpotifyBackend internal constructor(
                 recover(REASON_ERROR_STATE, positionMs())
                 return
             }
-            val inTrackGap = intendedPlaying && index < stopIndex && duration > 0 && snapshot.progressMs >= duration - TRACK_GAP_MS
-            if (playingSeen && intendedPlaying && !inTrackGap) {
+            if (playingSeen && intendedPlaying && (!inTrackGap || stoppedAtEndPolls >= STOPPED_AT_END_POLLS)) {
                 // Paused outside the app (Spotify app, another controller): adopt it.
                 intendedPlaying = false
                 stateChanged = reportPlaying(isPlaying = false, buffering = false, byPlayer = true)
@@ -702,9 +832,9 @@ class SpotifyBackend internal constructor(
             resetStall()
         }
 
-        if (snapshot.isPlaying && index == stopIndex && !repeatOne && duration > 0 && remainingNow(snapshot, duration) <= 0) {
+        if (snapshot.isPlaying && index == stopIndex && copyProven && !looping && duration > 0 && remainingNow(snapshot, duration) <= 0) {
             // All of it was heard; anything that would follow on the device must not.
-            finishAtBoundary()
+            finishAtBoundary(report)
             return
         }
 
@@ -723,12 +853,14 @@ class SpotifyBackend internal constructor(
 
     // ---------------------------------------------------------------- end of item / run
 
-    /** The current song is the last one of the list this app sent: Spotify stops after it by itself. */
-    private fun endsByItself(): Boolean =
-        installedUris && !repeatOne && currentIndex == stopIndex && stopIndex == items.lastIndex
+    /**
+     * No song is known to follow the current one on the device. After a list this app sent Spotify stops by itself or goes on
+     * with Autoplay; after one it was already playing anything can follow. That is paused when it is heard, not before.
+     */
+    private fun endsByItself(): Boolean = !looping && currentIndex == stopIndex && stopIndex == items.lastIndex
 
-    /** How long before its end the stop item is paused, to keep out a following song that must not play. */
-    private fun endLead(): Long = if (endsByItself()) 0L else END_LEAD_MS
+    /** How long before its end the stop item is paused, to keep out a following song that must not play. Never for another reason. */
+    private fun endLead(): Long = if (endsByItself() || !copyProven) 0L else END_LEAD_MS
 
     /** Playing time left of the stop item before the run ends; negative after that. Unlike [positionMs] not cut off at the end. */
     private fun remainingToEnd(): Long {
@@ -739,7 +871,7 @@ class SpotifyBackend internal constructor(
     private fun remainingNow(snapshot: SpotifyPlaybackSnapshot, duration: Long): Long = duration - endLead() - snapshot.progressMs
 
     /** Whether the stop item should be over, or within [toleranceMs]. That is only a calculation, never a reason to end the run. */
-    private fun pastEnd(toleranceMs: Long = 0L): Boolean = intendedPlaying && playingSeen && !repeatOne &&
+    private fun pastEnd(toleranceMs: Long = 0L): Boolean = intendedPlaying && playingSeen && !looping &&
         currentIndex == stopIndex && anchor.durationMs > 0 && remainingToEnd() <= toleranceMs
 
     /**
@@ -749,7 +881,7 @@ class SpotifyBackend internal constructor(
      */
     private fun armEndTimer(recheck: Boolean = false) {
         cancelEndTimer()
-        if (!holding || !started || !intendedPlaying || ended || repeatOne || currentIndex != stopIndex) return
+        if (!holding || !started || !intendedPlaying || ended || handOverDue || looping || currentIndex != stopIndex) return
         val a = anchor
         if (!a.playing || a.durationMs <= 0) return
         val remaining = remainingToEnd()
@@ -757,7 +889,7 @@ class SpotifyBackend internal constructor(
             !recheck -> remaining.coerceAtLeast(0L)
             remaining >= POLL_NEAR_END_MS -> remaining
             // Checks get rarer when the device stays unreachable.
-            remaining <= 0 -> (-remaining / 4).coerceIn(END_CHECK_MS, POLL_PAUSED_MS)
+            remaining <= 0 -> (-remaining / 4).coerceIn(END_CHECK_MS, MAX_HAND_OVER_WAIT_MS)
             else -> remaining.coerceIn(MIN_END_CHECK_MS, END_CHECK_MS)
         }
         val armedFor = loadId
@@ -777,7 +909,9 @@ class SpotifyBackend internal constructor(
 
     private suspend fun onEndTimer() {
         if (!holding || !started || !intendedPlaying || ended || currentIndex != stopIndex) return
-        onPoll(readState())
+        val report = readState()
+        // What waits can change the end or replace the song, so it goes first and this is asked again.
+        if (waitingCommands == 0) follow(report)
         if (endTimerJob == null || remainingToEnd() < POLL_NEAR_END_MS) armEndTimer(recheck = true)
     }
 
@@ -785,11 +919,11 @@ class SpotifyBackend internal constructor(
      * The stop item should be over and there is no report. A device that says nothing plays has most likely stopped,
      * but it may also lag behind. So it is paused a moment after the end, and only what comes of that ends the run.
      */
-    private suspend fun onNoReportAtEnd(failed: Boolean) {
+    private suspend fun onNoReportAtEnd(report: Report) {
         val quietFor = if (endsByItself()) SILENT_END_MS else END_LEAD_MS
-        if (-remainingToEnd() < quietFor) return
-        val rejection = pauseAtBoundary()
-        if (rejection == null || !failed && rejection.httpStatus in NOTHING_PLAYS) endRun()
+        // With an unproven copy the device may well have another one to play.
+        if (-remainingToEnd() < quietFor || report.failed && !copyProven) return
+        finishAtBoundary(report)
     }
 
     /** Whether a device that is not playing has finished the stop item; anything else is a pause. */
@@ -801,35 +935,87 @@ class SpotifyBackend internal constructor(
             (backBy > END_TOLERANCE_WINDOW_MS || intendedPlaying && remainingToEnd() <= 0 && snapshot.progressMs <= RESET_POSITION_MS)
     }
 
-    private fun stoppedBetweenSongs(snapshot: SpotifyPlaybackSnapshot, duration: Long): Boolean =
-        (duration > 0 && snapshot.progressMs >= duration - END_TOLERANCE_WINDOW_MS) ||
-            (snapshot.progressMs <= END_TOLERANCE_WINDOW_MS && lastPlayingRemainingMs <= NEAR_END_POLL_WINDOW_MS)
-
     private fun endRun() {
         if (!playingSeen || ended) return
         ended = true
+        endHandOver()
         cancelEndTimer()
         cancelReload()
         setAnchor(positionMs(), playing = false)
         emit(BackendEvent.RunEnded(loadId))
     }
 
-    /** Do not hand audio to another backend unless Spotify actually stopped this item. */
-    private suspend fun finishAtBoundary() {
-        if (!playingSeen) return
-        val rejection = pauseAtBoundary() ?: return endRun()
-        // At the very end of a track Spotify rejects the pause (403/404) while the context ends,
-        // and GET me/player can still report the old track for a moment. Let the end pass, then
-        // look again and retry once before calling it a failure.
-        if (rejection.httpStatus == null) return fail(rejection, "Spotify failed to pause")
-        delay(BOUNDARY_RETRY_DELAY_MS)
-        if (hasStopped(readState())) return endRun()
-        val retry = pauseAtBoundary() ?: return endRun()
+    /**
+     * The run is over: do not hand audio to another backend unless Spotify actually stopped this item. [report] is what the
+     * device has just said. Near the end of a track Spotify can refuse the pause (403/404) while it still reports the old one.
+     */
+    private suspend fun finishAtBoundary(report: Report) {
+        if (!playingSeen || ended) return
+        cancelEndTimer()
+        if (!handOverDue) {
+            handOverDue = true
+            handOverWaitMs = BOUNDARY_RETRY_DELAY_MS
+        }
+        if (waitingCommands > 0) return scheduleHandOver(0)
+        val rejection = pauseAtBoundary()
+        if (rejection == null || !report.failed && report.snapshot == null && rejection.httpStatus in NOTHING_PLAYS) return endRun()
+        if (rejection.httpStatus == null) pauseUnanswered = true
+        scheduleHandOver(nextHandOverWait())
+    }
+
+    private fun nextHandOverWait(): Long =
+        handOverWaitMs.also { handOverWaitMs = (it * 2).coerceAtMost(MAX_HAND_OVER_WAIT_MS) }
+
+    private fun scheduleHandOver(waitMs: Long) {
+        handOverJob?.cancel()
+        handOverJob = scope.launch {
+            delay(waitMs)
+            commandMutex.withLock {
+                handOverJob = null
+                if (handOverDue && !ended) retryHandOver()
+            }
+        }
+    }
+
+    private fun endHandOver() {
+        handOverDue = false
+        pauseUnanswered = false
+        handOverJob?.cancel()
+        handOverJob = null
+    }
+
+    /** Tries [finishAtBoundary] again, unless the device plays what it should after all: it was behind, or the user went back. */
+    private suspend fun retryHandOver() {
+        if (pendingSeek != null) return startAgain()
         val report = readState()
-        if (hasStopped(report)) return endRun()
-        // Nobody knows: the end timer asks again.
-        if (report.failed) return armEndTimer(recheck = true)
-        fail(retry, "Spotify failed to pause")
+        if (waitingCommands > 0) return scheduleHandOver(0)
+        val snapshot = report.snapshot ?: return finishAtBoundary(report)
+        val index = locate(snapshot)
+        val stillOn = index == currentIndex && !stoppedAtEnd(snapshot, durationFor(snapshot, index))
+        when {
+            // Paused in the middle of the song, and not by this app. At its start it is the device that has gone back after the list.
+            !snapshot.isPlaying -> if (stillOn && !pauseUnanswered && snapshot.progressMs > RESET_POSITION_MS) resumeRun(report) else endRun()
+            index != null && index in currentIndex..stopIndex && (index < stopIndex || remainingNow(snapshot, durationFor(snapshot, index)) > 0) -> resumeRun(report)
+            else -> finishAtBoundary(report)
+        }
+    }
+
+    private suspend fun resumeRun(report: Report) {
+        endHandOver()
+        follow(report)
+        armEndTimer()
+    }
+
+    /**
+     * Whether the device has gone on to the pair after the current song before the edit that puts something else there could
+     * reach it: item [index] of that pair is at [progressMs]. Such a pair plays on, and the edit counts after it.
+     */
+    private fun pairBegan(index: Int, progressMs: Long, now: Long): Boolean {
+        val pair = currentIndex + 1
+        if (index < pair || !items[pair].linkedToNext || (pair until index).any { !items[it].linkedToNext }) return false
+        if (reloadPending) return true
+        val beganAt = now - progressMs - (pair until index).sumOf { items[it].durationMs }
+        return nextForbiddenAtMs?.let { beganAt <= it + PAIR_BEGAN_TOLERANCE_MS } == true
     }
 
     /** Null when Spotify accepted the pause. */
@@ -841,9 +1027,7 @@ class SpotifyBackend internal constructor(
             e
         }
 
-    private fun hasStopped(report: Report): Boolean = !report.failed && report.snapshot?.isPlaying != true
-
-    private fun audible(): Boolean = holding && started && (intendedPlaying && !ended || foreignPlaying)
+    private fun audible(): Boolean = sounding || holding && started && (intendedPlaying && !ended || foreignPlaying)
 
     /** Spotify stopped at the end of a mid-run item: continue with the next one. */
     private suspend fun continueAt(index: Int) {
@@ -886,14 +1070,15 @@ class SpotifyBackend internal constructor(
         if (started && intendedPlaying && anchor.durationMs - positionMs() <= MAX_CROSSFADE_MS + POLL_NEAR_END_MS) {
             // So close to the end the device may already play the next song: then there is nothing to go back to.
             val report = readState()
-            if (report.snapshot?.isPlaying == true && locate(report.snapshot) != currentIndex) onPoll(report)
+            if (report.snapshot?.isPlaying == true && locate(report.snapshot) != currentIndex) follow(report)
             if (ended || items.getOrNull(currentIndex)?.uid != uid) return
         }
         reloadPending = false
-        val position = positionMs()
+        val position = pendingSeek?.positionMs ?: positionMs()
         items = songs
         stopIndex = items.lastIndex
         currentIndex = index
+        provenIndex = index
         if (!started || !intendedPlaying) {
             started = false
             cancelEndTimer()
@@ -932,7 +1117,7 @@ class SpotifyBackend internal constructor(
         recoveryAttempts++
         lastRecoveryAtMs = now
         try {
-            startAt(currentIndex.coerceAtLeast(0), positionMs)
+            startAt(currentIndex.coerceAtLeast(0), pendingSeek?.positionMs ?: positionMs)
             recoveryFailed = false
         } catch (_: SpotifyCommandException) {
             recoveryFailed = true
@@ -950,22 +1135,31 @@ class SpotifyBackend internal constructor(
 
     // ---------------------------------------------------------------- helpers
 
-    private suspend fun <T> command(block: suspend () -> T): T =
-        scope.async { commandMutex.withLock { block() } }.await()
+    private suspend fun <T> command(block: suspend () -> T): T = scope.async {
+        waitingCommands++
+        commandMutex.withLock {
+            waitingCommands--
+            block()
+        }
+    }.await()
 
     private fun resetRun() {
         pollerJob?.cancel()
         pollerJob = null
         cancelEndTimer()
         cancelReload()
+        endHandOver()
+        pendingSeek = null
+        repeatWaits = false
+        nextForbiddenAtMs = null
         started = false
         ended = false
-        installedUris = false
         pairedRun = false
         foreignPlaying = false
         sentRepeatOne = null
         items = emptyList()
         currentIndex = -1
+        provenIndex = -1
         stopIndex = -1
         pendingPositionMs = 0L
         playingSeen = false
@@ -1005,7 +1199,8 @@ class SpotifyBackend internal constructor(
      */
     private fun locate(snapshot: SpotifyPlaybackSnapshot): Int? {
         val nearest = indexOf(snapshot, currentIndex) ?: return null
-        if (!snapshot.isPlaying || !playingSeen || repeatOne || nearest < currentIndex || anchor.durationMs <= 0) return nearest
+        // A device that loops the song starts it again by itself, whether or not that was requested here.
+        if (!snapshot.isPlaying || !playingSeen || snapshot.repeat == RepeatMode.ONE || nearest < currentIndex || anchor.durationMs <= 0) return nearest
         if (nearest == currentIndex && positionMs() - snapshot.progressMs <= minOf(END_TOLERANCE_WINDOW_MS, anchor.durationMs / 2)) return nearest
         return (maxOf(nearest, currentIndex + 1)..items.lastIndex)
             .filter { matches(snapshot, items[it]) && (nearest != currentIndex || reachedByItself(it, snapshot.progressMs)) }
@@ -1074,13 +1269,13 @@ class SpotifyBackend internal constructor(
         _events.tryEmit(event)
     }
 
-    private suspend fun pauseQuietly() {
+    /** False while the device may still play. */
+    private suspend fun pauseQuietly(): Boolean {
         manualPauseUntilMs = clock() + MANUAL_PAUSE_GRACE_MS
-        try {
-            api.pause()
-        } catch (_: SpotifyCommandException) {
-            manualPauseUntilMs = 0L
-        }
+        val rejection = pauseAtBoundary() ?: return true
+        manualPauseUntilMs = 0L
+        // Spotify also refuses to pause what does not play.
+        return rejection.httpStatus != null && readState().let { !it.failed && it.snapshot?.isPlaying != true }
     }
 
     /**
@@ -1100,18 +1295,20 @@ class SpotifyBackend internal constructor(
         }
     }
 
-    /** Repeat applied automatically on start/adopt; a rejection is not worth an error. */
-    private suspend fun applyRepeatQuietly() {
-        try {
-            applyRepeat()
-        } catch (_: SpotifyCommandException) {
-        }
-    }
-
-    private suspend fun applyRepeat() {
+    /**
+     * Sends [repeatOne] while the device is known to play the current song. Without an answer it is tried again; a refusal
+     * is final, and after an automatic start or change of songs ([quietly]) not worth an error.
+     */
+    private suspend fun sendRepeat(quietly: Boolean) {
         val loop = repeatOne
-        api.setRepeat(if (loop) RepeatMode.ONE else RepeatMode.OFF, playingDeviceId)
-        sentRepeatOne = loop
+        try {
+            api.setRepeat(if (loop) RepeatMode.ONE else RepeatMode.OFF, playingDeviceId)
+            sentRepeatOne = loop
+            repeatWaits = false
+        } catch (e: SpotifyCommandException) {
+            repeatWaits = e.httpStatus == null
+            if (e.httpStatus != null && !quietly) fail(e, "Spotify command failed")
+        }
     }
 
     private suspend fun applyVolume() {
@@ -1168,7 +1365,11 @@ class SpotifyBackend internal constructor(
         const val RECOVERY_FIRST_COOLDOWN_MS = 2_500L
         const val RECOVERY_COOLDOWN_MS = 4_000L
         const val RELOAD_DEBOUNCE_MS = 300L
+        /** The first wait after a hand-over that failed; it doubles up to [MAX_HAND_OVER_WAIT_MS]. */
         const val BOUNDARY_RETRY_DELAY_MS = 1_000L
+        const val MAX_HAND_OVER_WAIT_MS = 30_000L
+        /** Reports are a little old when they arrive. */
+        const val PAIR_BEGAN_TOLERANCE_MS = 500L
         const val VOLUME_DEBOUNCE_MS = 300L
         const val REASON_SNAPSHOT_LOST = "Spotify snapshot unavailable after interruption"
         const val REASON_STALLED = "Spotify playback stalled while reporting playing"

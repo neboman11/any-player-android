@@ -63,7 +63,7 @@ internal class UiPlaylists : PlaylistRepository {
     var replacementSources: List<Pair<SourceType, String>>? = null
     override fun observePlaylist(id: String) = customPlaylists.map { list -> list.firstOrNull { it.id == id } }
     override fun observeRows(id: String) = tracks.map { list ->
-        list.mapIndexed { i, track -> PlaylistRow(track, PlaylistEntry(track.songKey(), i.toLong(), 0, 1)) }
+        list.mapIndexed { i, track -> PlaylistRow(track, PlaylistEntry(track.songKey(), i.toLong(), "$i", 1)) }
     }
     override fun observeUnionSources(id: String) = sources
     val links = MutableStateFlow<List<SongLink>>(emptyList())

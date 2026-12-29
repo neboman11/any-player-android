@@ -74,9 +74,12 @@ interface PlaybackEngine {
         links: Set<Int> = emptySet(), randomStart: Boolean = true)
     /**
      * Makes the queue entry [uid], another copy of the current song, the current one: only what comes
-     * before and after changes, the song plays on. Ignored when [uid] is not such a copy.
+     * before and after changes, the song plays on. False, and nothing changes, when [uid] is not such a copy
+     * or the player is not known to be at the current song (any more).
      */
-    fun moveToCopy(uid: Long, origin: ChangeOrigin)
+    suspend fun moveToCopy(uid: Long, origin: ChangeOrigin): Boolean
+    /** Other details and addresses for the songs of the queue, in its insertion order. Never interrupts the current song. */
+    fun updateTracks(tracks: List<Track>, origin: ChangeOrigin)
     fun playNext(track: Track)
     fun playEntry(uid: Long, autoPlay: Boolean = true)
     fun play(origin: ChangeOrigin = ChangeOrigin.USER)

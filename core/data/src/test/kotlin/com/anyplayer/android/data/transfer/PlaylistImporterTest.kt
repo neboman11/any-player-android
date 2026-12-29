@@ -32,9 +32,6 @@ class PlaylistImporterTest {
         val result = plan(incoming, local)
         val newId = result.customPlaylists.first().id
         assertFalse(newId in setOf("p", legacyId))
-        assertEquals("importing the file again replaces that copy", result, plan(incoming, local + result.customPlaylists))
-        assertEquals("also after the user renamed it", newId,
-            plan(incoming, local + result.customPlaylists.map { it.copy(name = "renamed") }).customPlaylists.first().id)
         assertEquals(fromFile, result.customPlaylists.last())
         assertEquals(newId, result.playlistTracks.single().playlistId)
         assertEquals(link.copy(playlistId = newId), result.playlistLinks.single())
@@ -56,13 +53,73 @@ class PlaylistImporterTest {
         val received = track().copy(url = url, imageUrl = image)
         for (policy in listOf(MergePolicy.REPLACE_ALL, MergePolicy.MERGE_PREFER_IMPORT)) {
             fun imported(row: PlaylistTrack, picture: String?) = planPlaylistImport(AnyPlayerStateData(listOf(playlist().copy(imageUrl = picture)), listOf(row)),
-                listOf(playlist().copy(imageUrl = image + token)), listOf(here), emptyList(), policy, "import").data
+                listOf(playlist().copy(imageUrl = image + token)), listOf(here), emptyList(), policy, "import", servers = listOf("http://plex")).data
             val same = imported(received, image)
             assertEquals(here, same.playlistTracks.single())
             assertEquals(image + token, same.customPlaylists.single().imageUrl)
             val changed = imported(received.copy(imageUrl = "$image/new"), null)
             assertEquals("$image/new", changed.playlistTracks.single().imageUrl)
-            assertNull("a removed picture", changed.customPlaylists.single().imageUrl)
+            for (unusable in listOf(null, "http://192.168.1.5:32400/library/metadata/1/thumb/2"))
+                assertEquals("$unusable", here, imported(received.copy(imageUrl = unusable), unusable).playlistTracks.single())
+            assertEquals("a missing picture replaces none", image + token, changed.customPlaylists.single().imageUrl)
+        }
+    }
+
+    @Test fun everyCopyOfASongKeepsItsOwnAddresses() {
+        fun row(id: String, second: Int, picture: String?) = track().copy(id = id, addedAt = "2023-11-14T22:13:2${second}Z", position = second, imageUrl = picture)
+        val here = listOf(row("1", 1, "http://plex/1?X-Plex-Token=t"), row("2", 2, "http://plex/2?X-Plex-Token=t"), row("3", 3, null)).map { it.copy(url = "http://plex/s?X-Plex-Token=t") }
+        fun pictures(vararg received: PlaylistTrack) = planPlaylistImport(AnyPlayerStateData(listOf(playlist()), received.mapIndexed { i, row -> row.copy(id = "new$i", position = i) }),
+            listOf(playlist()), here, emptyList(), MergePolicy.REPLACE_ALL, "cfg", servers = listOf("http://plex")).data.playlistTracks
+            .onEach { assertEquals("http://plex/s?X-Plex-Token=t", it.url) }.map { it.imageUrl?.substringBefore('?')?.last() }
+        assertEquals(listOf('1', '2', null), pictures(row("", 1, null), row("", 2, null), row("", 3, null)))
+        assertEquals("in another order", listOf('2', null, '1'), pictures(row("", 2, null), row("", 3, null), row("", 1, null)))
+        assertEquals("one was removed", listOf('2', null), pictures(row("", 2, null), row("", 3, null)))
+        assertEquals("a new copy takes none from another", listOf('1', '2', null, null), pictures(row("", 1, null), row("", 2, null), row("", 3, null), row("", 5, null)))
+    }
+
+    /** The copy "Keep Local" makes of a playlist is the user's as soon as it was edited. */
+    @Test fun keepLocalNeverOverwritesAnEditedCopy() {
+        val link = PlaylistSongLink("p", SourceType.PLEX, "song", SourceType.PLEX, "next")
+        val union = playlist("union").copy(id = "u", playlistType = PlaylistType.UNION)
+        for (bringsACopy in listOf(false, true)) {
+            val brought = if (bringsACopy) listOf(playlist("from file").copy(id = "p_import_" + java.util.UUID.nameUUIDFromBytes("p".toByteArray()))) else emptyList()
+            val file = AnyPlayerStateData(listOf(playlist("incoming"), union) + brought, listOf(track(), track().copy(id = "row2", trackId = "next", position = 1)),
+                listOf(UnionPlaylistSource("s", "u", SourceType.CUSTOM, "p", 0, "now")), playlistLinks = listOf(link))
+            var library = AnyPlayerStateData(listOf(playlist(), union.copy(name = "local union")))
+            fun import(): String {
+                val plan = planPlaylistImport(file, library.customPlaylists, library.playlistTracks, library.unionPlaylistSources, MergePolicy.MERGE_KEEP_LOCAL,
+                    "import", existingLinks = library.playlistLinks).data
+                val ids = plan.customPlaylists.map { it.id }.toSet()
+                library = AnyPlayerStateData(library.customPlaylists.filter { it.id !in ids } + plan.customPlaylists,
+                    library.playlistTracks.filter { it.playlistId !in ids } + plan.playlistTracks,
+                    library.unionPlaylistSources.filter { it.unionPlaylistId !in ids } + plan.unionPlaylistSources,
+                    playlistLinks = library.playlistLinks.filter { it.playlistId !in ids } + plan.playlistLinks)
+                return plan.customPlaylists.first().id
+            }
+            fun edit(id: String, change: (CustomPlaylist) -> CustomPlaylist) { library = library.copy(customPlaylists = library.customPlaylists.map { if (it.id == id) change(it) else it }) }
+            val first = import()
+            assertEquals(bringsACopy, first.endsWith("_1"))
+            val before = library
+            assertEquals("unchanged, so it is used again", first, import())
+            assertEquals(before, library)
+            edit(first) { it.copy(updatedAt = "2023-11-14T22:13:20.900Z") }
+            assertEquals("sync drops the fraction of a second", first, import())
+            val edits = listOf<(String) -> Unit>(
+                { id -> edit(id) { it.copy(name = "renamed") } },
+                { id -> edit(id) { it.copy(updatedAt = "2024-01-01T00:00:00Z") } },
+                { id -> library = library.copy(playlistTracks = library.playlistTracks.filterNot { it.playlistId == id && it.trackId == "next" }) },
+                { id -> library = library.copy(playlistLinks = library.playlistLinks.filterNot { it.playlistId == id }) },
+            )
+            for (change in edits) {
+                val id = import()
+                change(id)
+                val edited = library.copy(customPlaylists = library.customPlaylists.filter { it.id == id }, playlistTracks = library.playlistTracks.filter { it.playlistId == id })
+                val next = import()
+                assertNotEquals(id, next)
+                assertEquals("the edited copy stays", edited.customPlaylists, library.customPlaylists.filter { it.id == id })
+                assertEquals(edited.playlistTracks, library.playlistTracks.filter { it.playlistId == id })
+                assertEquals("and the new one is used again", next, import())
+            }
         }
     }
 

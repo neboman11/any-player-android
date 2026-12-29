@@ -6,6 +6,7 @@ import com.anyplayer.android.data.db.AppDatabase
 import com.anyplayer.android.data.db.entity.ColumnPreferenceEntity
 import com.anyplayer.android.data.db.entity.SongLinkEntity
 import com.anyplayer.android.data.playlists.*
+import java.time.Instant
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -21,6 +22,8 @@ internal fun planPlaylistImport(
     suffix: String,
     validateCustomReferences: Boolean = true,
     existingLinks: List<PlaylistSongLink> = emptyList(),
+    /** The addresses of the media servers this device is connected to. */
+    servers: Collection<String> = emptyList(),
 ): PlaylistImportPlan {
     val existing = existingPlaylists.associateBy { it.id }
     val warnings = mutableListOf<String>()
@@ -41,20 +44,22 @@ internal fun planPlaylistImport(
     val fileIds = incoming.customPlaylists.mapTo(HashSet()) { it.id }
     var added = 0
     var updated = 0
+    val contents by lazy { PlaylistContents(incoming, checkedLinks) }
+    val localContents by lazy { PlaylistContents(AnyPlayerStateData(existingPlaylists, existingTracks, existingSources), localLinks) }
     fun remapped(id: String) = "${id}_${suffix}_${UUID.nameUUIDFromBytes(id.toByteArray(Charsets.UTF_8))}"
     val playlists = incoming.customPlaylists.map { playlist ->
         val local = existing[playlist.id]
         when {
             local == null -> { added++; playlist }
-            policy != MergePolicy.MERGE_KEEP_LOCAL -> { updated++; playlist.copy(imageUrl = keptAddress(local.imageUrl, playlist.imageUrl)) }
+            policy != MergePolicy.MERGE_KEEP_LOCAL -> { updated++; playlist.copy(imageUrl = keptAddress(local.imageUrl, playlist.imageUrl, servers)) }
             local.name != playlist.name || local.updatedAt != playlist.updatedAt ||
                 checkedLinks[playlist.id].orEmpty() != localLinks[playlist.id]?.let { SongLinks.check(it).kept }.orEmpty() -> {
-                // The id depends on the file alone, so the same file again replaces its earlier copy. A file
-                // can bring such a copy itself; then the next number is free for this one.
+                // The same file again reuses its earlier copy, unless that was changed since. A file can bring
+                // such a copy itself. In both cases the next number is tried for this one.
                 val original = remapped(playlist.id)
                 var id = original
                 var n = 1
-                while (id in fileIds) id = "${original}_${n++}"
+                while (id in fileIds || existing[id]?.let { localContents.of(it) != contents.of(playlist) } == true) id = "${original}_${n++}"
                 remap[playlist.id] = id
                 added++
                 playlist.copy(id = id)
@@ -64,19 +69,17 @@ internal fun planPlaylistImport(
     }
     val oldTracks = existingTracks.associateBy { it.id }
     val oldSources = existingSources.associateBy { it.id }
-    // Received addresses hold no credentials, so the addresses this device has stay.
-    val localUrls = HashMap<String, MutableMap<SongKey, String>>()
-    val localImages = HashMap<Pair<String, SongKey>, String>()
-    for (track in existingTracks) {
-        track.url?.let { localUrls.getOrPut(track.playlistId, ::HashMap).putIfAbsent(track.songKey(), it) }
-        track.imageUrl?.let { localImages.putIfAbsent(track.playlistId to track.songKey(), it) }
-    }
+    // Received addresses hold no credentials, so the addresses this device has stay, each with its own entry.
+    val localRows = LocalRows(existingTracks)
+    val sameRows = incoming.playlistTracks.sortedBy { it.position }
+        .associateWithTo(java.util.IdentityHashMap()) { localRows.takeSame(remap[it.playlistId] ?: it.playlistId, it) }
     val tracks = incoming.playlistTracks.map { track ->
         val parent = remap[track.playlistId] ?: track.playlistId
+        val local = sameRows[track] ?: localRows.takeAny(parent, track)
         val id = if (parent != track.playlistId || oldTracks[track.id]?.playlistId?.let { it != parent } == true)
             remapped("${track.id}:$parent") else track.id
-        track.copy(id = id, playlistId = parent, url = localUrls[parent]?.get(track.songKey()) ?: track.url,
-            imageUrl = keptAddress(localImages[parent to track.songKey()], track.imageUrl))
+        track.copy(id = id, playlistId = parent, url = local?.url ?: localRows.url(parent, track) ?: track.url,
+            imageUrl = keptAddress(local?.imageUrl, track.imageUrl, servers))
     }
     val sources = incoming.unionPlaylistSources.map { source ->
         val parent = remap[source.unionPlaylistId] ?: source.unionPlaylistId
@@ -103,6 +106,41 @@ internal fun planPlaylistImport(
             tracksUpdated = tracks.size - tracksAdded, unionSourcesAdded = sourcesAdded, unionSourcesUpdated = sources.size - sourcesAdded,
             warnings = warnings))
 }
+
+/** The entries this device has, to be found again among imported ones. Every entry is given out once. */
+private class LocalRows(rows: List<PlaylistTrack>) {
+    private val bySong = rows.sortedBy { it.position }.groupByTo(HashMap()) { it.playlistId to it.songKey() }
+    private val urls = bySong.mapValues { (_, rows) -> rows.firstNotNullOfOrNull { it.url } }
+
+    /** The entry of this song that was added in the same second. */
+    fun takeSame(playlistId: String, track: PlaylistTrack): PlaylistTrack? = take(playlistId, track) { it.addedSecond() == track.addedSecond() }
+    /** What is left of this song after every [takeSame]: older files can have other times. */
+    fun takeAny(playlistId: String, track: PlaylistTrack): PlaylistTrack? = take(playlistId, track) { true }
+    /** A stream belongs to the song, so a new copy can play from the address of another one. */
+    fun url(playlistId: String, track: PlaylistTrack): String? = urls[playlistId to track.songKey()]
+
+    private inline fun take(playlistId: String, track: PlaylistTrack, matches: (PlaylistTrack) -> Boolean): PlaylistTrack? {
+        val rows = bySong[playlistId to track.songKey()] ?: return null
+        val index = rows.indexOfFirst(matches)
+        return if (index < 0) null else rows.removeAt(index)
+    }
+}
+
+/** What a user can change in a playlist, to tell whether an imported copy still is as it was imported. */
+private class PlaylistContents(data: AnyPlayerStateData, private val links: Map<String, List<SongLink>>) {
+    private val tracks = data.playlistTracks.sortedBy { it.position }.groupBy({ it.playlistId }, { it.songKey() to it.addedSecond() })
+    private val sources = data.unionPlaylistSources.sortedBy { it.position }.groupBy({ it.unionPlaylistId }) {
+        // An imported playlist among the sources has got a new id itself.
+        it.sourceType to if (it.sourceType == SourceType.CUSTOM) null else it.sourcePlaylistId
+    }
+    // Every edit in the app moves the time; sync keeps only its seconds.
+    fun of(playlist: CustomPlaylist): List<Any?> = listOf(playlist.name, playlist.description, playlist.playlistType, playlist.isDistinct,
+        second(playlist.updatedAt), tracks[playlist.id].orEmpty(), sources[playlist.id].orEmpty(), links[playlist.id].orEmpty().toSet())
+}
+
+/** Files are not checked for readable times. */
+private fun second(time: String): Any = runCatching { Instant.parse(time).epochSecond }.getOrDefault(time)
+private fun PlaylistTrack.addedSecond() = second(addedAt)
 
 internal fun PlaylistSongLink.toSongLink() = SongLink(SongKey(firstSource, firstTrackId), SongKey(secondSource, secondTrackId))
 
@@ -166,10 +204,11 @@ class PlaylistImporter internal constructor(private val store: PlaylistTransferS
     /** Consistent snapshot; callers encode/encrypt/write after the transaction has ended. */
     internal suspend fun snapshot(): AnyPlayerStateData = store.transaction { store.snapshot() }
 
-    internal suspend fun import(data: AnyPlayerStateData, policy: MergePolicy, dryRun: Boolean, suffix: String, validateCustomReferences: Boolean = true): ImportSummary = store.transaction {
+    internal suspend fun import(data: AnyPlayerStateData, policy: MergePolicy, dryRun: Boolean, suffix: String, validateCustomReferences: Boolean = true,
+        servers: Collection<String> = emptyList()): ImportSummary = store.transaction {
         val existing = store.snapshot()
         val plan = planPlaylistImport(data, existing.customPlaylists, existing.playlistTracks, existing.unionPlaylistSources,
-            policy, suffix, validateCustomReferences, existingLinks = existing.playlistLinks)
+            policy, suffix, validateCustomReferences, existingLinks = existing.playlistLinks, servers = servers)
         if (!dryRun) store.apply(plan.data, policy == MergePolicy.REPLACE_ALL)
         plan.summary
     }

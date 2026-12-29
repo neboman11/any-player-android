@@ -394,6 +394,40 @@ class RoomPlaylistRepositoryTest {
         assertEquals(2, dao.get(p.id)?.trackCount)
     }
 
+    /** Songs added together share the second, and only their row ids tell equal ones apart. */
+    @Test fun removeEntryNeverGuessesBetweenCopiesOfTheSameSecond() = runBlocking {
+        val p = repo.create("Copies", PlaylistType.STANDARD)
+        val dao = db.customPlaylistDao()
+        dao.replaceTracks(p.id, listOf("a", "a", "b").mapIndexed { i, id ->
+            PlaylistTrackEntity("$i", p.id, SourceType.PLEX, id, i, "2026-01-01T00:00:01Z", id, "Artist")
+        })
+        val rows = repo.observeRows(p.id).first()
+        dao.replaceTracks(p.id, dao.tracks(p.id).reversed().mapIndexed { i, row -> row.copy(position = i) })
+        assertTrue("moved, but still the same row", repo.removeEntry(p.id, rows[1].entry!!))
+        assertEquals(listOf("2", "0"), dao.tracks(p.id).map { it.id })
+        assertFalse("removed only once", repo.removeEntry(p.id, rows[1].entry!!))
+        dao.replaceTracks(p.id, listOf("a", "a", "b").mapIndexed { i, id ->
+            PlaylistTrackEntity("$i", p.id, SourceType.PLEX, id, i, "2026-01-01T00:00:01Z", id, "Artist")
+        })
+        val chosen = repo.observeRows(p.id).first()
+        val files = com.anyplayer.android.data.transfer.LegacyConfigFiles(com.anyplayer.android.data.transfer.PlaylistImporter(db), NoConnections)
+        val synced = files.exportPlaylistsJson()
+        files.importJson(kotlinx.serialization.json.buildJsonObject { put("export_version", kotlinx.serialization.json.JsonPrimitive(1)); put("custom_playlists", synced); put("provider_configs", kotlinx.serialization.json.JsonObject(emptyMap())) },
+            com.anyplayer.android.data.transfer.MergePolicy.REPLACE_ALL, false)
+        assertEquals(3, dao.tracks(p.id).size)
+        assertFalse(repo.observeHasEntry(p.id, chosen[0].entry!!).first())
+        assertFalse("nobody can tell which copy it is", repo.removeEntry(p.id, chosen[0].entry!!))
+        assertTrue("the only copy is still clear", repo.removeEntry(p.id, chosen[2].entry!!))
+        assertEquals(listOf("a", "a"), dao.tracks(p.id).map { it.trackId })
+    }
+
+    private object NoConnections : com.anyplayer.android.data.auth.ConnectionStore {
+        override val connections = MutableStateFlow<Map<SourceType, com.anyplayer.android.data.auth.StoredConnection>>(emptyMap())
+        override suspend fun awaitLoaded() = connections.value
+        override suspend fun update(source: SourceType,
+            transform: (com.anyplayer.android.data.auth.StoredConnection?) -> com.anyplayer.android.data.auth.StoredConnection?) = Unit
+    }
+
     @Test fun removeEntryWorksWithoutAReadableTime() = runBlocking {
         val p = repo.create("Imported", PlaylistType.STANDARD)
         val dao = db.customPlaylistDao()

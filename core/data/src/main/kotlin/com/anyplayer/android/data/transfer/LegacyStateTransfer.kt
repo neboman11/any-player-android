@@ -3,6 +3,7 @@ package com.anyplayer.android.data.transfer
 import com.anyplayer.android.core.model.*
 import com.anyplayer.android.data.auth.ConnectionStore
 import com.anyplayer.android.data.auth.StoredConnection
+import com.anyplayer.android.data.auth.mediaServers
 import java.io.InputStream
 import java.io.OutputStream
 import java.time.Instant
@@ -49,16 +50,24 @@ class LegacyStateTransfer @Inject constructor(
         val raw = input.reader(Charsets.UTF_8).use { it.readText() }
         val warnings = mutableListOf<String>()
         val envelope = decodeAndVerify(raw, passphrase, warnings)
-        val summary = importer.import(envelope.data.withoutCredentials(), policy, dryRun, "import")
+        val summary = importer.import(envelope.data.withoutCredentials(), policy, dryRun, "import",
+            servers = connections.awaitLoaded().mediaServers())
         var imported = 0
         for (connection in envelope.data.connections.values) {
             val token = if (passphrase != null) connection.token ?: connection.apiKey else null
             if (connection.source == SourceType.SPOTIFY && token != null) warnings += "Spotify raw access token ignored by policy"
             val acceptedToken = token?.takeIf { it.isNotBlank() && connection.source != SourceType.SPOTIFY }
             if (connection.serverUrl.isNullOrBlank() && acceptedToken == null && connection.spotifyConnected != true) continue
+            /** The file's own token belongs to its address; the one of this device does not go along with it. */
+            fun StoredConnection.received() = if (acceptedToken == null) withServer(connection.serverUrl)
+                else copy(token = null).withServer(connection.serverUrl)
+            if ((connections.awaitLoaded()[connection.source] ?: StoredConnection(connection.source)).received() == null) {
+                warnings += otherServer(connection.source)
+                continue
+            }
             if (!dryRun) connections.update(connection.source) { existing ->
                 val local = existing ?: StoredConnection(connection.source)
-                local.withServer(connection.serverUrl).copy(
+                (local.received() ?: return@update local).copy(
                     username = connection.username ?: local.username,
                     token = acceptedToken ?: local.token,
                     spotifyPremium = connection.spotifyPremium ?: local.spotifyPremium,

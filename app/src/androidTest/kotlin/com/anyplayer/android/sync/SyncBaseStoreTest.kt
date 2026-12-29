@@ -52,5 +52,33 @@ class SyncBaseStoreTest {
         assertNull(store.answer(a)); assertNull(store.sentPlaylists(a)); assertNull(store.get(SyncBase.PLAYLISTS, a))
     }
 
+    @Test fun anAgreementAndItsVersionAreStoredTogether() = runBlocking {
+        val a = "http://server#a"
+        SharedPreferencesSyncBaseStore(context).run {
+            set(SyncBase.PLAYLISTS, a, "one", version = 7)
+            set(SyncBase.PLAYLISTS, a, "two", version = 5)
+            set(SyncBase.PLAYLISTS, a, "three")
+        }
+        val store = SharedPreferencesSyncBaseStore(context)
+        assertEquals("never lowered by an agreement", 7L, store.version(a))
+        assertEquals("three", store.get(SyncBase.PLAYLISTS, a)?.remote)
+        assertNull(store.version("http://server#b"))
+        store.recordVersion(a, 2)
+        assertEquals("a restored server counts from its own version", 2L, store.version(a))
+    }
+
+    @Test fun aRestoreInProgressIsKnownAfterARestartUntilItIsDone() = runBlocking {
+        val a = "http://server#a"
+        val restore = PairRestore("before", "old", "after")
+        SharedPreferencesSyncBaseStore(context).setRestoring(a, restore)
+        val store = SharedPreferencesSyncBaseStore(context)
+        assertEquals(restore, store.restoring(a))
+        assertNull(store.restoring("http://server#b"))
+        assertFalse(store.pairsRestored(a))
+        store.markPairsRestored(a)
+        assertNull(store.restoring(a))
+        assertTrue(store.pairsRestored(a))
+    }
+
     private companion object { const val TEST_FILE = "sync_base_store_test" }
 }

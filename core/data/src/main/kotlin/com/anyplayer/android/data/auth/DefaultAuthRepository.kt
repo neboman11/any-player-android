@@ -28,10 +28,11 @@ class DefaultAuthRepository @Inject constructor(
     override val profiles = store.connections.map { connections -> remoteSources.associateWith { connections[it].profile(it) } }
         .stateIn(scope, SharingStarted.Eagerly, remoteSources.associateWith { null.profile(it) })
     private suspend fun connect(source: SourceType, url: String, token: String, pageSize: Int): ProviderConnectionProfile {
-        require(serverAddress(url.trim()).trimEnd('/').isNotBlank()) { "Server URL is required" }
+        require(url.trim().trimEnd('/').isNotBlank()) { "Server URL is required" }
         require(token.trim().isNotBlank()) { if (source == SourceType.JELLYFIN) "Jellyfin API key is required" else "Plex token is required" }
         // A token or password in the address is not used, and would end up in the address of every song.
-        val trimmedUrl = serverAddress(url.trim()).trimEnd('/')
+        val trimmedUrl = serverAddress(url).trimEnd('/')
+        require(trimmedUrl.isNotBlank()) { "Server URL is not valid" }
         val normalizedUrl = if (trimmedUrl.startsWith("http://", true) || trimmedUrl.startsWith("https://", true))
             trimmedUrl else "https://$trimmedUrl"
         val connection = StoredConnection(source, serverUrl = normalizedUrl, token = token.trim(),

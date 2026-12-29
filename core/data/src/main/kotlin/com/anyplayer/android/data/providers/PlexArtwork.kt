@@ -36,11 +36,9 @@ class PlexArtwork @Inject constructor(http: OkHttpClient, private val connection
 internal fun plexAddress(url: HttpUrl, connection: StoredConnection): HttpUrl? {
     val token = connection.token?.takeIf(String::isNotBlank) ?: return null
     val server = connection.serverUrl?.let(::serverAddress)?.trimEnd('/')?.toHttpUrlOrNull() ?: return null
-    val base = server.encodedPath.trimEnd('/')
-    val sameHost = url.scheme == server.scheme && url.host == server.host && url.port == server.port
-    val path = if (sameHost && url.encodedPath.startsWith("$base/")) url.encodedPath.removePrefix(base)
-        else PICTURE.find(url.encodedPath)?.value ?: return null
-    return server.newBuilder().encodedPath(base + path).encodedQuery(url.encodedQuery)
+    // Only Plex's own pictures: other services can share the host, and even the path in front of them.
+    val path = PICTURE.find(url.encodedPath)?.value ?: return null
+    return server.newBuilder().encodedPath(server.encodedPath.trimEnd('/') + path).encodedQuery(url.encodedQuery)
         .addQueryParameter("X-Plex-Token", token).build()
 }
 

@@ -13,7 +13,8 @@ data class QueueEntry(val uid: Long, val track: Track, val linkedToNext: Boolean
  * The app-owned queue for every source mix.
  *
  * [entries] is insertion order, [order] holds indices into [entries] in play order and [cursor]
- * is a position in [order]. With shuffle off [order] is always the identity permutation.
+ * is a position in [order]. With shuffle off [order] is the identity permutation, except after another
+ * device switched it off while a DJ break had announced what comes next: see [QueueOps.setShuffle].
  * `linkedToNext` joins consecutive entries; their play-order positions stay consecutive too.
  * [contentVersion] bumps only when [entries] or [order] change; cursor moves do not bump it.
  */
@@ -155,9 +156,11 @@ object QueueOps {
      * and it. Moves those songs behind the pair, as if the edit came after its start; null when that did not
      * happen. The result is at [orderPos]'s song. Songs added to play next are recognised by
      * [QueueState.playNextOffset]; [shuffled] tells that shuffle was switched on while this pair was next.
+     * With [afterPair] the current song may also be the last one of a pair.
      */
-    fun startOvertakingBlock(s: QueueState, orderPos: Int, shuffled: Boolean): QueueState? {
-        if (s.cursor !in s.order.indices || orderPos !in s.order.indices || s.staysInPair(s.cursor)) return null
+    fun startOvertakingBlock(s: QueueState, orderPos: Int, shuffled: Boolean, afterPair: Boolean = false): QueueState? {
+        if (s.cursor !in s.order.indices || orderPos !in s.order.indices) return null
+        if (s.staysInPair(s.cursor) && !(afterPair && s.blockEnd(s.cursor) == s.cursor)) return null
         val first = s.cursor + 1
         val start = s.blockStart(orderPos)
         val end = s.blockEnd(orderPos)
@@ -257,24 +260,48 @@ object QueueOps {
     /**
      * On: history and the entire current block stay put; the remaining blocks are shuffled.
      * Off: order becomes the identity and the cursor follows the current entry.
-     * [spreadArtists] as in [replace]. The next [settled] songs keep their place too.
+     * [spreadArtists] as in [replace]. The next [settled] songs stay next in both directions, so that after
+     * switching off [order] can differ from the identity: see [takeOverOrder].
      */
     fun setShuffle(s: QueueState, on: Boolean, random: Random, spreadArtists: Boolean = false, settled: Int = 0): QueueState {
         if (on == s.shuffle) return s
         val currentEntry = if (s.cursor in s.order.indices) s.order[s.cursor] else -1
+        val end = s.blockEnd(s.cursor)
+        val keep = maxOf(end, s.cursor + settled) + 1
         val order = if (on) {
-            val keep = maxOf(s.blockEnd(s.cursor), s.cursor + settled) + 1
             shuffleUpcoming(s, keep, unitHeads(s, keep), random, spreadArtists)
-        } else {
+        } else if (currentEntry < 0 || keep == end + 1) {
             s.entries.indices.toList()
+        } else {
+            val next = s.order.subList(end + 1, keep)
+            val moved = next.toHashSet()
+            buildList(s.entries.size) {
+                for (index in s.entries.indices) {
+                    if (index !in moved) add(index)
+                    if (index == s.order[end]) addAll(next)
+                }
+            }
         }
         return s.copy(
             shuffle = on,
             order = order,
-            cursor = if (on) s.cursor else currentEntry,
+            cursor = if (on) s.cursor else order.indexOf(currentEntry),
             playNextOffset = 0,
             contentVersion = s.contentVersion + 1,
         )
+    }
+
+    /** Makes the play order the insertion order, which is the one that other devices get. */
+    fun takeOverOrder(s: QueueState): QueueState =
+        if (s.order.withIndex().all { (pos, index) -> pos == index }) s
+        else s.copy(entries = s.order.map(s.entries::get), order = s.order.indices.toList())
+
+    /** Other details of the same songs, by insertion order. Null when nothing changes. */
+    fun updateTracks(s: QueueState, tracks: List<Track>): QueueState? {
+        require(tracks.size == s.entries.size)
+        if (s.entries.indices.all { s.entries[it].track == tracks[it] }) return null
+        return s.copy(entries = s.entries.mapIndexed { i, entry -> if (entry.track == tracks[i]) entry else entry.copy(track = tracks[i]) },
+            contentVersion = s.contentVersion + 1)
     }
 
     /**

@@ -39,9 +39,9 @@ interface PlaylistRepository {
     suspend fun setDistinct(id: String, distinct: Boolean)
 
     suspend fun addTrack(playlistId: String, track: Track)
-    /** Whether the playlist still has [entry]. */
+    /** Whether the playlist still has [entry], and it can be told from equal ones. */
     fun observeHasEntry(playlistId: String, entry: PlaylistEntry): Flow<Boolean>
-    /** Removes exactly [entry]; false when it is gone. */
+    /** Removes exactly [entry]; false when it is gone or cannot be told from equal ones. */
     suspend fun removeEntry(playlistId: String, entry: PlaylistEntry): Boolean
     suspend fun reorderTracks(playlistId: String, orderedTrackIds: List<String>)
 

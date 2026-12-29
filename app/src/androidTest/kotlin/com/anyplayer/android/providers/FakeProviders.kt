@@ -66,7 +66,8 @@ internal class FakeJellyfin(val server: TestServer) {
 
 internal class FakePlex(val server: TestServer) {
     val url = server.url("/plex")
-    val token = "px-tok"
+    /** Another value stands for another account. */
+    @Volatile var token = "px-tok"
     @Volatile var online = true
     @Volatile var playlistFailure = false
     @Volatile var searchFailure = false

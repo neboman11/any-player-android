@@ -9,10 +9,13 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.QueueEntry
 import com.anyplayer.android.core.model.SongKey
+import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.core.model.tokenIn
 import com.anyplayer.android.data.providers.StreamLookup
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.io.InterruptedIOException
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -20,6 +23,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
+import okio.ByteString.Companion.encodeUtf8
 
 @Singleton
 class AudioCache @Inject constructor(
@@ -39,6 +43,7 @@ class AudioCache @Inject constructor(
                 val resolving = ResolvingDataSource.Factory(http) { original ->
                     val spec = lookedUp(original)
                     val headers = streamHeaders.forUrl(spec.uri.toString())
+                    checkConnection(original)
                     if (headers.isEmpty()) spec else spec.withRequestHeaders(spec.httpRequestHeaders + headers)
                 }
                 CacheDataSource.Factory().setCache(cache).setCacheKeyFactory(::cacheKey)
@@ -51,16 +56,32 @@ class AudioCache @Inject constructor(
     /**
      * Where the bytes of [spec] are kept. Ids of Plex and Jellyfin songs mean something only on one server, so
      * their key names the server and account; it is made when the stream opens, as those can change until then.
+     * An address with a sign-in of its own does not depend on the connection, and so neither does its key.
      */
     private fun cacheKey(spec: DataSpec): String {
-        val song = spec.key ?: return CacheKeyFactory.DEFAULT.buildCacheKey(spec)
-        val source = listOf(SourceType.PLEX, SourceType.JELLYFIN).firstOrNull { song.startsWith("${it.name}:") } ?: return song
-        val host = if (spec.uri.scheme == LOOKUP_SCHEME) "" else "${spec.uri.host}:${spec.uri.port}"
-        return "$song@$host#${streams.connectionKey(source)}"
+        val song = spec.providerSong() ?: return CacheKeyFactory.DEFAULT.buildCacheKey(spec)
+        val connection = streams.connectionKey(song.source)
+        val lookUp = needsLookup(spec, song)
+        val own = if (lookUp) null else tokenIn(spec.uri.toString())
+        val host = if (lookUp) "" else "${spec.uri.host}:${spec.uri.port}"
+        return "${spec.key}@$host#" + if (own != null) OWN_SIGN_IN + own.encodeUtf8().sha256().hex().take(16) else connection
     }
-    /** Replaces a [streamUri] that stands for a song by its real address. Runs on a loading thread. */
+    /**
+     * The key of [spec] was made for the connection of that moment. Bytes from another one must not be kept under it,
+     * so this attempt fails if it changed; the player tries again with a new key.
+     */
+    private fun checkConnection(spec: DataSpec) {
+        val key = spec.key?.takeIf { '#' in it }?.substringAfterLast('#') ?: return
+        val song = spec.providerSong() ?: return
+        if (!key.startsWith(OWN_SIGN_IN) && key != streams.connectionKey(song.source)) throw IOException("The connection changed while the song was opened")
+    }
+    private fun needsLookup(spec: DataSpec, song: SongKey) = spec.uri.scheme == LOOKUP_SCHEME ||
+        streams.needsLookup(Track(song.id, "", "", source = song.source, url = spec.uri.toString()))
+
+    /** Replaces an address that stands for a song, or is not for this connection, by its real one. Runs on a loading thread. */
     private fun lookedUp(spec: DataSpec): DataSpec {
-        val song = spec.uri.lookedUpSong() ?: return spec
+        if (spec.key?.substringAfterLast('#')?.startsWith(OWN_SIGN_IN) == true) return spec
+        val song = spec.providerSong()?.takeIf { needsLookup(spec, it) } ?: return spec
         val url = try { runBlocking { streams.url(song) } } catch (_: InterruptedException) { throw InterruptedIOException() }
         // The player does not retry a missing file.
         return spec.withUri(Uri.parse(url ?: throw FileNotFoundException("The server no longer has this song")))
@@ -83,6 +104,7 @@ class AudioCache @Inject constructor(
 }
 
 private const val LOOKUP_SCHEME = "anyplayer-song"
+private const val OWN_SIGN_IN = "own:"
 
 /** What the player opens for this entry: its stream URL, or its song's id when the URL has to be looked up. */
 internal fun QueueEntry.streamUri(): Uri? =
@@ -92,5 +114,8 @@ internal fun QueueEntry.streamUri(): Uri? =
 /** The part of the cache key that names the song; [AudioCache] adds the server. */
 internal fun QueueEntry.songCacheKey(): String = "${track.source}:${track.id}"
 
-private fun Uri.lookedUpSong(): SongKey? =
-    if (scheme == LOOKUP_SCHEME) SongKey(SourceType.valueOf(checkNotNull(authority)), checkNotNull(lastPathSegment)) else null
+/** The Plex or Jellyfin song a [songCacheKey] names, also with the server [AudioCache] has added. */
+private fun DataSpec.providerSong(): SongKey? = key?.let { key ->
+    listOf(SourceType.PLEX, SourceType.JELLYFIN).firstOrNull { key.startsWith("${it.name}:") }
+        ?.let { SongKey(it, key.removePrefix("${it.name}:").let { id -> if ('#' in id) id.substringBeforeLast('#').substringBeforeLast('@') else id }) }
+}

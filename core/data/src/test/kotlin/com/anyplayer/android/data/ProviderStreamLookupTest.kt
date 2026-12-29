@@ -7,6 +7,7 @@ import com.anyplayer.android.data.providers.*
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
@@ -70,6 +71,46 @@ class ProviderStreamLookupTest {
         assertEquals(setOf(key("1")), lookup.prepare(listOf(key("1"))))
         assertNull(lookup.url(key("1")))
         assertTrue(cache.rows.isEmpty())
+    }
+    /** The player asks when it opens the song; meanwhile the user can sign in elsewhere, as another user, or again. */
+    @Test fun anAddressOfAReplacedConnectionIsNeverReturned() = runTest {
+        for (next in listOf(StoredConnection(SourceType.PLEX, "http://plex", token = "other"), StoredConnection(SourceType.PLEX, "http://new", token = "t")))
+            for (fails in listOf(false, true)) {
+                cache.rows.clear(); plex.failure = null
+                connections.update(SourceType.PLEX) { StoredConnection(SourceType.PLEX, "http://plex", token = "t") }
+                val gate = CompletableDeferred<Unit>().also { plex.gate = it }
+                val url = async { lookup.url(key("7")) }
+                runCurrent()
+                connections.update(SourceType.PLEX) { next }
+                plex.gate = null
+                if (fails) plex.failure = IOException("signed out")
+                gate.complete(Unit)
+                if (fails) { plex.failure = null }
+                assertEquals("${next.serverUrl}/7?token=${next.token}", url.await())
+            }
+        val gate = CompletableDeferred<Unit>().also { plex.gate = it }
+        val url = async { runCatching { lookup.url(key("8")) } }
+        runCurrent()
+        connections.update(SourceType.PLEX) { null }
+        gate.complete(Unit)
+        assertTrue(url.await().exceptionOrNull() is IOException)
+    }
+    @Test fun everyChangeOfAConnectionIsNoticed() = runTest {
+        val seen = mutableListOf<Any>()
+        val job = launch { lookup.connectionChanges.collect { seen += it } }
+        runCurrent()
+        for (change in listOf<(StoredConnection) -> StoredConnection>({ it.copy(token = "again") }, { it.copy(serverUrl = "http://new") }, { it.copy(playlistPageSize = 7) })) {
+            connections.update(SourceType.PLEX) { change(it!!) }; runCurrent()
+        }
+        assertEquals("the page size says nothing about songs", 3, seen.size)
+        job.cancel()
+    }
+    @Test fun addressesOfOtherServersAreLookedUpOnlyWhileConnected() = runTest {
+        val song = Track("7", "T", "A", source = SourceType.PLEX, url = "http://plex/7.mp3?X-Plex-Token=earlier")
+        assertTrue(lookup.needsLookup(song))
+        assertFalse(lookup.needsLookup(song.copy(url = "http://plex/7.mp3?X-Plex-Token=t")))
+        connections.update(SourceType.PLEX) { null }
+        assertFalse(lookup.needsLookup(song))
     }
     @Test fun failuresAreReportedAsIoErrors() = runTest {
         for (failure in listOf(IOException("offline"), IllegalStateException("No users"))) {

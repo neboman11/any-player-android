@@ -80,10 +80,10 @@ private fun PairsUi.actionsFor(index: Int): List<TrackRowAction> = when {
 private data class PendingRemoval(val entry: PlaylistEntry, val duplicate: Boolean)
 
 private val PendingRemovalSaver = listSaver<PendingRemoval?, Any>(
-    save = { p -> p?.run { listOf(entry.song.source.name, entry.song.id, entry.addedAt, entry.copy, entry.copies, duplicate) }.orEmpty() },
+    save = { p -> p?.run { listOf(entry.song.source.name, entry.song.id, entry.addedAt, entry.rowId, entry.copies, duplicate) }.orEmpty() },
     restore = { v ->
         if (v.isEmpty()) null else PendingRemoval(PlaylistEntry(SongKey(SourceType.valueOf(v[0] as String), v[1] as String),
-            v[2] as Long, v[3] as Int, v[4] as Int), v[5] as Boolean)
+            v[2] as Long, v[3] as String, v[4] as Int), v[5] as Boolean)
     },
 )
 
@@ -102,6 +102,7 @@ fun CustomPlaylistRoute(viewModel: CustomPlaylistViewModel = hiltViewModel()) {
             onAddToPlaylist = viewModel::addToPlaylist,
             hasEntry = viewModel::hasEntry,
             onRemove = viewModel::remove,
+            onEntryGone = viewModel::entryGone,
             pairChoices = viewModel::pairChoices,
             onPair = viewModel::pair,
             onUnpair = viewModel::unpair,
@@ -124,6 +125,7 @@ class CustomPlaylistActions(
     val onAddToPlaylist: (PlaylistChoice, Track) -> Unit,
     val hasEntry: (PlaylistEntry) -> Flow<Boolean>,
     val onRemove: (PlaylistEntry) -> Unit,
+    val onEntryGone: () -> Unit,
     val pairChoices: (SongKey) -> Flow<List<PairChoice>>,
     val onPair: (SongKey, PairChoice) -> Unit,
     val onUnpair: (SongKey) -> Unit,
@@ -240,6 +242,7 @@ fun CustomPlaylistScreen(state: CustomDetailUi, filter: String, actions: CustomP
     pendingRemoval?.let { (entry, duplicate) ->
         LaunchedEffect(entry) {
             actions.hasEntry(entry).first { present -> !present }
+            if (pendingRemoval != null) actions.onEntryGone()
             pendingRemoval = null
         }
         ConfirmDialog(
@@ -247,7 +250,8 @@ fun CustomPlaylistScreen(state: CustomDetailUi, filter: String, actions: CustomP
             text = if (duplicate) "This removes the selected duplicate occurrence from the playlist."
                 else "This removes the track from the playlist.",
             confirmLabel = "Remove",
-            onConfirm = { actions.onRemove(entry) },
+            // Null after the first of two quick clicks.
+            onConfirm = { if (pendingRemoval != null) actions.onRemove(entry) },
             onDismiss = { pendingRemoval = null },
         )
     }

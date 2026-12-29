@@ -158,10 +158,10 @@ class ExoBackend @Inject constructor(
             this.run = run; updateTimeline(run, currentKey); syncOverlay(); prefetch()
         }
     }
-    override suspend fun moveToCopy(loadId: Long, run: Run, from: ItemKey, key: ItemKey) = commands.withLock {
+    override suspend fun moveToCopy(loadId: Long, run: Run, from: ItemKey, key: ItemKey): Boolean = commands.withLock {
         val p = player
         val current = p?.currentMediaItem
-        if (loadId != this.loadId || p == null || current == null || key !is ItemKey.Song || key(current.mediaId) != from) return@withLock
+        if (loadId != this.loadId || p == null || current == null || key !is ItemKey.Song || key(current.mediaId) != from) return@withLock false
         this.run = run
         if (repeatKey == from) repeatKey = key
         changing = true
@@ -172,6 +172,7 @@ class ExoBackend @Inject constructor(
         } finally { changing = false }
         retryKey = key
         syncOverlay(); prefetch()
+        true
     }
     private fun updateTimeline(run: Run, currentKey: ItemKey) {
         val p = player ?: return
@@ -182,7 +183,8 @@ class ExoBackend @Inject constructor(
         if (currentIndex > 0) p.removeMediaItems(0, currentIndex)
         val next = run.items.getOrNull(index + 1)
         if (p.mediaItemCount > 1) {
-            if (next != null && key(p.getMediaItemAt(1).mediaId) == next.key()) return
+            // The same song can have got another address meanwhile, for another connection.
+            if (next != null && p.getMediaItemAt(1).let { key(it.mediaId) == next.key() && it.localConfiguration?.uri == toMediaItem(next).localConfiguration?.uri }) return
             p.removeMediaItems(1, p.mediaItemCount)
         }
         if (next != null) p.addMediaItem(toMediaItem(next))
@@ -562,7 +564,7 @@ class ExoBackend @Inject constructor(
         val loops = repeatKey != null && p.currentMediaItem?.let { key(it.mediaId) } == repeatKey
         p.repeatMode = if (loops) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
     }
-    override suspend fun stop() = commands.withLock {
+    override suspend fun stop(): Boolean = commands.withLock {
         retryJob?.cancel(); prefetchJob?.cancel(); prefetchedUid = null
         changing = true
         try {
@@ -579,6 +581,7 @@ class ExoBackend @Inject constructor(
             updateVolumeRamp()
             player?.stop(); player?.clearMediaItems(); run = null
         } finally { changing = false }
+        true
     }
     private fun note(text: String) {
         mutableEvents.tryEmit(BackendEvent.BreakVoice(loadId, "DJ voice $text"))

@@ -18,6 +18,8 @@ import kotlin.math.abs
 class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Looper.getMainLooper()) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var itemData = HashMap<Long, MediaItemData>()
+    /** What [itemData] was made of. */
+    private var itemTracks = HashMap<Long, Track>()
     private var version = -1L
     private var start = 0
     private var end = -1
@@ -38,6 +40,7 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
         if (current == null) {
             if (window.isNotEmpty()) {
                 itemData = HashMap()
+                itemTracks = HashMap()
                 window = emptyList()
                 end = -1
                 cachedCurrentUid = null
@@ -53,10 +56,16 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
             end = last
             version = q.contentVersion
             val previousData = itemData
+            val previousTracks = itemTracks
             itemData = HashMap()
+            itemTracks = HashMap()
             window = (start..end).map { index ->
                 val entry = q.entryAt(index)
-                (previousData[entry.uid] ?: entry.toMediaItemData()).also { itemData[entry.uid] = it }
+                itemTracks[entry.uid] = entry.track
+                val known = previousData[entry.uid]?.takeIf { previousTracks[entry.uid] == entry.track }
+                // Its known length has to be put in again.
+                if (known == null && entry.uid == cachedCurrentUid) cachedCurrentUid = null
+                (known ?: entry.toMediaItemData()).also { itemData[entry.uid] = it }
             }
             breakId = null
         }

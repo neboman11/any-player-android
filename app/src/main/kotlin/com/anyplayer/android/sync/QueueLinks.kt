@@ -83,3 +83,7 @@ private val WHOLE_NUMBER = Regex("0|[1-9][0-9]*")
 private fun JsonElement?.wholeNumber(): Int? =
     (this as? JsonPrimitive)?.takeIf { !it.isString && WHOLE_NUMBER.matches(it.content) }?.content?.toIntOrNull()
 private fun JsonObject.text(key: String): String? = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+/** This received song with what only [local] knows about it: other apps and versions send fewer details. */
+internal fun Track.keepingDetailsOf(local: Track): Track = copy(album = album ?: local.album, durationMs = durationMs ?: local.durationMs,
+    bitrateKbps = bitrateKbps ?: local.bitrateKbps, sampleRateHz = sampleRateHz ?: local.sampleRateHz, enriched = enriched ?: local.enriched)

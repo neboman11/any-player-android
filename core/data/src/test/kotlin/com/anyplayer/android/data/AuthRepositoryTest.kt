@@ -92,6 +92,9 @@ class AuthRepositoryTest {
             repository(store, server).connectPlex("$address?X-Plex-Token=pasted", "own", 300)
             assertEquals(server.url("/").toString().trimEnd('/'), store.connections.value.getValue(SourceType.PLEX).serverUrl)
             assertEquals("/identity?X-Plex-Token=own", server.takeRequest().path)
+            for ((typed, message) in listOf(" " to "Server URL is required", "ftp://me:password@plex" to "Server URL is not valid")) {
+                try { repository(store, server).connectPlex(typed, "own", 300); fail(typed) } catch (e: IllegalArgumentException) { assertEquals(message, e.message) }
+            }
         }
     }
 }

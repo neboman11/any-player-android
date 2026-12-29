@@ -739,7 +739,9 @@ class PlaybackIntegrationTest {
         val watch = launch(kotlinx.coroutines.Dispatchers.Default) { engine.queue.collect { seen += it.cursor } }
         var last = onMain { exo.positionMs() }
         val start = last
-        onMain { engine.moveToCopy(engine.queue.value.entryAt(2).uid, ChangeOrigin.SYNC) }
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+            assertTrue(engine.moveToCopy(engine.queue.value.entryAt(2).uid, ChangeOrigin.SYNC))
+        }
         assertEquals(2, engine.queue.value.cursor)
         while (last < start + 3_000) {
             kotlinx.coroutines.delay(20)
@@ -752,6 +754,26 @@ class PlaybackIntegrationTest {
         playing(after)
         watch.cancelAndJoin()
         assertEquals(listOf(0, 2, 3), seen.distinct())
+    }
+
+    @Test fun newDetailsReachTheSessionWithoutInterruptingTheSong() = runBlocking {
+        val songs = songs(3)
+        queue(songs)
+        val car = connect()
+        onMain { car.play() }
+        playing(songs[0])
+        awaitUntil { engine.positionMs() > 1_000 }
+        val before = onMain { exo.positionMs() }
+        val opened = server.log.count { it.path == "/audio/playback-1.wav" }
+        val named = songs.mapIndexed { i, song -> song.copy(title = "Renamed ${i + 1}", imageUrl = "https://art.example/$i.png") }
+        onMain { engine.updateTracks(named, ChangeOrigin.SYNC) }
+        awaitUntil(message = "new title in the session") {
+            onMain { car.mediaMetadata.title.toString() == "Renamed 1" && car.getMediaItemAt(1).mediaMetadata.title.toString() == "Renamed 2" }
+        }
+        assertEquals("https://art.example/0.png", onMain { car.mediaMetadata.artworkUri.toString() })
+        assertTrue(onMain { exo.positionMs() } >= before)
+        assertEquals(PlaybackStateType.PLAYING, engine.player.value.status)
+        assertEquals("not opened again", opened, server.log.count { it.path == "/audio/playback-1.wav" })
     }
 
     @Test fun commandsForASongThePlayerHasLeftDoNotTouchTheNextOne() = runBlocking {

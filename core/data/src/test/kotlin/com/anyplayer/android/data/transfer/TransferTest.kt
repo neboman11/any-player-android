@@ -405,6 +405,46 @@ class TransferTest {
         assertEquals(leakyConnections, connections.connections.value)
     }
 
+    /** Whoever changes the address on the sync server or in a file must not receive the token of this device. */
+    @Test fun aReceivedAddressOfAnotherServerNeverTakesTheSignInAlong() = runTest {
+        val here = StoredConnection(SourceType.PLEX, "https://plex/base", username = "me", token = "keep", playbackReady = true)
+        for (other in listOf("https://evil/base", "http://plex/base", "https://plex:444/base", "https://plex", "https://plex/other", "https://plex/base2",
+            "https://plex/base/../other", "https://plex@evil/base", "https:\\\\evil\\base")) {
+            val file = signed(AnyPlayerStateData(connections = mapOf(SourceType.PLEX to ExportedConnection(SourceType.PLEX, other, username = "them"))))
+            val connections = MemoryConnections(mapOf(here.source to here))
+            val summaries = listOf(
+                LegacyConfigFiles(PlaylistImporter(MemoryTransferStore()), connections).importJson(config(providers = ConfigProviderConfigs(plex = ConfigPlex(other))), MergePolicy.REPLACE_ALL, false),
+                transferOf(MemoryTransferStore(), connections).import(file.byteInputStream(), MergePolicy.REPLACE_ALL, null, false))
+            assertEquals(other, mapOf(here.source to here), connections.connections.value)
+            for (summary in summaries) assertEquals(listOf("The received plex address is another server; sign in there to use it") to 0, summary.warnings to summary.connectionsImported)
+        }
+        for (same in listOf("https://plex/base/", "HTTPS://PLEX:443/base", "https://them:pw@plex/base?X-Plex-Token=t")) {
+            val connections = MemoryConnections(mapOf(here.source to here))
+            LegacyConfigFiles(PlaylistImporter(MemoryTransferStore()), connections).importJson(config(providers = ConfigProviderConfigs(plex = ConfigPlex(same))), MergePolicy.REPLACE_ALL, false)
+            assertEquals(same, here, connections.connections.value.getValue(here.source))
+        }
+        // Without a sign-in there is nothing to take along, and a private file brings its own.
+        val signedOut = MemoryConnections(mapOf(here.source to here.copy(token = null)))
+        LegacyConfigFiles(PlaylistImporter(MemoryTransferStore()), signedOut).importJson(config(providers = ConfigProviderConfigs(plex = ConfigPlex("https://new"))), MergePolicy.REPLACE_ALL, false)
+        assertEquals("https://new", signedOut.connections.value.getValue(here.source).serverUrl)
+        val moved = MemoryConnections(mapOf(here.source to here))
+        val file = signed(AnyPlayerStateData(connections = mapOf(SourceType.PLEX to ExportedConnection(SourceType.PLEX, "https://new", token = "theirs"))))
+        transferOf(MemoryTransferStore(), moved).import(file.byteInputStream(), MergePolicy.REPLACE_ALL, "pass", false)
+        assertEquals("https://new" to "theirs", moved.connections.value.getValue(here.source).run { serverUrl to token })
+    }
+
+    @Test fun equalCopiesGetNewRowIdsWithEveryImport() = runTest {
+        val store = MemoryTransferStore()
+        val files = LegacyConfigFiles(PlaylistImporter(store), MemoryConnections())
+        val song = ConfigTrack(1, "p", "plex", "song", 0, 1700000000, "Title", "Artist")
+        suspend fun ids(): List<String> {
+            files.importJson(config(entry(tracks = listOf(song, song.copy(position = 1), song.copy(position = 2, addedAt = 1700000001)))), MergePolicy.REPLACE_ALL, false)
+            return store.data.playlistTracks.map { it.id }
+        }
+        val first = ids(); val second = ids()
+        assertEquals("only the copy with its own time is still the same", listOf(first[2]), first.filter { it in second })
+    }
+
     @Test fun privateStateFileKeepsPairsThereAndBack() = runTest {
         val source = MemoryTransferStore(AnyPlayerStateData(listOf(playlist()), plexTracks("a", "b", "c"),
             playlistLinks = listOf(plexPair("a", "b"), plexPair("b", "c"))))
@@ -557,10 +597,10 @@ class TransferTest {
         val local = StoredConnection(SourceType.JELLYFIN, "old", token = "keep", refreshToken = "keep-refresh")
         val connections = MemoryConnections(mapOf(local.source to local))
         val track = ConfigTrack(99, "p", " PlEx ", "song", 0, 1700000000, "Title", "Artist")
-        val config = config(entry(tracks = listOf(track, track.copy(position = 1))), providers = ConfigProviderConfigs(jellyfin = ConfigJellyfin("new")))
+        val config = config(entry(tracks = listOf(track, track.copy(position = 1, addedAt = 1700000001))), providers = ConfigProviderConfigs(jellyfin = ConfigJellyfin("new")))
         val files = LegacyConfigFiles(PlaylistImporter(store), connections)
         files.importJson(config, MergePolicy.REPLACE_ALL, false)
-        assertEquals(local.copy(serverUrl = "new"), connections.connections.value[local.source])
+        assertEquals("a sign-in never goes to another server", local, connections.connections.value[local.source])
         assertEquals(UUID.nameUUIDFromBytes("track:p:PLEX:song".toByteArray()).toString(), store.data.playlistTracks.first().id)
         assertEquals(2, store.data.playlistTracks.map { it.id }.toSet().size)
         val exported = files.exportPlaylistsJson().jsonArray.single().jsonObject

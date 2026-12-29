@@ -6,8 +6,8 @@ enum class PlaylistChoice { LOCAL, SERVER, DISMISSED }
 /** [choice] was made for exactly these two copies, given as [playlistsSignature]s. It says nothing about others. */
 data class PlaylistAnswer(val local: String, val remote: String, val choice: PlaylistChoice)
 
-/** Where a decision comes from: the user's Force Pull, the merge at start and reconnect, or an update or upload. */
-internal enum class PlaylistTrigger { PULL, START, REALTIME }
+/** Where a decision comes from: the user's Force Pull or Connect, the merge at start and reconnect, or an update or upload. */
+internal enum class PlaylistTrigger { PULL, CONNECT, START, REALTIME }
 
 internal enum class PlaylistStep {
     /** Both copies are the same; remember that. */
@@ -40,6 +40,8 @@ internal class PlaylistFacts(
     val questioned: Boolean = false,
     /** The last upload failed for a reason other than a newer server copy. */
     val uncertain: Boolean = false,
+    /** The server had playlists of this device before, although there is no agreement (any more). */
+    val known: Boolean = false,
 )
 
 /**
@@ -50,7 +52,8 @@ internal class PlaylistFacts(
  * 3. A server copy that equals the last upload is that upload, even if its confirmation was lost.
  * 4. If only one side changed since the last agreement, that side wins.
  * 5. If both did, this device wins an update or upload, as it has the latest edit. With pairs, after an uncertain
- *    upload, while a question is open, or at start and Force Pull, the user decides.
+ *    upload, while a question is open, or at start, Connect and Force Pull, the user decides.
+ * 6. Only the first Connect to a server without playlists uploads without an agreement.
  */
 internal fun decidePlaylists(facts: PlaylistFacts, trigger: PlaylistTrigger): PlaylistStep = with(facts) {
     if (local == remote) return PlaylistStep.AGREED
@@ -61,7 +64,11 @@ internal fun decidePlaylists(facts: PlaylistFacts, trigger: PlaylistTrigger): Pl
         PlaylistChoice.DISMISSED -> if (trigger == PlaylistTrigger.PULL) PlaylistStep.ASK else PlaylistStep.WAIT
     }
     val arrived = remote == sent
-    if (!agreed && !arrived) return if (localEmpty) PlaylistStep.TAKE_SERVER else PlaylistStep.ASK
+    if (!agreed && !arrived) return when {
+        localEmpty -> PlaylistStep.TAKE_SERVER
+        trigger == PlaylistTrigger.CONNECT && remoteEmpty && !known -> PlaylistStep.UPLOAD
+        else -> PlaylistStep.ASK
+    }
     val remoteChanged = remoteChanged && !arrived
     val localChanged = localChanged || arrived
     return when {

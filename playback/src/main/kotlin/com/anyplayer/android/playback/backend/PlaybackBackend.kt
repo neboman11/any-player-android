@@ -42,10 +42,10 @@ interface PlaybackBackend {
     suspend fun updateUpcoming(loadId: Long, run: Run, currentKey: ItemKey)
     /**
      * The song playing as [from] now counts as [key], another copy of it, and [run] tells what follows there.
-     * Must not interrupt it, even if the backend then has to end the run after it. Does nothing when the player
-     * has moved on from [from]: its [BackendEvent.ItemStarted] tells the engine where it is.
+     * Must not interrupt it, even if the backend then has to end the run after it. False, and nothing changes, unless
+     * the player certainly is at [from]; if it has moved on, its [BackendEvent.ItemStarted] tells where it is.
      */
-    suspend fun moveToCopy(loadId: Long, run: Run, from: ItemKey, key: ItemKey)
+    suspend fun moveToCopy(loadId: Long, run: Run, from: ItemKey, key: ItemKey): Boolean
     /** Moves to another item of the already loaded run without rebuilding it. */
     suspend fun seekToItem(key: ItemKey, positionMs: Long)
     suspend fun play()
@@ -55,7 +55,8 @@ interface PlaybackBackend {
     suspend fun setVolume(effectivePercent: Int)
     /** Loops [key] while it is the playing item; null ends any loop. */
     suspend fun setRepeatOne(key: ItemKey?)
-    suspend fun stop()
+    /** False while the output may still be audible, so that calling it again can help. */
+    suspend fun stop(): Boolean
     fun positionMs(): Long
     fun durationMs(): Long
 }

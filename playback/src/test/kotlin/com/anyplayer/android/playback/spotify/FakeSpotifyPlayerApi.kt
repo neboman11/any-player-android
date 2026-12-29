@@ -8,7 +8,19 @@ import kotlinx.coroutines.CompletableDeferred
  * advances natively and, after the last one, resets to the first uri paused (like Spotify).
  */
 class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
-    val calls = mutableListOf<String>()
+    /** Every request, with the time it was made in [callTimes]. */
+    val calls = object : java.util.AbstractList<String>() {
+        private val list = ArrayList<String>()
+        override val size get() = list.size
+        override fun get(index: Int) = list[index]
+        override fun add(index: Int, element: String) { list.add(index, element); callTimes += clock() }
+        override fun clear() { list.clear(); callTimes.clear() }
+    }
+    val callTimes = mutableListOf<Long>()
+    /** Remaining requests per action name (and "state") that get no answer, as on a bad connection. */
+    val unanswered = mutableMapOf<String, Int>()
+    /** Holds back the next answer about the state. */
+    var stateGate: CompletableDeferred<Unit>? = null
     val devicesList = mutableListOf(SpotifyDevice("phone", "Phone", "Smartphone", isActive = true, isRestricted = false))
     val durations = mutableMapOf<String, Long>()
     var defaultDurationMs = 200_000L
@@ -89,6 +101,13 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
     override suspend fun playbackState(): SpotifyPlaybackSnapshot? {
         calls += "state"
         failIfUnreachable()
+        loseAnswer("state")
+        val before = if (stateGate == null) null else snapshot()
+        stateGate?.let { stateGate = null; it.await(); return before }
+        return snapshot()
+    }
+
+    private fun snapshot(): SpotifyPlaybackSnapshot? {
         if (!available) return null
         settle()
         val stale = staleSeek?.takeIf { (at) -> clock() < at + seekReportDelayMs }
@@ -172,8 +191,16 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
         if (unreachable) throw SpotifyCommandException("offline", httpStatus = null)
     }
 
+    private fun loseAnswer(action: String) {
+        val remaining = unanswered[action] ?: return
+        if (remaining <= 0) return
+        unanswered[action] = remaining - 1
+        throw SpotifyCommandException("timeout", httpStatus = null)
+    }
+
     private fun maybeFail(action: String) {
         failIfUnreachable()
+        loseAnswer(action)
         val remaining = failures[action] ?: return
         if (remaining <= 0) return
         failures[action] = remaining - 1

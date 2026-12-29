@@ -84,7 +84,7 @@ class SyncClient @Inject constructor(private val http: OkHttpClient) {
 
     /** `PUT` that only replaces the playlists while the server is still at [expectedVersion]. */
     internal suspend fun pushPlaylists(preferences: SyncPreferences, clientId: String, data: JsonElement, expectedVersion: Long): WriteResult =
-        write(preferences, "playlists", clientId, data, merge = false, expectedVersion = expectedVersion, readVersion = false)
+        write(preferences, "playlists", clientId, data, merge = false, expectedVersion = expectedVersion, readVersion = true)
 
     /** `PATCH`: [data]'s top-level keys overwrite the stored object's, only while the document is still at [expectedVersion]. */
     internal suspend fun merge(preferences: SyncPreferences, namespace: String, clientId: String, data: JsonObject,

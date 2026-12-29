@@ -324,6 +324,7 @@ class LibraryUiTest {
         await(hasText("Remove track?")).assertIsDisplayed()
         database.customPlaylistDao().removeAt(playlist.id, 1, "2026-01-01T00:00:00Z")
         waitAbsent("Remove track?")
+        await(hasText("The playlist changed meanwhile", substring = true)).assertIsDisplayed()
         show("Tracks: 2")
         assertEquals(listOf("one", "three"), playlists.observeTracks(playlist.id).first().map { it.id })
     }

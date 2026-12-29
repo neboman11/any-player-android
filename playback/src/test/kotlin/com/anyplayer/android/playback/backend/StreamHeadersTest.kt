@@ -19,13 +19,15 @@ class StreamHeadersTest {
 
     /** Queues saved by older versions hold the user name and password that were typed into the server address. */
     @Test fun addressesWithAndWithoutAUserNameBelongToTheSameServer() {
-        for (url in listOf("https://jf.example:8443/base/Audio/1/universal", "https://me:pw@jf.example:8443/base/Audio/1/universal", "HTTPS://JF.example:8443/a"))
+        for (url in listOf("https://jf.example:8443/base/Audio/1/universal", "https://me:pw@jf.example:8443/base/Audio/1/universal", "HTTPS://JF.example:8443/base/a", "https:\\\\jf.example:8443\\base\\a"))
             assertEquals(url, "FAKE-JELLYFIN-TOKEN", token(url))
     }
 
     @Test fun otherServersNeverGetTheToken() {
+        // The last ones are other applications on the same proxy.
         for (url in listOf("https://jf.example:8443@evil.example/a", "https://evil.example/https://jf.example:8443/a", "http://jf.example:8443/a",
-            "https://jf.example/a", "https://jf.example:8443.evil.example/a", "file:///a", "not an address"))
+            "https://jf.example/a", "https://jf.example:8443.evil.example/a", "file:///a", "not an address",
+            "https://jf.example:8443/a", "https://jf.example:8443/base/../a", "https://jf.example:8443/based/a", "https://jf.example:8443/base/%2e%2e/a", "https://jf.example:8443/base/..%2Fa"))
             assertEquals(url, null, token(url))
     }
 }

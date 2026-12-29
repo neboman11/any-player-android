@@ -30,7 +30,11 @@ data class GeneralSettingsState(
     val sync: SyncUiState = SyncUiState(),
     val normalization: Boolean = false,
     val spreadArtists: Boolean = false,
-    val confirmOverwrite: Boolean = false,
+    /** The question each open dialog was opened for. It stays the same while the dialog is open, even if it is out of date by then. */
+    val overwriteQuestion: Long? = null,
+    val conflictQuestion: Long? = null,
+    /** The last answer was for data that had changed, so the user is asked about the current data. */
+    val askedAgain: Boolean = false,
     val transferStatus: String = "State transfer idle",
     val transferBusy: Boolean = false,
     val error: String? = null,
@@ -53,6 +57,8 @@ class GeneralSettingsViewModel @Inject constructor(
     private var tokenDirty = false
     private val commits = Mutex()
     private var pullPending = false
+    /** An answer was given; a question that follows it is about data that has changed since. */
+    private var answered = false
 
     init {
         viewModelScope.launch {
@@ -66,8 +72,12 @@ class GeneralSettingsViewModel @Inject constructor(
         viewModelScope.launch {
             syncEngine.state.collect { sync ->
                 if (pullPending && state.value.sync.inProgress && !sync.inProgress && !sync.playlistConfirmationRequired) pullPending = false
-                mutableState.update { it.copy(sync = sync,
-                    confirmOverwrite = pullPending && sync.playlistConfirmationRequired) }
+                mutableState.update {
+                    val overwrite = shownQuestion(it.overwriteQuestion, sync.playlistQuestion.takeIf { pullPending })
+                    val conflict = shownQuestion(it.conflictQuestion, sync.conflictQuestion)
+                    val opened = overwrite != it.overwriteQuestion || conflict != it.conflictQuestion
+                    it.copy(sync = sync, overwriteQuestion = overwrite, conflictQuestion = conflict, askedAgain = if (opened) answered else it.askedAgain)
+                }
             }
         }
         viewModelScope.launch { playerSettings.settings.collect { settings -> mutableState.update {
@@ -127,24 +137,41 @@ class GeneralSettingsViewModel @Inject constructor(
             }
         }
     }
-    fun connect() { viewModelScope.launch { if (persistFields()) syncEngine.connect() } }
+    fun connect() { answered = false; viewModelScope.launch { if (persistFields()) syncEngine.connect() } }
     fun requestPull() {
         pullPending = true
+        answered = false
         if (!targetDirty && !tokenDirty) syncEngine.pull()
         else viewModelScope.launch { if (persistFields()) syncEngine.pull() }
     }
-    fun confirmPull() = resolveConflict(useLocal = false)
-    fun cancelPull() {
+    /** An open dialog keeps the question the user has read: a click in it must not answer a newer one. */
+    private fun shownQuestion(shown: Long?, open: Long?) = if (shown != null && open != null) shown else open
+
+    fun resolveConflict(question: Long, useLocal: Boolean) = closeDialog(question) {
+        // If the playlists changed since the question, the new one about them is shown at once.
+        pullPending = true
+        answered = true
+        syncEngine.resolveConflict(question, useLocal)
+    }
+    fun cancelQuestion(question: Long) = closeDialog(question) {
         pullPending = false
-        mutableState.update { it.copy(confirmOverwrite = false) }
-        syncEngine.dismissConflict()
+        syncEngine.dismissConflict(question)
     }
-    fun resolveConflict(useLocal: Boolean) {
-        // [pullPending] stays: if the playlists changed since the question, the new one is shown at once.
-        mutableState.update { it.copy(confirmOverwrite = false) }
-        syncEngine.resolveConflict(useLocal)
+
+    /**
+     * Closes the dialog of [question] with [act]. Nothing happens for a question that is out of date by then: the
+     * dialog of the current one is opened instead.
+     */
+    private fun closeDialog(question: Long, act: () -> Unit) {
+        val all = state.value.conflictQuestion == question
+        // The second of two quick clicks.
+        if (!all && state.value.overwriteQuestion != question) return
+        val open = syncEngine.state.value.run { if (all) conflictQuestion else playlistQuestion }
+        if (open == question) act()
+        val next = open.takeIf { it != question }
+        mutableState.update { it.copy(askedAgain = next != null, conflictQuestion = if (all) next else it.conflictQuestion,
+            overwriteQuestion = if (all) it.overwriteQuestion else next) }
     }
-    fun cancelConflict() = syncEngine.dismissConflict()
     fun setNormalization(enabled: Boolean) {
         engine.setNormalization(enabled)
         playerSettings.update { it.copy(normalizationEnabled = enabled) }

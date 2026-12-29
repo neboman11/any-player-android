@@ -618,7 +618,7 @@ class SpotifyBackendTest {
     }
 
     @Test
-    fun boundaryPauseFailure_whileSpotifyPlaysOn_reportsErrorInsteadOfClaimingRunEnded() = runTest {
+    fun boundaryPauseFailure_whileSpotifyPlaysOn_isTriedAgainWithoutClaimingRunEnded() = runTest {
         val e = env()
         val a = e.entry(1, durationMs = 20_000)
         val b = e.entry(2, durationMs = 20_000)
@@ -627,10 +627,14 @@ class SpotifyBackendTest {
         e.backend.updateUpcoming(1, run(a), ItemKey.Song(1)) // a DJ break now comes after a
         e.api.failures["pause"] = 2
         advance(18_500) // past the end of a: Spotify moved on into b and both pauses failed
-        // The failure is reported; the next poll past the stop point pauses Spotify and only then
-        // hands over (never while it was still playing b).
-        assertEquals(listOf("Spotify command failed: pause"), e.errors())
+        assertEquals(id(2), e.api.currentTrack())
+        assertEquals(2, e.api.calls.count { it == "pause" })
+        assertFalse(e.runEnded())
+        // Only a pause that worked hands over, and nothing is reported as an error.
+        advance(1_500)
         assertEquals(3, e.api.calls.count { it == "pause" })
+        assertTrue(e.runEnded())
+        assertEquals(emptyList<String>(), e.errors())
     }
 
     @Test

@@ -33,11 +33,18 @@ internal class FakeSync : SyncEngine {
     override fun start() = Unit
     override fun connect() { connects.trySend(Unit) }
     override fun pull() { pulls++ }
-    override fun resolveConflict(useLocal: Boolean) {
-        answers += useLocal
-        state.value = state.value.copy(conflictPending = false, playlistConfirmationRequired = false)
+    val dismissals = mutableListOf<Long>()
+    private var lastQuestion = 0L
+    fun askAboutPlaylists(ask: Boolean = true) { state.value = state.value.copy(playlistQuestion = if (ask) ++lastQuestion else null) }
+    fun askAboutEverything() { state.value = state.value.copy(conflictQuestion = ++lastQuestion) }
+    /** Like the real one: an id counts once, and only while its question is open. */
+    private fun take(question: Long): Boolean {
+        val before = state.value
+        state.value = before.copy(conflictQuestion = before.conflictQuestion.takeIf { it != question }, playlistQuestion = before.playlistQuestion.takeIf { it != question })
+        return state.value != before
     }
-    override fun dismissConflict() { state.value = state.value.copy(conflictPending = false, status = "Sync connect cancelled.") }
+    override fun resolveConflict(question: Long, useLocal: Boolean) { if (take(question)) answers += useLocal }
+    override fun dismissConflict(question: Long) { if (take(question)) dismissals += question }
 }
 internal class FakeEngine : PlaybackEngine {
     override val queue = MutableStateFlow(QueueState())
@@ -47,7 +54,8 @@ internal class FakeEngine : PlaybackEngine {
     override fun positionMs() = 123L
     override suspend fun awaitRestored() = Unit
     override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin, links: Set<Int>, randomStart: Boolean) = Unit
-    override fun moveToCopy(uid: Long, origin: ChangeOrigin) = Unit
+    override suspend fun moveToCopy(uid: Long, origin: ChangeOrigin) = true
+    override fun updateTracks(tracks: List<Track>, origin: ChangeOrigin) = Unit
     override fun playNext(track: Track) = Unit
     override fun playEntry(uid: Long, autoPlay: Boolean) = Unit
     override fun play(origin: ChangeOrigin) = Unit

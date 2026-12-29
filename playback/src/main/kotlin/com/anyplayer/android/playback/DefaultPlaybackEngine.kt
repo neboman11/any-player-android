@@ -64,6 +64,8 @@ class DefaultPlaybackEngine internal constructor(
     private var lastCursorUid: Long? = null
     private var uidMapVersion = -1L
     private var uidPositions: Map<Long, Int> = emptyMap()
+    /** The last song played to its end: the next player must not start before the last one is silent. */
+    private var handingOver = false
     private var generation = 0L
     private var revision = 0L
     private var active: Applied? = null
@@ -100,7 +102,10 @@ class DefaultPlaybackEngine internal constructor(
     private var checkedBlock: CheckedBlock? = null
     private data class Applied(val id: Long, val backend: PlaybackBackend, var run: Run,
         var key: ItemKey, var playing: Boolean, var seek: Long, var volume: Int = -1, var repeat: ItemKey? = null,
-        var ended: Boolean = false, /** Another copy of the playing song that is to take its place. */ var copy: ItemKey? = null)
+        var ended: Boolean = false)
+    /** Waits for the player to confirm that it still plays the current song, of which [uid] is another copy. */
+    private class CopyMove(val uid: Long, val origin: ChangeOrigin, val done: CompletableDeferred<Boolean> = CompletableDeferred())
+    private var copyMove: CopyMove? = null
     /** Whether any song of the block at [entries] indices [range] can play while [disconnected] are unavailable. */
     private class CheckedBlock(val entries: List<QueueEntry>, val range: IntRange, val disconnected: Set<SourceType>, val playable: Boolean)
 
@@ -123,7 +128,8 @@ class DefaultPlaybackEngine internal constructor(
                 mutablePlayer.value = mutablePlayer.value.copy(error = "Playback restore failed: ${e.message}")
                 changed(ChangeOrigin.RESTORE)
             } finally { restored.complete(Unit) }
-            auth.profiles.collect {
+            // A new token alone changes the connection too, but no profile.
+            merge(auth.profiles, streams.connectionChanges).collect {
                 forgetLookups()
                 refreshLookups()
                 enforceGate(); requestReconcile()
@@ -164,6 +170,8 @@ class DefaultPlaybackEngine internal constructor(
         return if (p.durationMs > 0) position.coerceAtMost(p.durationMs) else position
     }
     private fun command(block: () -> Unit) { scope.launch { restored.await(); block() } }
+    /** A [command] that starts or stops something else than what the last song handed over to. */
+    private fun replacing(block: () -> Unit) = command { handingOver = false; block() }
     private fun requestReconcile() { revision++; wake.trySend(Unit) }
     private fun orderPosition(uid: Long): Int {
         val q = queue.value
@@ -233,11 +241,14 @@ class DefaultPlaybackEngine internal constructor(
             anchorElapsedRealtimeMs = clock(), durationMs = duration.coerceAtLeast(0))
     }
     private fun gateReason(): String? {
-        val source = queue.value.current?.track?.source ?: return null
-        return if (isConnected(source)) null else "Playback disabled: ${source.name.lowercase()} is not configured/authenticated. Reconnect it in Settings. Next/Previous still works."
+        val q = queue.value
+        val source = q.current?.track?.source ?: return null
+        return if (if (inPair(q, q.cursor)) isAvailable(source) else isConnected(source)) null else "Playback disabled: ${source.name.lowercase()} is not configured/authenticated. Reconnect it in Settings. Next/Previous still works."
     }
     private fun isConnected(source: SourceType): Boolean =
         try { auth.isSourceConnected(source) } catch (_: Exception) { true }
+    /** Whether the songs of [source] in a pair can play. Another device's settings can bring the address of a server without a sign-in. */
+    private fun isAvailable(source: SourceType): Boolean = isConnected(source) && (source !in LOOKUP_SOURCES || streams.canLookUp(source))
 
     private fun enforceGate(): Boolean {
         val reason = gateReason(); val p = player.value; val uid = queue.value.current?.uid
@@ -267,7 +278,7 @@ class DefaultPlaybackEngine internal constructor(
         requestReconcile(); changed(origin)
     }
     override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin,
-        links: Set<Int>, randomStart: Boolean) = command {
+        links: Set<Int>, randomStart: Boolean) = replacing {
         dropBreak()
         forgetLookups()
         mutableQueue.value = withLookups(QueueOps.replace(queue.value, tracks, startIndex, Random.Default,
@@ -276,25 +287,59 @@ class DefaultPlaybackEngine internal constructor(
         eventMessages.trySend(EngineEvent.QueueReplaced)
         selectCurrent(0); invalidateLoad(); transport(autoPlay, origin); changed(origin, true)
     }
-    override fun moveToCopy(uid: Long, origin: ChangeOrigin) = command {
+    override suspend fun moveToCopy(uid: Long, origin: ChangeOrigin): Boolean {
+        val move = CopyMove(uid, origin)
+        command {
+            copyMove?.done?.complete(false)
+            copyMove = move
+            requestReconcile()
+        }
+        return move.done.await()
+    }
+    /** The place of [uid] when it is another copy of the current song. */
+    private fun copyPosition(uid: Long): Int? {
         val q = queue.value
-        val position = orderPosition(uid)
-        val old = q.current
-        if (old == null || position < 0 || position == q.cursor || q.entryAt(position).track.songKey() != old.track.songKey()) return@command
-        mutableQueue.value = QueueOps.moveTo(q, position)
-        mutablePlayer.value = player.value.copy(currentUid = uid)
-        if (seekKey == ItemKey.Song(old.uid)) seekKey = ItemKey.Song(uid)
-        if (breakItem != null) { dropBreak(); invalidateLoad() }
-        else active?.let { if ((it.copy ?: it.key) == ItemKey.Song(old.uid)) it.copy = ItemKey.Song(uid) }
-        validateBreak(); requestReconcile(); changed(origin)
+        val position = orderPosition(uid).takeIf { it >= 0 && it != q.cursor } ?: return null
+        return position.takeIf { q.entryAt(it).track.songKey() == q.current?.track?.songKey() }
+    }
+    /** The queue only moves once the player has confirmed that it is at the current song: it can have gone on by itself. */
+    private suspend fun follow(move: CopyMove) {
+        var moved = false
+        try {
+            val position = copyPosition(move.uid) ?: return
+            val from = queue.value.current?.uid
+            val applied = active?.takeIf { it.id == generation && !it.ended && breakItem == null }
+            if (applied != null) {
+                val run = planPlayableRun(QueueOps.moveTo(queue.value, position), position, pending)
+                if (run?.kind != applied.backend.kind || applied.key != from?.let(ItemKey::Song)) return
+                val key = ItemKey.Song(move.uid)
+                if (!applied.backend.moveToCopy(applied.id, run, applied.key, key)) return
+                // The user can have started something else, or the song has ended, while the player was asked.
+                if (applied.id != generation || queue.value.current?.uid != from) return
+                applied.key = key
+                applied.run = run
+            }
+            mutableQueue.value = QueueOps.moveTo(queue.value, copyPosition(move.uid) ?: return)
+            mutablePlayer.value = player.value.copy(currentUid = move.uid)
+            if (seekKey == from?.let(ItemKey::Song)) seekKey = ItemKey.Song(move.uid)
+            if (breakItem != null) { dropBreak(); invalidateLoad() }
+            validateBreak(); requestReconcile(); changed(move.origin)
+            moved = true
+        } finally { move.done.complete(moved) }
+    }
+    override fun updateTracks(tracks: List<Track>, origin: ChangeOrigin) = command {
+        val q = queue.value
+        if (tracks.size != q.entries.size || tracks.indices.any { tracks[it].songKey() != q.entries[it].track.songKey() }) return@command
+        mutableQueue.value = withLookups(QueueOps.updateTracks(q, tracks) ?: return@command)
+        requestReconcile(); changed(origin, true)
     }
     /** Marks the songs whose stream URL their server can be asked for. */
     private fun withLookups(q: QueueState): QueueState {
         val sources = LOOKUP_SOURCES.filterTo(HashSet()) { streams.canLookUp(it) }
-        fun lookUp(track: Track) = track.source in sources && track.needsLookup() && track.songKey() !in missingStreams
-        hasLookups = q.entries.any { lookUp(it.track) }
-        if (q.entries.none { it.lookUpStream != lookUp(it.track) }) return q
-        return q.copy(entries = q.entries.map { entry -> lookUp(entry.track).let { if (it == entry.lookUpStream) entry else entry.copy(lookUpStream = it) } })
+        val marks = BooleanArray(q.entries.size) { i -> q.entries[i].track.let { it.source in sources && streams.needsLookup(it) && it.songKey() !in missingStreams } }
+        hasLookups = marks.any { it }
+        if (marks.indices.all { q.entries[it].lookUpStream == marks[it] }) return q
+        return q.copy(entries = q.entries.mapIndexed { i, entry -> if (marks[i] == entry.lookUpStream) entry else entry.copy(lookUpStream = marks[i]) })
     }
     /** Applies [withLookups] to the queue; false when nothing changed. */
     private fun refreshLookups(): Boolean {
@@ -342,16 +387,16 @@ class DefaultPlaybackEngine internal constructor(
         if (player.value.currentUid == null) selectCurrent(0)
         validateBreak(); requestReconcile(); changed(ChangeOrigin.USER, true)
     }
-    override fun playEntry(uid: Long, autoPlay: Boolean) = command {
+    override fun playEntry(uid: Long, autoPlay: Boolean) = replacing {
         if (orderPosition(uid) >= 0) {
             finishBreak()
             mutableQueue.value = QueueOps.startAtUid(queue.value, uid)
             validateBreak(); selectCurrent(0); invalidateLoad(); transport(autoPlay, ChangeOrigin.USER)
         }
     }
-    override fun play(origin: ChangeOrigin) = command { if (origin == ChangeOrigin.USER) userPlay() else transport(true, origin) }
-    override fun pause(origin: ChangeOrigin) = command { transport(false, origin) }
-    override fun togglePlayPause() = command {
+    override fun play(origin: ChangeOrigin) = replacing { if (origin == ChangeOrigin.USER) userPlay() else transport(true, origin) }
+    override fun pause(origin: ChangeOrigin) = replacing { transport(false, origin) }
+    override fun togglePlayPause() = replacing {
         if (player.value.playRequested) transport(false, ChangeOrigin.USER) else userPlay()
     }
     /** Play after the queue has finished is a new start, so it begins at the first song of the last block. */
@@ -376,8 +421,8 @@ class DefaultPlaybackEngine internal constructor(
         mutableQueue.value = QueueOps.moveTo(q, position)
         return true
     }
-    override fun next() = command { advance(Advance.SKIP) }
-    override fun previous() = command {
+    override fun next() = replacing { advance(Advance.SKIP) }
+    override fun previous() = replacing {
         if (breakItem != null) {
             dropBreak()
             returnToBlockStart()
@@ -401,12 +446,12 @@ class DefaultPlaybackEngine internal constructor(
      */
     private fun pairProviderUnavailable(q: QueueState, pos: Int): Boolean {
         val source = q.entryAt(pos).track.source
-        return source in LOOKUP_SOURCES && inPair(q, pos) && !isConnected(source) && blockCanPlay(q, pos)
+        return source in LOOKUP_SOURCES && inPair(q, pos) && !isAvailable(source) && blockCanPlay(q, pos)
     }
 
     /** Remembers the last answer, as whole blocks are checked song by song. */
     private fun blockCanPlay(q: QueueState, pos: Int): Boolean {
-        val disconnected = LOOKUP_SOURCES.filterNotTo(HashSet()) { isConnected(it) }
+        val disconnected = LOOKUP_SOURCES.filterNotTo(HashSet()) { isAvailable(it) }
         val index = q.order[pos]
         checkedBlock?.let { if (it.entries === q.entries && index in it.range && it.disconnected == disconnected) return it.playable }
         val range = index - (pos - q.blockStart(pos))..index + (q.blockEnd(pos) - pos)
@@ -421,7 +466,7 @@ class DefaultPlaybackEngine internal constructor(
      */
     private fun waitsForProvider(q: QueueState, pos: Int): Boolean {
         val entry = q.entryAt(pos)
-        return entry.track.source in LOOKUP_SOURCES && inPair(q, pos) && !isConnected(entry.track.source) && !blockCanPlay(q, pos) &&
+        return entry.track.source in LOOKUP_SOURCES && inPair(q, pos) && !isAvailable(entry.track.source) && !blockCanPlay(q, pos) &&
             (backendFor(entry) != BackendKind.UNPLAYABLE || entry.track.needsLookup())
     }
 
@@ -449,6 +494,7 @@ class DefaultPlaybackEngine internal constructor(
     }
     private fun advance(cause: Advance) {
         val manual = cause == Advance.SKIP
+        handingOver = cause == Advance.ENDED
         val intent = manual || player.value.playRequested
         val target = if (breakItem != null) breakTarget?.let { QueueOps.jumpToUid(queue.value, it).copy(playNextOffset = addedDuringBreak) }
             else advanced(cause)
@@ -495,7 +541,10 @@ class DefaultPlaybackEngine internal constructor(
     }
     override fun setShuffle(on: Boolean, origin: ChangeOrigin) = command {
         val q = queue.value
-        val next = QueueOps.setShuffle(q, on, Random.Default, settings.settings.value.spreadArtistsInShuffle, announcedSongs(q))
+        val next = QueueOps.setShuffle(q, on, Random.Default, settings.settings.value.spreadArtistsInShuffle, announcedSongs(q)).let {
+            // Other devices play the queue in insertion order. One that switched shuffle off itself has sent its own.
+            if (!on && origin != ChangeOrigin.SYNC) QueueOps.takeOverOrder(it) else it
+        }
         if (next != q) {
             // The player may already be moving on to this pair.
             nextBeforeShuffle = (q.blockEnd(q.cursor) + 1).takeIf { on && breakItem == null && it in q.order.indices }?.let { q.entryAt(q.blockEnd(it)).uid }
@@ -548,16 +597,28 @@ class DefaultPlaybackEngine internal constructor(
     private fun playingKey(): ItemKey? = breakItem?.let { ItemKey.Break(it.breakId) } ?: queue.value.current?.let { ItemKey.Song(it.uid) }
     private fun loopedKey(): ItemKey? = if (breakItem == null && QueueOps.loopsCurrentSong(queue.value)) playingKey() else null
 
+    /**
+     * Stops [backend] before another one starts. After a song that ended by itself this is tried until it worked, the
+     * plan changed ([rev]) or the user started something else, which then comes first. False when it still has to stop.
+     */
+    private suspend fun silence(backend: PlaybackBackend?, rev: Long): Boolean {
+        var wait = 1_000L
+        while (backend != null && !backend.stop() && handingOver) {
+            withTimeoutOrNull(wait) { wake.receive() }
+            if (rev != revision) return false
+            wait = (wait * 2).coerceAtMost(30_000)
+        }
+        return true
+    }
     private suspend fun reconcile() {
         while (true) {
+            copyMove?.let { copyMove = null; follow(it) }
             val rev = revision
             val q = queue.value
             if (breakItem == null && q.cursor in q.order.indices && waitsForProvider(q, q.cursor) && active.let { it == null || it.id != generation }) {
                 // Loading would fail, and a failure moves on to the next song instead of waiting here.
                 enforceGate()
-                val old = active
-                active = null
-                old?.backend?.stop()
+                if (silence(active?.backend, rev)) active = null
                 if (rev != revision) continue
                 return
             }
@@ -566,8 +627,7 @@ class DefaultPlaybackEngine internal constructor(
             val backend = run?.let { backends[it.kind] }
             val old = active
             if (backend == null || key == null || run == null) {
-                active = null
-                old?.backend?.stop()
+                if (silence(old?.backend, rev)) active = null
                 if (rev != revision) continue
                 mutablePlayer.value = player.value.copy(playRequested = false,
                     status = if (queue.value.current == null) PlaybackStateType.IDLE else PlaybackStateType.ERROR,
@@ -579,17 +639,8 @@ class DefaultPlaybackEngine internal constructor(
             if (requested) lookUpAhead()
             val seek = seekSerial
             var applied = active
-            val copy = applied?.copy
-            applied?.copy = null
-            if (applied != null && copy == key && applied.backend === backend && applied.id == generation) {
-                val from = applied.key
-                applied.key = key
-                applied.run = run
-                backend.moveToCopy(applied.id, run, from, key)
-                if (rev != revision) continue
-            }
             if (applied == null || applied.backend !== backend || applied.id != generation || applied.key != key) {
-                if (applied?.backend !== backend) applied?.backend?.stop()
+                if (applied?.backend !== backend) silence(applied?.backend, rev)
                 if (rev != revision) continue
                 // Restore is local-only: do not load even a paused Spotify run until first play.
                 if (!requested && applied == null) return
@@ -635,7 +686,7 @@ class DefaultPlaybackEngine internal constructor(
                         val shuffled = nextBeforeShuffle == queue.value.let { it.entryAt(it.blockEnd(pos)).uid }
                         nextBeforeShuffle = null
                         // An edit came too late to stop a pair that was next: its songs follow the pair.
-                        if (breakItem == null) QueueOps.startOvertakingBlock(queue.value, pos, shuffled)?.let {
+                        if (breakItem == null) QueueOps.startOvertakingBlock(queue.value, pos, shuffled, afterPair = backend.kind == BackendKind.SPOTIFY)?.let {
                             mutableQueue.value = it
                             pos = it.cursor
                             contentChanged = true

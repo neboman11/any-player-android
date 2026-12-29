@@ -10,9 +10,9 @@ class PlaylistDecisionTest {
     /** Copies are named; the last agreement was "base" on both sides. */
     private fun decide(
         local: String, remote: String, trigger: PlaylistTrigger, agreed: Boolean = true, pairs: Boolean = false, sent: String? = null,
-        answer: PlaylistAnswer? = null, questioned: Boolean = false, uncertain: Boolean = false,
+        answer: PlaylistAnswer? = null, questioned: Boolean = false, uncertain: Boolean = false, known: Boolean = false,
     ) = decidePlaylists(PlaylistFacts(local, remote, local == "", remote == "", agreed, agreed && local != "base", agreed && remote != "base",
-        pairs, sent, answer, questioned, uncertain), trigger)
+        pairs, sent, answer, questioned, uncertain, known), trigger)
 
     private fun everywhere(expected: PlaylistStep, name: String, decide: (PlaylistTrigger) -> PlaylistStep) {
         for (trigger in PlaylistTrigger.entries) assertEquals("$name, $trigger", expected, decide(trigger))
@@ -69,5 +69,16 @@ class PlaylistDecisionTest {
                 answer = PlaylistAnswer("sent", "desktop", LOCAL)) }
         }
         assertEquals("another device wrote after it", ASK, decide("later", "desktop", REALTIME, pairs = true, sent = "sent"))
+    }
+
+    @Test fun connectOnlyFillsAServerThatNeverHadThePlaylists() {
+        assertEquals(UPLOAD, decide("phone", "", CONNECT, agreed = false))
+        assertEquals("it had them before", ASK, decide("phone", "", CONNECT, agreed = false, known = true))
+        for (trigger in listOf(START, REALTIME, PULL)) assertEquals("$trigger", ASK, decide("phone", "", trigger, agreed = false))
+        assertEquals("emptied since the agreement", ASK, decide("phone", "", CONNECT, known = true))
+        assertEquals(ASK, decide("phone", "desktop", CONNECT))
+        assertEquals("not raised again", WAIT, decide("phone", "desktop", CONNECT, answer = PlaylistAnswer("phone", "desktop", DISMISSED)))
+        assertEquals("still to be sent", UPLOAD, decide("phone", "desktop", CONNECT, answer = PlaylistAnswer("phone", "desktop", LOCAL)))
+        assertEquals("another edit since", ASK, decide("later", "desktop", CONNECT, answer = PlaylistAnswer("phone", "desktop", DISMISSED)))
     }
 }

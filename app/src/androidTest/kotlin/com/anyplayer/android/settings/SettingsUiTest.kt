@@ -215,6 +215,38 @@ class SettingsUiTest {
         absent("Local only")
     }
 
+    /** The dialog was read before the server changed, so its buttons must not decide about the new data. */
+    @Test fun anAnswerToAnOutdatedDialogReplacesNothingAndAsksAgain() = runBlocking {
+        syncSettings.update { it.copy(syncAppState = false, syncProviderConfiguration = false, syncSettings = false) }
+        playlists.create("Phone mix", PlaylistType.STANDARD)
+        openSettings()
+        click("Connect")
+        status("Connected. Pushed local data to server.")
+        val socket = server.awaitSocket()
+        awaitUntil { sync.get().state.value.realtimeConnected }
+        server.namespaces["playlists"] = JsonArray(emptyList())
+        click("Force Pull from Server")
+        status("Confirm playlist overwrite")
+        val read = sync.get().state.value.playlistQuestion
+        assertNotNull(read)
+        seedServerPlaylist("Desktop meanwhile")
+        val phone = playlists.customPlaylists.first().single()
+        playlists.rename(phone.id, "Phone mix, edited")
+        server.publishFromOtherClient(socket, "playlists")
+        awaitUntil { sync.get().state.value.playlistQuestion.let { it != null && it != read } }
+        val writes = server.server.log.count { it.method == "PUT" }
+        for (answer in listOf("Continue", "Cancel")) {
+            click(answer)
+            if (answer == "Continue") compose.waitUntil(30_000) {
+                compose.onAllNodesWithText("The data has changed since your last answer", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals(listOf("Phone mix, edited"), playlists.customPlaylists.first().map { it.name })
+        }
+        absent("Confirm playlist overwrite")
+        assertEquals(writes, server.server.log.count { it.method == "PUT" })
+        assertTrue(server.namespaces["playlists"].toString().contains("Desktop meanwhile"))
+    }
+
     @Test fun manualPullPreservesLocalOnlyEditsWithoutOverwriteDialog() = runBlocking {
         syncSettings.update { it.copy(syncAppState = false, syncProviderConfiguration = false, syncSettings = false) }
         playlists.create("Agreed phone", PlaylistType.STANDARD)

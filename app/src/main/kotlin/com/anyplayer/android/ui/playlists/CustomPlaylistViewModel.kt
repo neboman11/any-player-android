@@ -204,7 +204,12 @@ class CustomPlaylistViewModel @Inject constructor(
 
     fun hasEntry(entry: PlaylistEntry): Flow<Boolean> = playlists.observeHasEntry(playlistId, entry)
 
-    fun remove(entry: PlaylistEntry) = launchCatching("Could not remove track") { playlists.removeEntry(playlistId, entry) }
+    fun remove(entry: PlaylistEntry) = launchCatching("Could not remove track") {
+        if (!playlists.removeEntry(playlistId, entry)) _messages.send(ENTRY_GONE)
+    }
+
+    /** The track of an open question was removed, or a sync made it impossible to tell from an equal one. */
+    fun entryGone() { _messages.trySend(ENTRY_GONE) }
 
     /** The open picker follows the playlist, including tracks outside the table's filter. */
     fun pairChoices(song: SongKey): Flow<List<PairChoice>> =
@@ -298,6 +303,7 @@ class CustomPlaylistViewModel @Inject constructor(
     companion object {
         const val ARG_ID = "id"
         private const val COULD_NOT_PAIR = "Could not pair these songs"
+        private const val ENTRY_GONE = "The playlist changed meanwhile, so nothing was removed. Choose the track again."
 
         fun sourceKey(source: SourceType, id: String): String = "${source.name}:${normalizePlaylistId(source, id)}"
     }

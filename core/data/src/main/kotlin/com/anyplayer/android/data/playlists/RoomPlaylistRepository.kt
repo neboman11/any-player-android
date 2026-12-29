@@ -121,7 +121,7 @@ class RoomPlaylistRepository @Inject constructor(
     }
     /** Imported files are not checked for readable times; entries without one still count as copies. */
     private fun List<PlaylistTrackEntity>.identities() = map { row ->
-        row.toTrack().songKey() to runCatching { Instant.parse(row.addedAt).epochSecond }.getOrDefault(0)
+        EntryRow(row.id, row.toTrack().songKey(), runCatching { Instant.parse(row.addedAt).epochSecond }.getOrDefault(0))
     }
     override suspend fun reorderTracks(playlistId: String, orderedTrackIds: List<String>) = locked(playlistId) { dao.reorder(playlistId, orderedTrackIds, Instant.now().toString()) }
 

@@ -41,7 +41,7 @@ class SpotifyEndTest {
             else -> Outcome.STILL_PLAYING
         }
         fun advance(ms: Long) { test.advanceTimeBy(ms); test.runCurrent() }
-        suspend fun device() = run { api.unreachable = false; api.available = true; api.playbackState()!! }
+        suspend fun device() = run { api.unreachable = false; api.available = true; api.unanswered.clear(); api.playbackState()!! }
     }
 
     private fun id(n: Int) = "trk" + n.toString().padStart(19, '0')
@@ -168,6 +168,185 @@ class SpotifyEndTest {
         assertTrue("it plays on until something else is to play", e.device().isPlaying)
         e.backend.stop()
         assertFalse(e.device().isPlaying)
+    }
+
+    /** Whatever goes wrong after a song that must not be followed by the device's next one, the next player waits and then starts. */
+    @Test
+    fun aDueHandOverStaysDueUntilTheDeviceIsSilent() = runTest {
+        val troubles = mapOf<String, FakeSpotifyPlayerApi.() -> Unit>(
+            "pause refused" to { failures["pause"] = 6 },
+            "pause unanswered" to { unanswered["pause"] = 6 },
+            "pause, then status" to { failures["pause"] = 1; unanswered["state"] = 5 },
+            "status, then pause" to { unanswered["state"] = 3; failures["pause"] = 4 },
+            "both, mixed" to { unanswered["state"] = 4; unanswered["pause"] = 2; failures["pause"] = 2 },
+            "offline" to { unreachable = true },
+        )
+        for ((name, trouble) in troubles) for (crossfade in listOf(0L, 4_000L)) {
+            val e = playing(followed = true)
+            e.api.crossfadeMs = crossfade
+            if (crossfade > 0) {
+                // The device is past the end long before the song should be over.
+                e.api.failures["pause"] = 1
+                while (e.pauses == 0) e.advance(50)
+                assertEquals(id(2), e.api.currentTrack())
+            } else e.advance(6_600)
+            e.api.trouble()
+            var silentAt = -1L
+            repeat(100) {
+                e.advance(1_000)
+                if (e.api.unreachable && it == 40) e.api.unreachable = false
+                if (e.ended && silentAt < 0) { silentAt = testScheduler.currentTime; assertFalse(name, e.device().isPlaying) }
+            }
+            assertTrue("$name, crossfade $crossfade", e.ended)
+            assertEquals("$name: no error stops the queue", emptyList<BackendEvent.Error>(), e.errors)
+            assertEquals(name, 1, e.events.count { it is BackendEvent.RunEnded })
+            val calls = e.api.calls.size
+            e.advance(100_000)
+            assertEquals("$name: nothing is asked any more", calls, e.api.calls.size)
+            e.backend.stop()
+        }
+    }
+
+    @Test
+    fun triesOfADueHandOverGetRarerUpToHalfAMinute() = runTest {
+        val e = playing(followed = true)
+        e.api.durations[id(2)] = 1_000_000
+        e.advance(6_600)
+        e.api.failures["pause"] = 1_000
+        e.advance(400_000)
+        assertTrue(e.errors.isEmpty())
+        val pauses = e.api.calls.indices.filter { e.api.calls[it] == "pause" }.map { e.api.callTimes[it] }
+        val waits = pauses.zipWithNext { a, b -> b - a }
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 8_000L, 16_000L), waits.take(5))
+        assertTrue("$waits", waits.drop(5).isNotEmpty() && waits.drop(5).all { it == 30_000L })
+        // The user takes over.
+        e.backend.load(2, run(3), 0, 0, playWhenReady = true)
+        val count = pauses.size
+        e.advance(5_000)
+        assertEquals(count, e.pauses)
+        assertEquals(id(3), e.api.currentTrack())
+        assertFalse(e.ended)
+    }
+
+    /** The device was only behind, or the user went back on it: then the song plays on, although the hand-over seemed due. */
+    @Test
+    fun aHandOverThatWasNotDueAfterAllIsForgotten() = runTest {
+        val e = playing(followed = true)
+        e.advance(6_600)
+        e.api.failures["pause"] = 1
+        e.advance(200)
+        assertEquals(1, e.pauses)
+        e.api.setPlaying(list(true), 0, 2_000)
+        e.advance(6_000)
+        assertEquals("plays on", 1, e.pauses)
+        assertFalse(e.ended)
+        e.advance(2_000)
+        assertTrue(e.ended)
+        assertEquals(id(1), e.api.currentTrack())
+        // The same, but the user pauses it on the device: no next song may start.
+        val paused = playing(followed = true)
+        paused.advance(6_600)
+        paused.api.failures["pause"] = 1
+        paused.advance(200)
+        paused.api.setPlaying(list(true), 0, 5_000, isPlaying = false)
+        paused.advance(30_000)
+        assertEquals(Outcome.PAUSED_BY_USER, paused.outcome)
+    }
+
+    /** Commands of the user come before what a check has found out in the meantime. */
+    @Test
+    fun aCommandThatArrivesDuringACheckIsNotOverruledByIt() = runTest {
+        for (command in listOf("load", "seek", "pause", "stop")) {
+            val e = playing(followed = true)
+            e.advance(6_600)
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            e.api.stateGate = gate
+            e.advance(100)
+            val job = launch {
+                when (command) {
+                    "load" -> e.backend.load(2, run(3), 0, 0, playWhenReady = true)
+                    "seek" -> e.backend.seekTo(ItemKey.Song(1), 1_000)
+                    "pause" -> e.backend.pause()
+                    "stop" -> e.backend.stop()
+                }
+            }
+            runCurrent()
+            e.api.calls.clear()
+            gate.complete(Unit); runCurrent(); job.join()
+            assertEquals(command, if (command == "pause" || command == "stop") 1 else 0, e.pauses)
+            e.advance(4_000)
+            assertFalse(command, e.ended)
+            if (command == "load") assertEquals(id(3), e.api.currentTrack())
+            if (command == "seek") assertEquals(id(1) to 5_000L, e.api.currentTrack() to e.api.progressNow())
+            assertTrue(e.errors.isEmpty())
+            e.backend.stop()
+        }
+    }
+
+    /** Pause and Back during a hand-over that keeps failing. */
+    @Test
+    fun theUserCanReplaceADueHandOver() = runTest {
+        for (failing in listOf(0, 3)) {
+            val back = playing(followed = true)
+            back.advance(6_600); back.api.failures["pause"] = 100; back.advance(1_000)
+            assertEquals("the next song sounds", id(2), back.api.currentTrack())
+            back.api.unanswered["startQueue"] = failing
+            back.backend.seekTo(ItemKey.Song(1), 3_000); runCurrent()
+            back.advance(if (failing == 0) 0 else 7_100)
+            assertEquals(id(1), back.api.currentTrack())
+            back.advance(2_000)
+            assertFalse(back.ended)
+            assertTrue(back.errors.isEmpty())
+            back.api.failures.clear()
+            back.advance(6_000)
+            assertTrue(back.ended)
+
+            val pause = playing(followed = true)
+            pause.advance(6_600); pause.api.failures["pause"] = 2; pause.advance(1_200)
+            pause.api.failures.clear()
+            pause.backend.pause(); runCurrent()
+            assertTrue("the song was over, so its successor is what is paused", pause.ended)
+            assertFalse(pause.device().isPlaying)
+        }
+    }
+
+    /** A list the device was already playing can be followed by anything, so nothing is known that must not play. */
+    @Test
+    fun theLastSongOfAnAdoptedListIsNotCut() = runTest {
+        for (followed in listOf(false, true)) {
+            val clock = { testScheduler.currentTime }
+            val api = FakeSpotifyPlayerApi(clock).apply { defaultDurationMs = SONG; setPlaying(if (followed) listOf(id(1), id(9)) else listOf(id(1)), 0, 0) }
+            val scope = CoroutineScope(backgroundScope.coroutineContext + SupervisorJob(backgroundScope.coroutineContext.job))
+            val backend = SpotifyBackend(api, SpotifyDeviceResolver(api, FakeSpotifyAppLauncher(), FakeSpotifyDevicePreferenceStore(), clock), scope, clock)
+            val events = mutableListOf<BackendEvent>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { backend.events.collect { events += it } }
+            backend.load(1, run(1), 0, 0, playWhenReady = true)
+            assertTrue("adopted", api.startCalls().isEmpty())
+            advanceTimeBy(9_990); runCurrent()
+            assertFalse("pause" in api.calls)
+            advanceTimeBy(1_000); runCurrent()
+            assertTrue(events.any { it is BackendEvent.RunEnded })
+            assertFalse(api.playbackState()!!.isPlaying)
+            backend.stop()
+        }
+    }
+
+    @Test
+    fun stopTellsWhetherTheDeviceIsSilent() = runTest {
+        for ((trouble, silent) in listOf<Pair<FakeSpotifyPlayerApi.() -> Unit, Boolean>>(
+            Pair({}, true), Pair({ unanswered["pause"] = 1 }, false), Pair({ failures["pause"] = 1 }, false), Pair({ unreachable = true }, false),
+            Pair({ externalPause(); failures["pause"] = 1 }, true),
+        )) {
+            val e = playing(followed = false)
+            e.api.trouble()
+            assertEquals(silent, e.backend.stop())
+            e.api.unreachable = false
+            assertTrue(e.backend.stop())
+            assertFalse(e.device().isPlaying)
+            val pauses = e.pauses
+            assertTrue("silent already", e.backend.stop())
+            assertEquals(pauses, e.pauses)
+        }
     }
 
     private companion object { const val SONG = 10_000L }

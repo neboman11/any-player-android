@@ -241,6 +241,35 @@ class ProviderIntegrationTest {
         player.pause()
     }
 
+    @Test fun anotherAccountOnTheSameServerNeverPlaysTheKeptBytesOfTheFirst() = runBlocking {
+        val first = plex.token
+        auth.get().connectPlex(plex.url, first, 300)
+        app = ActivityScenario.launch(MainActivity::class.java)
+        fun song(id: String) = Track(id, "Song $id", "Artist", durationMs = 60_000, source = SourceType.PLEX,
+            url = "${plex.url}/library/parts/$id/file.wav?X-Plex-Token=$first")
+        fun asked(id: String, token: String) = server.requestsTo("/plex/library/parts/$id/").count { it.query("X-Plex-Token") == token }
+        val player = engine.get()
+        player.awaitRestored()
+        player.setQueue(listOf(song("px-1"), song("px-2")))
+        awaitPlaying("px-1")
+        awaitUntil(message = "the next song is loaded ahead") { asked("px-2", first) > 0 }
+        val before = player.positionMs()
+        plex.token = "px-other-account"
+        auth.get().connectPlex(plex.url, plex.token, 300)
+        kotlinx.coroutines.delay(1_000)
+        assertEquals("the current song plays on", PlaybackStateType.PLAYING, player.player.value.status)
+        assertTrue(player.queue.value.current?.track?.id == "px-1" && player.positionMs() > before)
+        val old = asked("px-2", first)
+        player.next()
+        awaitPlaying("px-2")
+        assertTrue("asked with the new account", asked("px-2", plex.token) > 0)
+        assertEquals("the old account is not used again", old, asked("px-2", first))
+        player.setQueue(listOf(song("px-1")))
+        awaitPlaying("px-1")
+        assertTrue(asked("px-1", plex.token) > 0)
+        player.pause()
+    }
+
     @Test fun disconnectPlexBlocksCurrentPlaybackButNextStillWorks() = runBlocking { disconnectGate(SourceType.PLEX) }
 
     @Test fun searchAllAndProviderChipsFilterTracksAndPlaylists() = runBlocking {

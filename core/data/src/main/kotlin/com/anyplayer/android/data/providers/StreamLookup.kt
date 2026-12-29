@@ -5,6 +5,7 @@ import com.anyplayer.android.core.model.AppJson
 import com.anyplayer.android.core.model.SongKey
 import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.core.model.needsLookup
 import com.anyplayer.android.data.auth.ConnectionStore
 import com.anyplayer.android.data.auth.StoredConnection
 import com.anyplayer.android.data.db.AppDatabase
@@ -17,6 +18,12 @@ import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
@@ -30,8 +37,17 @@ interface StreamLookup {
     /** Whether the server of [source] can be asked. */
     fun canLookUp(source: SourceType): Boolean
 
-    /** Names the server and account [source] is connected to, without giving either away; changes with them. */
+    /** Whether [track] needs a new address on this device: see [com.anyplayer.android.core.model.needsLookup]. */
+    fun needsLookup(track: Track): Boolean
+
+    /**
+     * Names the server and account [source] is connected to, without giving either away; changes with them, also
+     * when only the token does. Waits for the connections to load, so only for loading threads.
+     */
     fun connectionKey(source: SourceType): String
+
+    /** Emits at once, and again after every change of a [connectionKey]. */
+    val connectionChanges: Flow<Any>
 
     /**
      * Looks up [songs] before they play and returns those the server no longer has. Never throws for a server
@@ -39,7 +55,10 @@ interface StreamLookup {
      */
     suspend fun prepare(songs: List<SongKey>): Set<SongKey>
 
-    /** The URL of [song], or null when the server no longer has it. Throws [IOException] when the server cannot be asked. */
+    /**
+     * The URL of [song] on the server connected when this returns, or null when that server no longer has it. Throws
+     * [IOException] when the server cannot be asked.
+     */
     suspend fun url(song: SongKey): String?
 }
 
@@ -83,7 +102,16 @@ class ProviderStreamLookup internal constructor(
     override fun canLookUp(source: SourceType): Boolean =
         source in SOURCES && (!connections.isLoaded || connections.connections.value[source]?.usable() == true)
 
-    override fun connectionKey(source: SourceType): String = connections.connections.value[source]?.let(::key).orEmpty()
+    override fun needsLookup(track: Track): Boolean =
+        connections.connections.value[track.source]?.takeIf { it.usable() }.let { conn ->
+            if (conn == null) track.needsLookup() else track.needsLookup(conn.serverUrl.orEmpty(), conn.token.orEmpty())
+        }
+
+    override fun connectionKey(source: SourceType): String =
+        (if (connections.isLoaded) connections.connections.value else runBlocking { connections.awaitLoaded() })[source]?.let(::key).orEmpty()
+
+    override val connectionChanges: Flow<Any> =
+        connections.connections.map { all -> SOURCES.map { all[it]?.let(::key) } }.distinctUntilChanged()
 
     override suspend fun prepare(songs: List<SongKey>): Set<SongKey> {
         val missing = HashSet<SongKey>()
@@ -102,7 +130,16 @@ class ProviderStreamLookup internal constructor(
     }
 
     override suspend fun url(song: SongKey): String? {
-        val conn = connection(song.source)
+        while (true) {
+            val conn = connection(song.source)
+            val answer = runCatching { url(conn, song) }
+            currentCoroutineContext().ensureActive()
+            // What an earlier connection said, be it an address or a failure, does not count for this one.
+            if (key(connection(song.source)) == key(conn)) return answer.getOrThrow()
+        }
+    }
+
+    private suspend fun url(conn: StoredConnection, song: SongKey): String? {
         cached(conn, song)?.takeIf { it.isFresh() }?.let { return it.track.url }
         return locks.getValue(song.source).withLock {
             val known = cached(conn, song)

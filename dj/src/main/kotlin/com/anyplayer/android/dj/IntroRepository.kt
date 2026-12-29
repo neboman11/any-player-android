@@ -3,7 +3,6 @@ package com.anyplayer.android.dj
 import com.anyplayer.android.core.model.AppJson
 import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.Track
-import com.anyplayer.android.core.model.needsLookup
 import com.anyplayer.android.core.model.songKey
 import com.anyplayer.android.data.auth.ConnectionStore
 import com.anyplayer.android.data.net.await
@@ -16,6 +15,12 @@ import java.net.URI
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -85,17 +90,38 @@ class IntroRepository internal constructor(
      * on; without them it can still answer for songs it has analysed before.
      */
     suspend fun lookup(track: Track): IntroInfo? = request("lookup") { account ->
-        val url = if (player.awaitLoaded().aiDjEnabled) address(track) else null
-        val headers = url?.let { connections.awaitLoaded(); streamHeaders.forUrl(it.toString()) }.orEmpty()
+        if (!player.awaitLoaded().aiDjEnabled) send(account, track, null, emptyMap())
+        else whileAllowed(account) {
+            val url = address(track)
+            val headers = url?.let { connections.awaitLoaded(); streamHeaders.forUrl(it.toString()) }.orEmpty()
+            // All of this can take a while, so what the user wants is asked again right before it is sent.
+            if (isAllowed(account)) send(account, track, url, headers) else null
+        }
+    }
+
+    private suspend fun send(account: DjAccount, track: Track, url: URI?, headers: Map<String, String>): IntroInfo? {
         val body = Json.encodeToString(Lookup(introTrackKey(track), track.title, track.artist, url?.toString(), headers))
-        client.newCall(account.request("v1/dj-intros/lookup").post(body.toRequestBody(JSON)).build()).await().use {
+        return client.newCall(account.request("v1/dj-intros/lookup").post(body.toRequestBody(JSON)).build()).await().use {
             it.decode<IntroInfo>()
         }
     }
 
+    /** Whether [account] may still get credentials: the AI DJ is on, and it is the sync server the user has set. */
+    private suspend fun isAllowed(account: DjAccount) = player.settings.value.aiDjEnabled && sync.djAccount() == account
+
+    /** Cancels [lookup], also when it waits for an answer, as soon as it is not allowed any more. Null then. */
+    private suspend fun whileAllowed(account: DjAccount, lookup: suspend () -> IntroInfo?): IntroInfo? = coroutineScope {
+        val work = async { lookup() }
+        val watch = launch {
+            merge(player.settings, sync.preferences).first { !isAllowed(account) }
+            work.cancel()
+        }
+        try { work.await() } catch (e: CancellationException) { ensureActive(); null } finally { watch.cancel() }
+    }
+
     /** Songs from other devices have no address that works here, so it comes from this device's own connection. */
     private suspend fun address(track: Track): URI? {
-        val url = if (!track.needsLookup()) track.url else
+        val url = if (!streams.needsLookup(track)) track.url else
             try { streams.url(track.songKey()) } catch (_: IOException) { null }
         return url?.trim()?.let(::parseUri)?.takeIf {
             it.rawAuthority != null && (it.scheme.equals("http", true) || it.scheme.equals("https", true))

@@ -208,22 +208,33 @@ config files, through `ProviderClient.tracksById`. Results stay in `cached_track
 `s:<source>:<connection hash>:<id>` and are used for six hours, after which the server is asked
 again; clearing the provider cache removes them. The URL never enters the queue, so sync,
 exports and saved queues do not carry it. A song the server does not return counts as missing,
-but only if the connection is still the one that was asked.
+but only if the connection is still the one that was asked; a URL is only handed out for the
+connection that is current then, and is asked for again if that changed.
 
 **Credentials in addresses.** Plex stream and picture addresses need `X-Plex-Token`. They are
-stored with it in the local database only. `UrlCredentials.kt` in `:core:model` removes tokens,
-user info and fragments wherever addresses leave the device: queue and playlist sync, config and
-portable files, everything outside `connections` in private files, and the media session other apps read. Received files and queues
-are cleaned the same way, since older versions still send tokens. An address that differs from a
-stored one only by its credentials never replaces it (`keepingAddressesOf`). A Plex address
-without a token counts as unknown (`needsLookup`) and is looked up by id. `PlexArtwork` loads Plex
-pictures without a token from the connected server; Coil and the media notification use its client.
-Requests are not logged, also not in debug builds, because their addresses can hold tokens.
+stored with it in the local database only. `UrlCredentials.kt` in `:core:model` cleans addresses
+wherever they leave the device: queue and playlist sync, play history (again at upload), config and
+portable files, everything outside `connections` in private files, and the media session other apps
+read. It reads them with the parser that makes the requests (OkHttp `HttpUrl`), removes user info,
+fragments and every query parameter not on a short list of harmless ones, and leaves out an address
+it cannot read. Received files and queues are cleaned the same way, since older versions still send
+tokens. An address that differs from the stored one of the same entry only because it was cleaned
+never replaces it (`keptAddress`), and neither does one of another host for a song or picture of the
+connected server. A Plex address without a token, one of the connected server with an old token, and
+a Jellyfin address of another host count as unknown (`needsLookup`) and are looked up by id.
+`PlexArtwork` signs only Plex picture paths below the base path of the connected server; Coil and the
+media notification use its client. Jellyfin headers need the same origin and base path. Requests are
+not logged, also not in debug builds, because their addresses can hold tokens.
+
+A sign-in belongs to the server it was made with. A server address that arrives by sync or from a
+file and names another server is ignored while this device is signed in, with a warning in the
+summary (`StoredConnection.withServer`); a private file that brings its own token replaces both.
 
 The one deliberate exception is the AI DJ's `POST /v1/dj-intros/lookup`: the user's own sync
 server fetches the song itself to find where the vocals start. The request holds the stream
 address, with the Plex token in it, or the Jellyfin headers. It is sent only while the AI DJ is
-switched on and only to the configured sync server. Without it there are no breaks spoken over an
+switched on and only to the configured sync server; both are checked again right before it is sent,
+and switching the AI DJ off or changing the account cancels a lookup under way. Without it there are no breaks spoken over an
 intro. `SyncCredentialsTest` checks that no other request to that server holds a credential.
 
 Data HTTP URL/token normalization lives in `data.net.Http.kt`; DJ currently keeps
@@ -247,9 +258,11 @@ provider/custom distinct flags and union materialization preserve legacy semanti
 contract. Bounded parallel source fetches preserve source order; nested CUSTOM union
 sources expand one level, identities dedupe by `(source,id)`, and cache/count/source edits
 commit together. Observing UI data never initiates a provider fetch.
-A removal the user is asked to confirm names a `PlaylistEntry` (song, time added and which of
-several equal copies), because a sync can move rows and give them new ids meanwhile. The
-dialog closes when that entry is gone.
+A removal the user is asked to confirm names a `PlaylistEntry` (song, second added and row id),
+because a sync can move rows meanwhile. A row that got another id is recognised by song and second
+only if no equal one existed: equal copies get new row ids with every import, and nobody can tell
+them apart then. In that case, or when the entry is gone, the dialog closes, nothing is removed and
+a message says so.
 
 ### 5.5 Sync contracts; implementation in `:app`
 
@@ -272,7 +285,9 @@ dialog closes when that entry is gone.
 - Startup pull applies playback only if local playback did not change during fetch.
   Snapshot versions advance. The last seen version is also kept per namespace, so an event for
   one namespace does not hide an earlier change to another; if the server's version goes backwards (reset/restore), the
-  merge bases, the realtime version cursor, and the cached queue agreement are cleared.
+  merge bases, the realtime version cursor, and the cached queue agreement are cleared. The version
+  of a playlist upload or import is stored together with its agreement, so a server restored to the
+  state right before it is noticed too, and the next merge asks.
 - Sync is confirmed (realtime and automatic pushes enabled) only after a successful snapshot
   from start/Connect; an unreachable server or unreadable snapshot confirms nothing. A failed
   startup snapshot keeps the target pending and retries with backoff when the network is
@@ -291,7 +306,12 @@ dialog closes when that entry is gone.
   copy equal to the last upload is that upload, even if its confirmation was lost; one changed side
   wins; if both changed, the user decides, except that an update or upload keeps this device's
   library when neither copy nor the last agreement has pairs. In that case edits another device
-  made to other playlists at the same moment can be lost.
+  made to other playlists at the same moment can be lost. Without an agreement, only the first
+  Connect to a server without playlists uploads them unasked.
+- The decision is made inside the import's Room transaction, but the agreement and the used-up
+  answer are written after it has committed. If the app dies in between, the next merge finds equal
+  copies or asks; it never takes the old library for an edit. The one-time pair restore below notes
+  its signatures before it commits, for the same reason.
 - Every playlist push, also after an explicit choice, first fetches a snapshot and sends its
   version as `expected_version`; without a readable snapshot nothing is sent. On `409` it fetches
   and decides again. If only another namespace changed, an answer stays valid. On Connect to
@@ -300,10 +320,19 @@ dialog closes when that entry is gone.
   it, under the status "Sync server unavailable. Your choice will be applied when it can be
   reached." The playlists answer and the last unconfirmed upload are saved per account and survive
   a restart. A Connect answer covers all domains and holds back their automatic uploads until it is
-  carried out; after a restart the other domains go through the normal startup merge.
+  carried out; each domain is ticked off on its own, and playlists that changed since the question get
+  one of their own. After a restart the other domains go through the normal startup merge.
+- A received copy that Room refuses to store does not count as seen; it is read and applied again
+  with backoff. A Force Pull that could not read, store or send everything is repeated too, until it
+  worked or the user presses Connect or changes the server. Playback started meanwhile stays.
 - An open question pauses playlist sync with the status "Playlist sync paused: confirm in
-  Settings". Cancelling saves that too: the same conflict is not raised again until either copy
-  changes or the user presses Force Pull. "Confirm playlist overwrite" appears only for Force Pull
+  Settings". Cancelling saves that too: the same conflict is not raised again, also not by Connect,
+  until either copy changes or the user presses Force Pull. An edit on this device while a question is
+  open or dismissed reads the server and decides again; it never uploads by itself then.
+- Every question has an id, used up once it is answered, cancelled or replaced. `resolveConflict` and
+  `dismissConflict` ignore any other id, so a late or second click does nothing. A dialog keeps the id
+  it was opened with; if the data changed meanwhile, its answer is dropped and the current question
+  is shown with a note. "Confirm playlist overwrite" appears only for Force Pull
   and touches playlists only. An emptied server copy always asks. Settings merge the same way,
   without a dialog.
 - Cancelling the Connect conflict dialog stops realtime and automatic pushes until the next
@@ -339,8 +368,10 @@ and id), `current_queue_index` gives its position in `queue`. It is part of the 
 only then; a `PATCH` sends null otherwise, so that no old value stays on the server. A receiver
 uses it only if that entry is the current song, else takes the first match, and changes to
 another copy of the playing song with `PlaybackEngine.moveToCopy`, without interrupting it. The
-index and the links count entries the receiver cannot read, and the backend refuses the move once
-it plays another song. A queue with the same songs, links and current copy is never loaded again. A missing
+index and the links count entries the receiver cannot read. The backend refuses the move unless it
+knows that it plays that song; nothing is changed then, and the received position is ignored too. A
+queue with the same songs, links and current copy is never loaded again, only its details are updated
+(`updateTracks`). A missing
 list from an older sender can preserve links when the queue matches. Older app versions
 dropped pairs on import, so once per sync target, before the normal merge or a playlist
 upload, the app copies each server pair that is missing locally. Own playlists only get
@@ -355,14 +386,14 @@ restore again and can bring back a pair that was removed locally but not yet upl
 
 `LegacyStateTransfer` and `LegacyConfigFiles` share `PlaylistImporter`, preserving
 legacy formats, `_import_`/`_cfg_` deterministic remaps (numbered when the file itself has a
-playlist with that id, whatever the library holds; importing the same file again updates the first copy), canonical integrity encoding,
+playlist with that id, or when the library's copy was edited since its import; importing the same file again updates an unedited copy), canonical integrity encoding,
 PBKDF2-HMAC-SHA256 (150,000 iterations, 16-byte salt), AES-256-GCM (12-byte nonce)
 and standard Base64. Streams, large JSON and crypto run on IO.
 
 Imports replace children only for imported destination playlists, preserving retained
 local children. A song that was already in the destination playlist keeps its local stream
-URL, matched by song key, because sync and config files carry none, and its picture address if
-the file has the same one without credentials. Other Jellyfin/Plex songs
+URL and picture address, matched entry by entry, because sync and config files carry no usable ones;
+a different public picture in the file replaces the local one. Other Jellyfin/Plex songs
 from such a file have no URL and are looked up when they play (§5.3). Connection imports merge without clearing tokens; dry runs write nothing;
 REPLACE_ALL and MERGE_PREFER_IMPORT also apply the exported volume/shuffle/repeat through
 the playback engine (MERGE_KEEP_LOCAL keeps local playback settings);
@@ -409,8 +440,10 @@ While playing, once one of the next 5 songs has an unknown stream, those among t
 looked up together. `AudioCache` resolves the address on the player's loading thread.
 
 Seeks and repeat one name the song they are for; a backend that has moved on ignores them, and a
-seek that was still waiting when its song ended loads the song again at that position. Shuffling
-during a DJ break leaves the announced block and the songs added after it next.
+seek that was still waiting when its song ended loads the song again at that position. Switching
+shuffle on or off during a DJ break leaves the announced block and the songs added after it next, and
+the rest of the pass behind them. When Spotify's songs end by themselves, the next player starts only
+once Spotify is known to be silent; a command of the user does not wait for that.
 
 Auth gating is inside the engine for UI/session/notification/sync alike; it exposes
 `disabledReason` and still allows Next/Previous. Inside a block, Jellyfin/Plex songs whose
@@ -430,8 +463,10 @@ position discontinuities, player-originated play changes, run end and errors.
 
 - `ExoBackend` lazily creates one Main-confined ExoPlayer with audio focus/noisy handling.
   Upcoming timeline edits retain the current item. Song ids use uid, breaks
-  `dj-filler:<id>`. Playback/prefetch share cache keys made of source, connection, host and
-  track id, so another server or account never plays the kept bytes; next-track
+  `dj-filler:<id>`. Playback/prefetch share cache keys made of source, connection (or the address's
+  own sign-in), host and track id, so another server or account never plays the kept bytes; an
+  attempt whose connection changed while it was opened fails and is repeated with a new key, and the
+  next item is replaced when its address changed. Next-track
   prefetch is bounded. `AudioCache` uses `cacheDir/audio_cache`, LRU 500 MiB and
   StandaloneDatabaseProvider; Jellyfin headers are request-origin-matched.
 - `SpotifyBackend` serializes commands/polls with a mutex on
@@ -443,14 +478,23 @@ position discontinuities, player-originated play changes, run end and errors.
   >750 ms or state/track change. Relinked ids, settle windows and repeated unknown-id
   observations protect run-end detection.
 - Spotify upcoming edits shorten a stop point or debounce a URI-run reload (300 ms).
-  The end timer never ends a run itself. It runs to the calculated end (300 ms earlier when another
-  song follows in the loaded list) and asks the device. The run ends once the device has stopped
-  within 250 ms of the end, was reset from it, has moved past the last song, or accepted a pause
-  there. A device paused with more left is paused. Without a report the run ends only after a pause
-  attempt 1 s after the calculated end, and is otherwise checked again.
+  The end timer never ends a run itself. It runs to the calculated end and asks the device; 300 ms
+  earlier only when a known song that must not play follows in the loaded list. The run ends once the
+  device has stopped within 250 ms of the end, was reset from it, has moved past the last song, or
+  accepted a pause there; a song that still plays is never ended for having little left. A device
+  paused with more left is paused, also in the middle of a run. Without a report a run that was
+  shortened is paused at its calculated end, any other 1 s later. A due pause that fails, or a
+  status check that fails, is repeated after 1 s, doubling to 30 s, until it works or a user command
+  replaces it.
+- Seeks and repeat one are kept as requested and sent only after a status check has shown the song
+  they are for; when the same song comes twice in a row, only if it is known which copy plays. Else
+  they wait for the next report.
   A song past the stop point counts as picked on the device only if it starts earlier than the
   songs in between, each shortened by at most Spotify's longest crossfade (12 s), explain; equal ids
-  in a row advance copy by copy the same way. With crossfade, a song that an edit has replaced can
+  in a row advance copy by copy the same way. A jump back within one of several equal songs is shown as
+  the next copy, since Spotify does not tell them apart, but nothing is paused or moved because of
+  it until a later report settles it. A pair that Spotify has begun is finished before a song added
+  in front of it. With crossfade, a song that an edit has replaced can
   be heard until the next poll. Foreground-only
   Spotify-app launch fallback and pre-resolution before Spotify boundaries live in
   `SpotifyDeviceResolver`/`BackendPreparer`. Normalized source volume is applied to each
@@ -510,7 +554,7 @@ queue (new uids) under a playing song, so neither events nor uids identify a pla
 Rows are saved when they count, completed when the song ends, uploaded to `POST /v1/plays`
 and deleted once accepted. Only the server's own `bad_request` answer discards a play; other
 failures back off and keep it. Artwork URLs are sent for Spotify only, since Plex and
-Jellyfin ones can carry tokens. `YourYearViewModel` loads `GET /v1/plays/review`, whose
+Jellyfin ones can carry tokens; rows saved by older versions are cleaned at upload. `YourYearViewModel` loads `GET /v1/plays/review`, whose
 full-screen route hides the shell's bars.
 
 ## 8. AI DJ (`:dj`)
@@ -664,7 +708,7 @@ DjController lazily through DefaultAppStartup after the visibility/playback gate
   repeat (`track` for ONE, else `off`).
 - `updateUpcoming` semantics: if only the run end moved earlier (break inserted / next item is
   EXO), set `stopAfterUid` and pause at the end of that item (end-of-item timer at
-  `remaining − 300 ms`, which only asks the device) then emit `RunEnded` once it is confirmed (§6.2); if the next item within the loaded
+  `remaining − 300 ms` if a known later song must not play, which only asks the device) then emit `RunEnded` once it is confirmed (§6.2); if the next item within the loaded
   prefix changed (playNext, shuffle), reload with `{uris, offset: current, position_ms}` debounced
   300 ms; edits beyond the loaded window need nothing. The end-of-item pause is only for a
   boundary with a later song in the loaded list; the list's last song ends by itself, and

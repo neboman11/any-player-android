@@ -44,7 +44,16 @@ internal class FakeEngine : PlaybackEngine {
         queue.value = QueueOps.replace(queue.value, tracks, startIndex, Random(1), links = links, startAtBlockHead = origin == ChangeOrigin.USER)
         changed("queue:$autoPlay", origin, true)
     }
-    override fun moveToCopy(uid: Long, origin: ChangeOrigin) { queue.value = QueueOps.jumpToUid(queue.value, uid); changed("copy:$uid", origin) }
+    var refusesCopies = false
+    override suspend fun moveToCopy(uid: Long, origin: ChangeOrigin): Boolean {
+        if (refusesCopies) return false
+        queue.value = QueueOps.jumpToUid(queue.value, uid); changed("copy:$uid", origin)
+        return true
+    }
+    override fun updateTracks(tracks: List<Track>, origin: ChangeOrigin) {
+        queue.value = QueueOps.updateTracks(queue.value, tracks) ?: return
+        changed("details", origin, true)
+    }
     override fun play(origin: ChangeOrigin) { player.value = player.value.copy(status = PlaybackStateType.PLAYING); changed("play", origin) }
     override fun pause(origin: ChangeOrigin) { player.value = player.value.copy(status = PlaybackStateType.PAUSED); changed("pause", origin) }
     override fun seekTo(ms: Long, origin: ChangeOrigin) { player.value = player.value.copy(anchorPositionMs = ms); changed("seek:$ms", origin) }
@@ -77,6 +86,11 @@ internal class FakeSyncBase : SyncBaseStore {
     private val localValues = mutableMapOf<Pair<SyncBase, String>, String>()
     val restoredTargets = MutableStateFlow(emptySet<String>())
     var onMarkPairsRestored: suspend () -> Unit = {}
+    /** Throwing here stands for an app that dies before an agreement is written. */
+    var onSet: suspend (SyncBase) -> Unit = {}
+    val restores = mutableMapOf<String, PairRestore>()
+    override suspend fun restoring(target: String) = restores[target]
+    override suspend fun setRestoring(target: String, restore: PairRestore) { restores[target] = restore }
     override suspend fun get(domain: SyncBase, target: String) = values.value[domain to target]?.let {
         SyncSignatures(it, localValues[domain to target] ?: it, target in paired)
     }
@@ -87,7 +101,9 @@ internal class FakeSyncBase : SyncBaseStore {
     override suspend fun setAnswer(target: String, answer: PlaylistAnswer?) { if (answer == null) answers -= target else answers[target] = answer }
     override suspend fun sentPlaylists(target: String) = sent[target]
     override suspend fun setSentPlaylists(target: String, signature: String?) { if (signature == null) sent -= target else sent[target] = signature }
-    override suspend fun set(domain: SyncBase, target: String, signature: String, localSignature: String, pairs: Boolean) {
+    override suspend fun set(domain: SyncBase, target: String, signature: String, localSignature: String, pairs: Boolean, version: Long?) {
+        onSet(domain)
+        if (version != null) versions[target] = maxOf(version, versions[target] ?: -1)
         if (domain == SyncBase.PLAYLISTS) { if (pairs) paired += target else paired -= target }
         localValues[domain to target] = localSignature
         values.value += (domain to target) to signature
@@ -104,6 +120,7 @@ internal class FakeSyncBase : SyncBaseStore {
     override suspend fun markPairsRestored(target: String) {
         onMarkPairsRestored()
         restoredTargets.value += target
+        restores -= target
     }
 }
 

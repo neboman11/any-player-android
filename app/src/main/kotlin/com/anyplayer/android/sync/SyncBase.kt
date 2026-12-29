@@ -36,7 +36,8 @@ data class SyncSignatures(val remote: String, val local: String, val pairs: Bool
 interface SyncBaseStore {
     /** [target] includes the normalized server URL and a one-way hash of its normalized credential. */
     suspend fun get(domain: SyncBase, target: String): SyncSignatures?
-    suspend fun set(domain: SyncBase, target: String, signature: String, localSignature: String = signature, pairs: Boolean = false)
+    /** With [version], the document version that has this agreement, both are stored together; it never lowers the known one. */
+    suspend fun set(domain: SyncBase, target: String, signature: String, localSignature: String = signature, pairs: Boolean = false, version: Long? = null)
     suspend fun version(target: String): Long?
     suspend fun recordVersion(target: String, version: Long)
     suspend fun clear(target: String)
@@ -44,6 +45,12 @@ interface SyncBaseStore {
     /** Whether [restorePairs] has finished for this account. Survives [clear]. */
     suspend fun pairsRestored(target: String): Boolean
     suspend fun markPairsRestored(target: String)
+    /**
+     * Written right before restored pairs are saved, to recognise them if the app dies right after. It means nothing
+     * while the playlists are not as [PairRestore.after]. Gone with [markPairsRestored].
+     */
+    suspend fun restoring(target: String): PairRestore?
+    suspend fun setRestoring(target: String, restore: PairRestore)
     /** The user's answer to the last question about playlists, kept until it is carried out or no longer fits. */
     suspend fun answer(target: String): PlaylistAnswer?
     suspend fun setAnswer(target: String, answer: PlaylistAnswer?)
@@ -61,8 +68,10 @@ class SharedPreferencesSyncBaseStore @Inject constructor(@ApplicationContext pri
         val local = prefs.getString(domain.keyPrefix + KEY_LOCAL_SIGNATURE, null) ?: remote
         SyncSignatures(remote, local, prefs.getBoolean(domain.keyPrefix + KEY_PAIRS, false))
     }
-    override suspend fun set(domain: SyncBase, target: String, signature: String, localSignature: String, pairs: Boolean) = withContext(Dispatchers.IO) {
-        prefs.edit().putString(domain.keyPrefix + KEY_TARGET, target)
+    override suspend fun set(domain: SyncBase, target: String, signature: String, localSignature: String, pairs: Boolean, version: Long?) = withContext(Dispatchers.IO) {
+        val editor = prefs.edit()
+        if (version != null) editor.putLong("version_$target", maxOf(version, prefs.getLong("version_$target", -1)))
+        editor.putString(domain.keyPrefix + KEY_TARGET, target)
             .putString(domain.keyPrefix + KEY_SIGNATURE, signature)
             .putString(domain.keyPrefix + KEY_LOCAL_SIGNATURE, localSignature)
             .putBoolean(domain.keyPrefix + KEY_PAIRS, pairs).apply()
@@ -91,7 +100,14 @@ class SharedPreferencesSyncBaseStore @Inject constructor(@ApplicationContext pri
         prefs.getBoolean("pairs_restored_$target", false)
     }
     override suspend fun markPairsRestored(target: String) = withContext(Dispatchers.IO) {
-        prefs.edit { putBoolean("pairs_restored_$target", true) }
+        prefs.edit { putBoolean("pairs_restored_$target", true).remove("restoring_$target") }
+    }
+    override suspend fun restoring(target: String): PairRestore? = withContext(Dispatchers.IO) {
+        prefs.getString("restoring_$target", null)?.split(' ')?.takeIf { it.size == 3 }?.let { (before, old, after) -> PairRestore(before, old, after) }
+    }
+    override suspend fun setRestoring(target: String, restore: PairRestore) = withContext(Dispatchers.IO) {
+        // On disk before the playlists are.
+        prefs.edit(commit = true) { putString("restoring_$target", restore.run { "$before $oldBefore $after" }) }
     }
     override suspend fun answer(target: String): PlaylistAnswer? = withContext(Dispatchers.IO) {
         val (choice, local, remote) = prefs.getString("answer_$target", null)?.split(' ')?.takeIf { it.size == 3 } ?: return@withContext null
