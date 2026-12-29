@@ -1870,4 +1870,206 @@ class DefaultPlaybackEngineTest {
             assertEquals(listOf("a", "b"), f.upcoming)
         }
     }
+
+    // ------------------------------------------------- a Spotify song that is in the queue more than once
+
+    private fun Fixture.uid() = engine.player.value.currentUid
+    private fun Fixture.finished() = engine.player.value.let { !it.playRequested && it.status == PlaybackStateType.PAUSED && it.error == null }
+
+    @Test fun aSongThatComesAgainLaterIsShownAndCanSeek() = runTest {
+        for (links in listOf(emptySet(), setOf(1))) for (crossfade in listOf(0L, 3_000L)) for (length in listOf(10_000L, 200_000L)) {
+            val (f, api) = realSpotify()
+            val name = "$links, crossfade $crossfade, $length"
+            api.defaultDurationMs = length; api.crossfadeMs = crossfade
+            f.engine.setQueue(spotifySongs("a", "b", "a", "c").map { it.copy(durationMs = length) }, links = links); runCurrent()
+            val step = length - crossfade
+            advance(step + 3_000)
+            assertEquals(name, 2L, f.uid())
+            advance(step)
+            assertEquals(name, 3L, f.uid())
+            f.engine.seekTo(1_000); runCurrent()
+            assertEquals(name, 1, api.calls.count { it == "seek:1000" })
+            advance(2_000)
+            f.engine.seekTo(2_000); runCurrent()
+            assertEquals(name, 1, api.calls.count { it == "seek:2000" })
+            assertEquals(name, 3L, f.uid())
+            advance(step)
+            assertEquals(name, 4L, f.uid())
+            assertEquals(name, spotifyId("c"), api.currentTrack())
+            assertEquals(name, 1, api.startCalls().size)
+            assertFalse(name, f.events.any { it is EngineEvent.Notice })
+            f.engine.pause(); runCurrent()
+        }
+    }
+
+    @Test fun repeatOneLoopsTheSecondCopyOfASongThatComesAgain() = runTest {
+        val (f, api) = realSpotify()
+        f.engine.setQueue(spotifySongs("a", "b", "a", "c")); runCurrent()
+        advance(23_000)
+        f.engine.setRepeat(RepeatMode.ONE); runCurrent()
+        assertEquals(RepeatMode.ONE, api.repeat)
+        advance(25_000)
+        assertEquals(3L, f.uid())
+        f.engine.setRepeat(RepeatMode.OFF); runCurrent()
+        advance(10_000)
+        assertEquals(4L, f.uid())
+        assertEquals(1, api.startCalls().size)
+    }
+
+    @Test fun anotherPlayerFollowsASongThatComesAgain() = runTest {
+        for (source in listOf(SourceType.PLEX, SourceType.JELLYFIN)) for (links in listOf(emptySet(), setOf(1), setOf(2))) {
+            val (f, api) = realSpotify()
+            f.engine.setQueue(spotifySongs("a", "b", "a") + song("next", source), links = links); runCurrent()
+            advance(29_900)
+            assertEquals("$source $links", 3L, f.uid())
+            assertEquals(0, f.exo.loads)
+            advance(1_500)
+            assertEquals("$source $links", 4L, f.uid())
+            assertEquals(1, f.exo.loads)
+            assertTrue(f.engine.player.value.playRequested)
+            assertFalse(api.playbackState()!!.isPlaying)
+            assertEquals(1, api.startCalls().size)
+        }
+    }
+
+    @Test fun repeatAllStartsAQueueWithARepeatedSongAgainAndAgain() = runTest {
+        for (links in listOf(emptySet(), setOf(1))) {
+            val (f, api) = realSpotify()
+            f.engine.setRepeat(RepeatMode.ALL)
+            f.engine.setQueue(spotifySongs("a", "b", "a"), links = links); runCurrent()
+            val uids = mutableListOf<Long>()
+            repeat(125) { advance(1_000); f.uid()?.let { if (uids.lastOrNull() != it) uids += it } }
+            assertEquals("$links", listOf(1L, 2L, 3L, 1L, 2L, 3L, 1L, 2L, 3L, 1L, 2L, 3L, 1L), uids)
+            assertEquals(5, api.startCalls().size)
+            assertTrue(f.engine.player.value.playRequested)
+        }
+    }
+
+    /** Whatever the device does after the list, the queue is over once. */
+    @Test fun aQueueWhoseFirstSongIsAlsoItsLastFinishes() = runTest {
+        for (names in listOf(listOf("a", "b", "a"), listOf("a", "b", "c", "a"), listOf("a", "a", "b", "a"))) for (end in listOf("stops", "autoplay", "nothing")) {
+            val (f, api) = realSpotify()
+            f.engine.setQueue(spotifySongs(*names.toTypedArray())); runCurrent()
+            if (end == "autoplay") api.autoplay = spotifyId("foreign")
+            advance(names.size * 10_000L - 500)
+            val name = "$names $end"
+            assertEquals(name, names.size.toLong(), f.uid())
+            if (end == "nothing") api.available = false
+            advance(2_000)
+            assertTrue(name, f.finished())
+            api.available = true
+            assertFalse(name, api.playbackState()!!.isPlaying)
+            advance(40_000)
+            assertTrue(name, f.finished())
+            assertEquals(name, 1, api.startCalls().size)
+            assertFalse(name, api.playbackState()!!.isPlaying)
+        }
+    }
+
+    @Test fun aBreakAfterASongThatComesAgainStartsAtItsEnd() = runTest {
+        val (f, api) = realSpotify()
+        f.engine.setQueue(spotifySongs("a", "b", "a", "c")); runCurrent()
+        advance(22_000)
+        f.engine.setPendingBreak(PendingBreak(4, "dj", "file:///dj.wav")); runCurrent()
+        advance(7_600)
+        assertNull(f.engine.player.value.activeBreak)
+        advance(400)
+        assertEquals("dj", f.engine.player.value.activeBreak?.breakId)
+        assertEquals("nothing of the next song", spotifyId("a"), api.currentTrack())
+        assertFalse(api.playbackState()!!.isPlaying)
+        assertEquals(1, f.exo.loads)
+    }
+
+    /** Which copy plays stays unknown, but a device that stopped after the list has played them all. */
+    @Test fun playbackGoesOnAfterEqualSongsAtTheEndOfTheList() = runTest {
+        for (names in listOf(listOf("s", "s"), listOf("s", "s", "s"), listOf("b", "s", "s"), listOf("s", "b", "s", "s"))) for (links in listOf(emptySet(), setOf(0))) {
+            val name = "$names $links"
+            val songs = spotifySongs(*names.toTypedArray())
+            val (f, api) = realSpotify()
+            f.engine.setQueue(songs + song("next", SourceType.PLEX), links = links); runCurrent()
+            advance(names.size * 10_000L - 200)
+            assertEquals(name, 0, f.exo.loads)
+            assertEquals("the first copy stays shown", names.size - names.takeLastWhile { it == "s" }.size + 1L, f.uid())
+            advance(2_500)
+            assertEquals(name, songs.size + 1L, f.uid())
+            assertEquals(name, 1, f.exo.loads)
+            assertTrue(name, f.engine.player.value.playRequested)
+            assertEquals(name, 1, api.startCalls().size)
+
+            val (g, device) = realSpotify()
+            g.engine.setRepeat(RepeatMode.ALL)
+            g.engine.setQueue(songs, links = links); runCurrent()
+            repeat(3) { round ->
+                advance(names.size * 10_000L + 1_500)
+                assertEquals("$name round $round", round + 2, device.startCalls().size)
+                assertEquals("$name round $round", 1L, g.uid())
+                assertTrue(name, g.engine.player.value.playRequested)
+                advance(500)
+            }
+        }
+    }
+
+    /** The end of one copy is not the end of them all, and a pause is no end. */
+    @Test fun aPauseInTheSecondOfTwoEqualSongsStaysAPause() = runTest {
+        for (at in listOf(9_500L, 10_300L, 11_500L, 13_000L, 19_500L)) {
+            val (f, api) = realSpotify()
+            f.engine.setQueue(spotifySongs("s", "s") + song("next", SourceType.PLEX)); runCurrent()
+            advance(at)
+            api.externalPause()
+            advance(30_000)
+            assertEquals("paused at $at", 0, f.exo.loads)
+            assertEquals("paused at $at", 1L, f.uid())
+            assertFalse("paused at $at", f.engine.player.value.playRequested)
+            api.resume()
+            advance(20_000 - at + 6_000)
+            assertEquals("resumed at $at", 3L, f.uid())
+            assertEquals("resumed at $at", 1, f.exo.loads)
+            assertEquals(1, api.startCalls().size)
+        }
+    }
+
+    @Test fun aPairWhoseSecondSongWasPlayedBeforeStaysTogether() = runTest {
+        for (at in listOf(3_000L, 13_000L, 19_900L, 23_000L)) {
+            val (f, api) = realSpotify()
+            f.engine.setQueue(spotifySongs("a", "b", "a", "c"), links = setOf(1)); runCurrent()
+            advance(at)
+            f.engine.playNext(spotifySongs("x").single()); runCurrent()
+            val heard = mutableListOf<String?>()
+            repeat(60) { advance(1_000); if (api.playbackState()!!.isPlaying && heard.lastOrNull() != api.currentTrack()) heard += api.currentTrack() }
+            val order = when { at < 10_000 -> listOf("a", "x", "b", "a", "c"); at < 19_000 -> listOf("b", "a", "x", "c"); else -> listOf("a", "x", "c") }
+            assertEquals("added at $at", order.map(::spotifyId), heard)
+            assertTrue(f.finished())
+        }
+    }
+
+    @Test fun equalSongsAtTheEndFinishWhateverTheDeviceDoesNext() = runTest {
+        for (end in listOf("autoplay", "nothing")) for (next in listOf(true, false)) {
+            val (f, api) = realSpotify()
+            val name = "$end, next $next"
+            f.engine.setQueue(spotifySongs("s", "s") + if (next) listOf(song("next", SourceType.PLEX)) else emptyList()); runCurrent()
+            if (end == "autoplay") api.autoplay = spotifyId("foreign")
+            advance(19_500)
+            if (end == "nothing") api.available = false
+            advance(2_000)
+            assertEquals(name, if (next) 3L else 1L, f.uid())
+            assertEquals(name, next, f.engine.player.value.playRequested)
+            advance(30_000)
+            assertEquals(name, 1, api.startCalls().size)
+            api.available = true
+            assertFalse(name, api.playbackState()!!.isPlaying)
+        }
+    }
+
+    @Test fun repeatOneChosenInTheLastOfEqualSongsRepeatsTheSong() = runTest {
+        val (f, api) = realSpotify()
+        f.engine.setQueue(spotifySongs("s", "s") + song("next", SourceType.PLEX)); runCurrent()
+        advance(13_000)
+        f.engine.setRepeat(RepeatMode.ONE); runCurrent()
+        assertEquals("not sent to a guessed copy", RepeatMode.OFF, api.repeat)
+        advance(25_000)
+        assertEquals(1L, f.uid())
+        assertEquals(RepeatMode.ONE, api.repeat)
+        assertTrue(api.playbackState()!!.isPlaying)
+        assertEquals(0, f.exo.loads)
+    }
 }

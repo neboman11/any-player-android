@@ -79,6 +79,10 @@ class SpotifyBackend internal constructor(
     /** The last proven occurrence. A rewind can be the next copy, but it cannot move the highlight. */
     private var provenIndex = -1
     private val copyProven get() = provenIndex == currentIndex
+    /** Unless [copyProven]: the furthest equal copy the device can have come to since the last proven one. */
+    private var furthestIndex = -1
+    /** Which copy plays is unknown, but it can be the last song of the list, and nothing but copies of it was left. */
+    private val onLastCopy get() = !copyProven && furthestIndex == stopIndex && stopIndex == items.lastIndex
     /** While an edited boundary is uncertain and Spotify is unreachable, the end timer owns status retries. */
     private var boundaryStatusWaitMs = 0L
     private var passedBoundaryUid: Long? = null
@@ -725,6 +729,12 @@ class SpotifyBackend internal constructor(
         val inSettle = now < settleUntilMs
         var index = if (inSettle) indexOf(snapshot, settleIndex) else locate(snapshot)
         if (!inSettle && ambiguousOccurrence(snapshot, index)) {
+            if (onLastCopy && !snapshot.isPlaying && !looping && stoppedAtEnd(snapshot, durationFor(snapshot, currentIndex))) return endRun()
+            if (copyProven) furthestIndex = currentIndex
+            if (!matches(snapshot, items[currentIndex])) furthestIndex = maxOf(furthestIndex, index ?: 0)
+            else if (rewound(snapshot) && furthestIndex < items.lastIndex && matches(snapshot, items[furthestIndex + 1]) &&
+                reachedByItself(currentIndex + 1, snapshot.progressMs)
+            ) furthestIndex++
             provenIndex = -1
             // Keep the position, but not a new occurrence, when both copies have the same song.
             if (!matches(snapshot, items[currentIndex])) return
@@ -776,7 +786,7 @@ class SpotifyBackend internal constructor(
         if (index < currentIndex && !inSettle) {
             // Natural playback never goes backwards: after the last uri Spotify resets to the
             // first one, paused.
-            if (!snapshot.isPlaying && playingSeen && currentIndex >= stopIndex) endRun()
+            if (!snapshot.isPlaying && playingSeen && (currentIndex >= stopIndex || onLastCopy)) endRun()
             return
         }
         if (passedStop) {
@@ -811,15 +821,15 @@ class SpotifyBackend internal constructor(
         if (snapshot.shuffle) forceShuffleOffQuietly()
 
         val inTrackGap = !snapshot.isPlaying && intendedPlaying && index < stopIndex && duration > 0 && snapshot.progressMs >= duration - TRACK_GAP_MS
-        if (!snapshot.isPlaying && playingSeen && !looping && copyProven) {
-            if (index >= stopIndex) {
+        if (!snapshot.isPlaying && playingSeen && !looping) {
+            if (copyProven && index >= stopIndex) {
                 if (stoppedAtEnd(snapshot, duration)) {
                     endRun()
                     return
                 }
             } else if (inTrackGap) {
                 // It can be the change of songs, so one report does not count yet. Then it is a pause, unless all was heard.
-                if (++stoppedAtEndPolls >= STOPPED_AT_END_POLLS && duration - snapshot.progressMs <= STOPPED_AT_END_MS) {
+                if (++stoppedAtEndPolls >= STOPPED_AT_END_POLLS && copyProven && duration - snapshot.progressMs <= STOPPED_AT_END_MS) {
                     continueAt(index + 1)
                     return
                 }
@@ -886,7 +896,7 @@ class SpotifyBackend internal constructor(
      * No song is known to follow the current one on the device. After a list this app sent Spotify stops by itself or goes on
      * with Autoplay; after one it was already playing anything can follow. That is paused when it is heard, not before.
      */
-    private fun endsByItself(): Boolean = !looping && currentIndex == stopIndex && stopIndex == items.lastIndex
+    private fun endsByItself(): Boolean = !looping && (currentIndex == stopIndex || onLastCopy) && stopIndex == items.lastIndex
 
     /** How long before its end the stop item is paused, to keep out a following song that must not play. Never for another reason. */
     private fun endLead(): Long = if (endsByItself() || !copyProven) 0L else END_LEAD_MS
@@ -901,7 +911,8 @@ class SpotifyBackend internal constructor(
 
     /** Whether the stop item should be over, or within [toleranceMs]. That is only a calculation, never a reason to end the run. */
     private fun pastEnd(toleranceMs: Long = 0L): Boolean = intendedPlaying && playingSeen && !looping &&
-        currentIndex == stopIndex && anchor.durationMs > 0 && remainingToEnd() <= toleranceMs
+        (currentIndex == stopIndex || onLastCopy && items[currentIndex].trackId == items[stopIndex].trackId) &&
+        anchor.durationMs > 0 && remainingToEnd() <= toleranceMs
 
     /**
      * Watches the end of the stop item. The timer decides nothing: it asks the device, and [onPoll] ends the run
@@ -986,7 +997,8 @@ class SpotifyBackend internal constructor(
     private fun endRun() {
         if (!playingSeen || ended) return
         ended = true
-        val throughUid = passedBoundaryUid
+        // With Repeat One the song starts again, whichever copy it was.
+        val throughUid = passedBoundaryUid ?: if (onLastCopy && !repeatOne) items[stopIndex].uid else null
         endHandOver()
         cancelEndTimer()
         cancelReload()
@@ -1249,13 +1261,18 @@ class SpotifyBackend internal constructor(
     /** Spotify cannot distinguish a rewind from entering another occurrence of the same track. */
     private fun ambiguousOccurrence(snapshot: SpotifyPlaybackSnapshot, index: Int?): Boolean {
         if (index == null) return false
-        if (!matches(snapshot, items[currentIndex])) return items.indices.any { it != index && matches(snapshot, items[it]) }
+        // Copies the device cannot have come to yet leave no doubt.
+        if (!matches(snapshot, items[currentIndex])) return snapshot.isPlaying && (currentIndex + 1..items.lastIndex).any {
+            it != index && matches(snapshot, items[it]) && reachedByItself(it, snapshot.progressMs)
+        }
         if (!copyProven || index != currentIndex) return true
-        val rewound = playingSeen && snapshot.repeat != RepeatMode.ONE &&
-            positionMs() - snapshot.progressMs > minOf(END_TOLERANCE_WINDOW_MS, anchor.durationMs / 2)
-        return rewound && (currentIndex > 0 && matches(snapshot, items[currentIndex - 1]) ||
+        return rewound(snapshot) && (currentIndex > 0 && matches(snapshot, items[currentIndex - 1]) ||
             currentIndex < items.lastIndex && matches(snapshot, items[currentIndex + 1]) && reachedByItself(currentIndex + 1, snapshot.progressMs))
     }
+
+    /** Whether the song in [snapshot], which equals the current one, has begun again. */
+    private fun rewound(snapshot: SpotifyPlaybackSnapshot): Boolean = playingSeen && snapshot.repeat != RepeatMode.ONE &&
+        positionMs() - snapshot.progressMs > minOf(END_TOLERANCE_WINDOW_MS, anchor.durationMs / 2)
 
     /** A candidate position for a report, not evidence that playback advanced to another copy. */
     private fun locate(snapshot: SpotifyPlaybackSnapshot): Int? {
@@ -1281,7 +1298,8 @@ class SpotifyBackend internal constructor(
         var tolerance = POLL_NEAR_END_MS
         for (i in currentIndex until index) {
             val duration = if (i == currentIndex) anchor.durationMs else items[i].durationMs
-            tolerance += minOf(MAX_CROSSFADE_MS, duration / 2)
+            // Crossfade cannot save more of the current song than was left of it. After a pause nobody knows how long it plays again.
+            tolerance += minOf(MAX_CROSSFADE_MS, duration / 2, if (i == currentIndex && anchor.playing) duration - anchor.positionMs else duration)
         }
         return lead(index, progressMs) <= tolerance
     }
