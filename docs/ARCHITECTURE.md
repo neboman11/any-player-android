@@ -13,7 +13,7 @@ its accepted decisions are incorporated below. Code is authoritative for exact s
 - State/config import/export, sync snapshot/push/WebSocket, sync-server AI DJ,
   MediaSession, Android Auto browsing and notification controls remain supported.
 - Existing installs upgrade in place: application id `com.anyplayer.android`, versionCode
-  2, Room `any_player.db` v3 with migrations from v1/v2, encrypted preference files/keys,
+  2, Room `any_player.db` v5 with migrations from earlier versions, encrypted preference files/keys,
   DJ files and `anyplayer://spotify-callback` are preserved.
 - Disk/crypto/network stay off Main. Playback state is event-driven; position widgets
   extrapolate anchors. Spotify alone polls its remote device while holding a run.
@@ -85,7 +85,14 @@ nulls and leaves defaults unencoded; transfer integrity depends on that encoding
 
 ### 4.1 Queue model
 
-`QueueEntry(uid: Long, track: Track)` gives each occurrence a unique identity.
+`QueueEntry(uid: Long, track: Track, linkedToNext: Boolean)` gives each occurrence a
+unique identity. A maximal run linked to the next entry is a block: its entries stay
+adjacent and in order in both insertion and play order. Playlist links use source and
+track id, match duplicate occurrences in order, and arrange blocks without changing
+the saved playlist order. Starts and jumps select the block's first song; shuffle moves
+blocks, skip advances to the next block, and repeat one repeats the block. Previous
+from a later song returns to the block start. Play-next additions stack after the
+current block. DJ breaks fall at block boundaries; run windows do not split a block.
 `QueueState` contains insertion-order `entries`, play-order `order` (entry indices),
 play-order `cursor` (-1 when nothing is current), shuffle/repeat flags, `playNextOffset`,
 `contentVersion` and `nextUid`. Accessors include `current`, `entryAt`, `upcoming`,
@@ -101,8 +108,8 @@ play-order `cursor` (-1 when nothing is current), shuffle/repeat flags, `playNex
   Only entries/order changes bump `contentVersion`; cursor and repeat changes do not.
 - `setShuffle` preserves current identity (and history when enabling), while disabling
   restores insertion order. There is no `jumpToEntry` or queue `remove` API.
-- Repeat ALL wraps manual/automatic next; ONE is delegated to backends. Engine previous
-  seeks to 0 above 3000 ms, otherwise moves back; at the start it seeks to 0.
+- Repeat ALL wraps manual/automatic next; ONE repeats a whole block. Engine previous
+  seeks to 0 above 3000 ms at the block start, otherwise moves back; at the start it seeks to 0.
 
 ### 4.2 Run planning
 
@@ -130,7 +137,9 @@ The engine additionally enforces advance-only delivery (§8.2).
 
 ### 5.1 Room `any_player.db`
 
-`AppDatabase` is version 4 with exported schemas in `core/data/schemas`.
+`AppDatabase` is version 5 with exported schemas in `core/data/schemas`.
+`MIGRATION_4_5` adds `playlist_song_links`, keyed by playlist and song keys, and
+`queue_entries.linkedToNext`, which persists queue blocks.
 `MIGRATION_1_2` retains the legacy distinct-playlist changes. `MIGRATION_2_3` only adds:
 - `queue_entries(uid INTEGER PK, seq INTEGER, trackJson TEXT)`.
 - `queue_meta(id=0 PK, orderUids TEXT, cursorUid INTEGER, contentVersion INTEGER)`;
@@ -271,6 +280,14 @@ commit together. Observing UI data never initiates a provider fetch.
   snapshot playback; playlist events use the three-way merge above.
 - Imported normalization is persisted and applied; provider URL changes revalidate/refresh
   only the affected provider. Config summaries/errors reach Settings without rerunning startup.
+
+Playlist sync and exports carry optional `pairs` alongside tracks, omitted when empty.
+Queue payloads carry `queue_links` whenever they carry `queue`, including an empty list;
+each link includes its index and both song keys, so mismatches are ignored. A missing
+list from an older sender can preserve links when the queue matches. Once per sync
+account (server and account), before playlist upload, the app restores missing local
+playlist pairs from the server snapshot before the normal merge. It commits the
+playlist transaction before writing the restore mark; unsynced edits remain for merge.
 
 ### 5.6 State transfer and config import
 

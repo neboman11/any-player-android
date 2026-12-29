@@ -15,6 +15,24 @@ With a sync server set, the songs you play on any device are saved there and sho
 habits. History can be paused or cleared in the same place. Plays made in other apps, such
 as Spotify's own, are not included.
 
+## Paired songs
+
+In one of your own or combined playlists, open a song's menu and choose **Play right
+after this…**, then pick the song that should follow it. You can link more songs into
+a chain. Choose **Unpair** on a linked song to remove its links. Provider playlists
+cannot be paired directly; add their songs to a combined playlist instead. Pairing
+changes that playlist, not other playlists containing the same songs, and takes effect
+the next time you play it.
+
+A pair or chain plays as a block in order. Starting at either song starts the block
+from the beginning; shuffle moves whole blocks, skip moves to the next block, and
+previous returns to the beginning of the current block from a later song. Repeat one
+repeats the whole block. Add to Queue inserts after the current block, and AI DJ breaks
+do not interrupt it. Spotify and Jellyfin/Plex use different players, so a mixed pair
+may have a short gap.
+
+Desktop plays, shows and syncs pairs, but create and remove them on Android.
+
 ## Module layout
 
 | Module | Responsibility |
@@ -100,7 +118,7 @@ Spotify-only playback also keeps the media playback foreground service alive.
 
 V2 upgrades in place (`com.anyplayer.android`, versionCode 2), preserving playlists,
 provider credentials, sync settings, DJ files and export formats. Room migrates
-`any_player.db` from v1/v2 to v3 without destructive fallback; the encrypted legacy
+`any_player.db` to v5 without destructive fallback; the encrypted legacy
 queue is migrated once into Room plus plain non-secret playback settings. Restored
 playback is paused and does not take over a Spotify device until Play.
 
