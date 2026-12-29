@@ -44,6 +44,7 @@ class ProviderIntegrationTest {
     @get:Rule(order = 2) val compose = createEmptyComposeRule()
 
     @Inject lateinit var auth: Provider<AuthRepository>
+    @Inject lateinit var database: com.anyplayer.android.data.db.AppDatabase
     @Inject lateinit var connections: Provider<ConnectionStore>
     @Inject lateinit var catalog: Provider<CatalogRepository>
     @Inject lateinit var engine: Provider<PlaybackEngine>
@@ -165,6 +166,33 @@ class ProviderIntegrationTest {
     }
 
     @Test fun disconnectJellyfinBlocksCurrentPlaybackButNextStillWorks() = runBlocking { disconnectGate(SourceType.JELLYFIN) }
+
+    @Test fun songsKnownOnlyByIdStreamFromTheirServer() = runBlocking {
+        auth.get().connectPlex(plex.url, plex.token, 300)
+        auth.get().connectJellyfin(jellyfin.url, jellyfin.token, 300)
+        app = ActivityScenario.launch(MainActivity::class.java) // Android lets only visible apps start audio.
+        fun known(id: String, source: SourceType) = Track(id, "Song $id", "Artist", durationMs = 60_000, source = source)
+        val songs = listOf(known("px-gone", SourceType.PLEX), known("px-1", SourceType.PLEX), known("jf-gone", SourceType.JELLYFIN), known("jf-1", SourceType.JELLYFIN))
+        val player = engine.get()
+        player.awaitRestored()
+        player.setQueue(songs)
+        suspend fun playing(id: String) = awaitUntil(message = "playing $id") {
+            player.queue.value.current?.track?.id == id && player.player.value.status == PlaybackStateType.PLAYING && player.positionMs() > 500
+        }
+        playing("px-1")
+        assertTrue(server.requestsTo("/plex/library/parts/px-1/").all { it.query("X-Plex-Token") == plex.token })
+        player.next()
+        playing("jf-1")
+        assertTrue("the queue stays without addresses", player.queue.value.entries.all { it.track.url == null })
+        withTimeout(30_000) { while (database.queueDao().entries().size != 4) kotlinx.coroutines.delay(100) }
+        assertTrue(database.queueDao().entries().none { plex.token in it.trackJson || "http" in it.trackJson })
+        // Known now, so the songs play again without asking.
+        val asked = server.requestsTo("/plex/library/metadata/").size
+        player.setQueue(listOf(songs[1]))
+        playing("px-1")
+        assertEquals(asked, server.requestsTo("/plex/library/metadata/").size)
+        player.pause()
+    }
 
     @Test fun disconnectPlexBlocksCurrentPlaybackButNextStillWorks() = runBlocking { disconnectGate(SourceType.PLEX) }
 

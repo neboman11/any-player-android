@@ -2,8 +2,12 @@ package com.anyplayer.android.core.model
 
 import kotlin.random.Random
 
-/** One queue slot. [uid] is unique within the queue even when the same track appears twice. */
-data class QueueEntry(val uid: Long, val track: Track, val linkedToNext: Boolean = false)
+/**
+ * One queue slot. [uid] is unique within the queue even when the same track appears twice.
+ * [lookUpStream] marks a track without a stream URL whose server is asked for one when it plays. The mark is
+ * not saved, and the URL found never enters the queue, because queues are synced and exported.
+ */
+data class QueueEntry(val uid: Long, val track: Track, val linkedToNext: Boolean = false, val lookUpStream: Boolean = false)
 
 /**
  * The app-owned queue for every source mix.
@@ -146,6 +150,40 @@ object QueueOps {
         )
     }
 
+    /**
+     * The pair at [orderPos] started although an edit had just put other songs between the current single song
+     * and it. Moves those songs behind the pair, as if the edit came after its start; null when that did not
+     * happen. The result is at [orderPos]'s song. Songs added to play next are recognised by
+     * [QueueState.playNextOffset]; [shuffled] tells that shuffle was switched on while this pair was next.
+     */
+    fun startOvertakingBlock(s: QueueState, orderPos: Int, shuffled: Boolean): QueueState? {
+        if (s.cursor !in s.order.indices || orderPos !in s.order.indices || s.staysInPair(s.cursor)) return null
+        val first = s.cursor + 1
+        val start = s.blockStart(orderPos)
+        val end = s.blockEnd(orderPos)
+        val count = start - first
+        val added = count == s.playNextOffset
+        if (start == end || count <= 0 || !(added || shuffled)) return null
+        var entries = s.entries
+        var order = s.order.subList(0, first) + s.order.subList(start, end + 1) + s.order.subList(first, start) +
+            s.order.subList(end + 1, s.order.size)
+        if (added) {
+            // Songs added to play next also follow the current block in the playlist order.
+            val songs = s.order.subList(first, start)
+            val moved = songs.toHashSet()
+            val sequence = ArrayList<Int>(entries.size)
+            for (index in entries.indices) {
+                if (index !in moved) sequence += index
+                if (index == s.order[end]) sequence += songs
+            }
+            val newIndex = IntArray(entries.size).also { for ((new, old) in sequence.withIndex()) it[old] = new }
+            entries = sequence.map(s.entries::get)
+            order = order.map { newIndex[it] }
+        }
+        return s.copy(entries = entries, order = order, cursor = orderPos - count,
+            playNextOffset = if (added) count else 0, contentVersion = s.contentVersion + 1)
+    }
+
     /** Moves to the next play-order position; repeat ALL wraps when [wrap]. Null at the end. */
     fun advance(s: QueueState, wrap: Boolean = true): QueueState? =
         advanceFrom(s, s.cursor, wrap)
@@ -169,11 +207,11 @@ object QueueOps {
      */
     fun ended(s: QueueState, isPlayable: (Int) -> Boolean = { hasBackend(s, it) }): QueueState? {
         if (s.repeat == RepeatMode.ONE && s.cursor in s.order.indices) {
-            val end = s.blockEnd(s.cursor)
+            // Reads only up to the next playable song, so that playing through a long block stays cheap.
+            var end = s.cursor
+            while (s.entryAt(end).linkedToNext) if (isPlayable(++end)) return advance(s)
             val start = s.blockStart(s.cursor)
-            if (start < end && firstPlayable(s.cursor + 1, end, isPlayable) == null) {
-                firstPlayable(start, end, isPlayable)?.let { return moveTo(s, it) }
-            }
+            if (start < end) firstPlayable(start..end, isPlayable)?.let { return moveTo(s, it) }
         }
         return advance(s)
     }
@@ -185,22 +223,23 @@ object QueueOps {
     fun previous(s: QueueState, positionMs: Long, isPlayable: (Int) -> Boolean = { hasBackend(s, it) }): Int? {
         if (s.cursor !in s.order.indices) return null
         val start = s.blockStart(s.cursor)
-        firstPlayable(start, s.cursor - 1, isPlayable)?.let { return it }
+        firstPlayable(start until s.cursor, isPlayable)?.let { return it }
         if (positionMs > PREVIOUS_RESTART_THRESHOLD_MS) return null
 
         var end = start - 1
         while (end >= 0) {
             val head = s.blockStart(end)
-            firstPlayable(head, end, isPlayable)?.let { return it }
+            firstPlayable(head..end, isPlayable)?.let { return it }
             end = head - 1
         }
         return null
     }
 
-    private fun hasBackend(s: QueueState, pos: Int) = backendFor(s.entryAt(pos).track) != BackendKind.UNPLAYABLE
+    private fun hasBackend(s: QueueState, pos: Int) = backendFor(s.entryAt(pos)) != BackendKind.UNPLAYABLE
 
-    private inline fun firstPlayable(start: Int, end: Int, isPlayable: (Int) -> Boolean): Int? {
-        for (pos in start..end) if (isPlayable(pos)) return pos
+    /** The first of the play-order [positions] whose song can play. */
+    inline fun firstPlayable(positions: IntRange, isPlayable: (Int) -> Boolean): Int? {
+        for (pos in positions) if (isPlayable(pos)) return pos
         return null
     }
 
@@ -258,12 +297,15 @@ object QueueOps {
     /** Moves to an exact play-order position without changing [QueueState.contentVersion]. */
     fun moveTo(s: QueueState, orderPos: Int): QueueState {
         if (orderPos !in s.order.indices) return s
-        val offset = if (s.playNextOffset == 0 || s.cursor !in s.order.indices) 0 else {
-            val head = s.blockStart(s.cursor)
-            val end = s.blockEnd(s.cursor)
-            if (head != end && orderPos in head..end) s.playNextOffset else 0
-        }
+        val offset = if (s.playNextOffset != 0 && s.staysInPair(orderPos)) s.playNextOffset else 0
         return s.copy(cursor = orderPos, playNextOffset = offset)
+    }
+
+    /** Whether [orderPos] and the cursor are in the same block of two or more songs. */
+    private fun QueueState.staysInPair(orderPos: Int): Boolean = when {
+        cursor !in order.indices -> false
+        orderPos == cursor -> entryAt(cursor).linkedToNext || !isBlockStart(cursor)
+        else -> (minOf(cursor, orderPos) until maxOf(cursor, orderPos)).all { entryAt(it).linkedToNext }
     }
 
     private fun unitHeads(s: QueueState, from: Int): MutableList<Int> {

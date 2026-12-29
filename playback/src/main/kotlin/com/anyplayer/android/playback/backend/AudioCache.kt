@@ -1,15 +1,19 @@
 package com.anyplayer.android.playback.backend
 
 import android.content.Context
+import android.net.Uri
 import androidx.media3.datasource.*
 import androidx.media3.datasource.cache.*
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.database.StandaloneDatabaseProvider
 import com.anyplayer.android.core.model.SourceType
-import com.anyplayer.android.core.model.Track
-import com.anyplayer.android.data.auth.ConnectionStore
+import com.anyplayer.android.core.model.QueueEntry
+import com.anyplayer.android.core.model.SongKey
+import com.anyplayer.android.data.providers.StreamLookup
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
+import java.io.FileNotFoundException
+import java.io.InterruptedIOException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.*
@@ -22,6 +26,7 @@ class AudioCache @Inject constructor(
     @ApplicationContext private val context: Context,
     private val client: OkHttpClient,
     private val streamHeaders: StreamHeaders,
+    private val streams: StreamLookup,
 ) {
     private val mutex = Mutex()
     private var cachedFactory: CacheDataSource.Factory? = null
@@ -31,7 +36,8 @@ class AudioCache @Inject constructor(
                 val cache = SimpleCache(File(context.cacheDir, "audio_cache"),
                     LeastRecentlyUsedCacheEvictor(500L * 1024 * 1024), StandaloneDatabaseProvider(context))
                 val http = OkHttpDataSource.Factory(client)
-                val resolving = ResolvingDataSource.Factory(http) { spec ->
+                val resolving = ResolvingDataSource.Factory(http) { original ->
+                    val spec = lookedUp(original)
                     val headers = streamHeaders.forUrl(spec.uri.toString())
                     if (headers.isEmpty()) spec else spec.withRequestHeaders(spec.httpRequestHeaders + headers)
                 }
@@ -42,9 +48,17 @@ class AudioCache @Inject constructor(
             }
         }
     }
-    suspend fun prefetch(track: Track) {
-        val url = track.url ?: return
-        if (!url.startsWith("http://") && !url.startsWith("https://")) return
+    /** Replaces a [streamUri] that stands for a song by its real address. Runs on a loading thread. */
+    private fun lookedUp(spec: DataSpec): DataSpec {
+        val song = spec.uri.lookedUpSong() ?: return spec
+        val url = try { runBlocking { streams.url(song) } } catch (_: InterruptedException) { throw InterruptedIOException() }
+        // The player does not retry a missing file.
+        return spec.withUri(Uri.parse(url ?: throw FileNotFoundException("The server no longer has this song")))
+    }
+    suspend fun prefetch(entry: QueueEntry) {
+        val track = entry.track
+        val url = entry.streamUri() ?: return
+        if (url.scheme != "http" && url.scheme != "https" && !entry.lookUpStream) return
         val factory = factory()
         withContext(Dispatchers.IO) {
             val writer = CacheWriter(factory.createDataSource(), DataSpec.Builder().setUri(url)
@@ -57,3 +71,13 @@ class AudioCache @Inject constructor(
         }
     }
 }
+
+private const val LOOKUP_SCHEME = "anyplayer-song"
+
+/** What the player opens for this entry: its stream URL, or its song's id when the URL has to be looked up. */
+internal fun QueueEntry.streamUri(): Uri? =
+    if (lookUpStream) Uri.Builder().scheme(LOOKUP_SCHEME).authority(track.source.name).appendPath(track.id).build()
+    else track.url?.let(Uri::parse)
+
+private fun Uri.lookedUpSong(): SongKey? =
+    if (scheme == LOOKUP_SCHEME) SongKey(SourceType.valueOf(checkNotNull(authority)), checkNotNull(lastPathSegment)) else null

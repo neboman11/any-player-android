@@ -43,7 +43,8 @@ data class CachedPlaylistEntity(
     val updatedAtMs: Long,
 )
 
-/** `ownerKey` = `p:<source>:<playlistId>` (provider) or `u:<unionId>` (union materialization). */
+/** `ownerKey` = `p:<source>:<playlistId>` (provider), `u:<unionId>` (union materialization) or
+ * `s:<source>:<connection>:<songId>` (one song found by its id). */
 @Entity(tableName = "cached_tracks", primaryKeys = ["ownerKey", "position"])
 data class CachedTrackEntity(
     val ownerKey: String,

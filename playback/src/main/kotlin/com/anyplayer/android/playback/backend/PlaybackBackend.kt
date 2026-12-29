@@ -40,6 +40,11 @@ interface PlaybackBackend {
      * timeline after the current item; SPOTIFY sets a stop point or reloads (design §12.3).
      */
     suspend fun updateUpcoming(loadId: Long, run: Run, currentKey: ItemKey)
+    /**
+     * The song that is playing now counts as [key], another copy of it, and [run] tells what follows there.
+     * Must not interrupt it, even if the backend then has to end the run after it.
+     */
+    suspend fun moveToCopy(loadId: Long, run: Run, key: ItemKey)
     /** Moves to another item of the already loaded run without rebuilding it. */
     suspend fun seekToItem(key: ItemKey, positionMs: Long)
     suspend fun play()

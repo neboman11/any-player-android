@@ -24,6 +24,27 @@ class RunPlanningTest {
         assertEquals(50, planRun(QueueOps.replace(QueueState(), tracks, 0, Random(1)), 0, null, 50)!!.items.size)
     }
 
+    @Test fun runStartingInsideABlockPlaysItsRest() {
+        val s = QueueOps.replace(QueueState(), listOf(jf("x"), jf("a"), jf("b"), jf("c"), jf("y")), 0, Random(1), links = setOf(1, 2))
+        assertEquals(listOf("b@2", "c@3", "y@4"), planRun(s, 2, null).describe())
+        assertEquals(s.entries[3].uid, planRun(s, 2, null)!!.blockEndUid)
+        assertEquals("the window still reaches the end of the block", listOf("b@2", "c@3"), planRun(s, 2, null, maxItems = 1).describe())
+        val looping = QueueOps.setRepeat(s, RepeatMode.ONE)
+        assertEquals(listOf("b@2", "c@3"), planRun(looping, 2, null).describe())
+    }
+
+    @Test fun unplayableSongsAtTheWindowEndDoNotCutABlock() {
+        // The window is full after a; the block b-u-c starts right behind it and must not be entered.
+        val behind = QueueOps.replace(QueueState(), listOf(jf("x"), jf("a"), jf("b"), dead("u"), jf("c")), 0, Random(1), links = setOf(2, 3))
+        assertEquals(listOf("x@0", "a@1"), planRun(behind, 0, null, maxItems = 2).describe())
+        // The window is full in the middle of a block whose next song cannot play.
+        val inside = QueueOps.replace(QueueState(), listOf(jf("x"), jf("a"), dead("u"), jf("b"), jf("y")), 0, Random(1), links = setOf(1, 2))
+        assertEquals(listOf("x@0", "a@1", "b@3"), planRun(inside, 0, null, maxItems = 2).describe())
+        // An unplayable first song does not hide that its block starts here.
+        val headless = QueueOps.replace(QueueState(), listOf(jf("x"), dead("u"), jf("b"), jf("c")), 0, Random(1), links = setOf(1, 2))
+        assertEquals(listOf("x@0"), planRun(headless, 0, null, maxItems = 1).describe())
+    }
+
     @Test fun mixedBlockSplitsByBackend() {
         val s = QueueOps.replace(QueueState(), listOf(jf("a"), sp("b")), 0, Random(1), links = setOf(0))
         assertEquals(BackendKind.EXO, planRun(s, 0, null)!!.kind)

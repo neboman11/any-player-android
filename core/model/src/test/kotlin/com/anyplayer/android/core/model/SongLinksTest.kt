@@ -41,7 +41,18 @@ class SongLinksTest {
     @Test fun addReplacesHiddenLinkAndBreaksHiddenLoop() {
         val tracks = listOf(t("a"), t("b"))
         assertEquals(listOf(l("a", "b")), SongLinks.add(listOf(l("a", "gone")), tracks, l("a", "b")))
-        assertEquals(l("b", "a"), SongLinks.add(listOf(l("a", "gone"), l("gone", "b")), tracks, l("b", "a"))!!.single { it.second.id == "a" })
+        val repaired = SongLinks.add(listOf(l("a", "gone"), l("gone", "b")), tracks, l("b", "a"))!!
+        assertEquals(l("b", "a"), repaired.single { it.second.id == "a" })
+        // b → a → gone → b would be a loop: one of the hidden links has to go.
+        assertEquals(listOf(l("a", "gone"), l("b", "a")), repaired)
+    }
+
+    @Test fun addJoinsTwoChains() {
+        val tracks = listOf("d", "b", "c", "a").map(::t)
+        val joined = SongLinks.add(listOf(l("a", "b"), l("c", "d")), tracks, l("b", "c"))!!
+        assertEquals(listOf(l("a", "b"), l("b", "c"), l("c", "d")), joined)
+        assertEquals(listOf("a", "b", "c", "d"), SongLinks.arrange(tracks, joined).order.map { tracks[it].id })
+        assertNull("the ends of the joined chain cannot meet", SongLinks.add(joined, tracks, l("d", "a")))
     }
 
     @Test fun addRejectsVisibleConflicts() {

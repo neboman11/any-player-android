@@ -72,7 +72,12 @@ abstract class CatalogCacheDao {
     @Transaction
     open suspend fun clearProviders() {
         listOf(SourceType.JELLYFIN, SourceType.PLEX, SourceType.SPOTIFY).forEach { replacePlaylists(it, emptyList()) }
+        ownerKeys(SONG_PREFIX).forEach { key -> deleteTracks(key); deleteOwner(key) }
     }
 }
 
+private const val SONG_PREFIX = "s:"
+
+/** Owner of one song found by its id with the connection [connection]. */
+fun providerSongKey(source: SourceType, connection: String, id: String): String = "$SONG_PREFIX${source.name}:$connection:$id"
 fun providerOwnerKey(source: SourceType, id: String): String = "p:${source.name}:$id"

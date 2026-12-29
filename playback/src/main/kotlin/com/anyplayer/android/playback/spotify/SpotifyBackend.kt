@@ -221,6 +221,29 @@ class SpotifyBackend internal constructor(
         armEndTimer()
     }
 
+    override suspend fun moveToCopy(loadId: Long, run: Run, key: ItemKey) = command {
+        if (loadId != this.loadId || !holding || ended) return@command
+        val uid = (key as? ItemKey.Song)?.uid ?: return@command
+        val songs = run.songs().let { songs -> songs.subList(songs.indexOfFirst { it.uid == uid }.coerceAtLeast(0), songs.size) }
+        if (songs.firstOrNull()?.uid != uid || items.getOrNull(currentIndex)?.trackId != songs[0].trackId) return@command
+        cancelReload()
+        pairedRun = pairedRun || run.hasLinks()
+        if (!started) {
+            items = songs
+            currentIndex = 0
+            stopIndex = items.lastIndex
+            return@command
+        }
+        // The device keeps its list: what it plays as the new run wants it takes over the new keys, and the
+        // rest is kept out like any other song that must not follow.
+        var same = 1
+        while (same < songs.size && items.getOrNull(currentIndex + same)?.trackId == songs[same].trackId) same++
+        val end = currentIndex + same
+        items = items.subList(0, currentIndex) + songs.subList(0, same) + items.subList(end, items.size)
+        stopIndex = end - 1
+        armEndTimer()
+    }
+
     override suspend fun seekToItem(key: ItemKey, positionMs: Long) = command {
         if (!holding) return@command
         val uid = (key as? ItemKey.Song)?.uid
@@ -497,7 +520,7 @@ class SpotifyBackend internal constructor(
         val a = anchor
         if (!a.playing) return if (intendedPlaying) POLL_PLAYING_MS else POLL_PAUSED_MS
         val remaining = a.durationMs - positionMs()
-        // Nothing stops the last song of the list early, so look right after its end.
+        // The end timer handles the end of the list's last song; should it miss that, look right after it.
         if (endsByItself() && remaining in 1..POLL_NEAR_END_MS) return remaining + END_LEAD_MS
         return if (a.durationMs > 0 && remaining < NEAR_END_POLL_WINDOW_MS) POLL_NEAR_END_MS else POLL_PLAYING_MS
     }
@@ -534,9 +557,10 @@ class SpotifyBackend internal constructor(
         val inSettle = now < settleUntilMs
         val index = indexOf(snapshot, if (inSettle) settleIndex else currentIndex)
         val passedStop = index != null && index > stopIndex
-        // Too early for the natural end of the stop item: the user picked this song on the device.
+        // Too early to be the natural end of the stop item, which Spotify's crossfade brings forward: the user
+        // picked this song on the device.
         val deviceJump = index != null && passedStop && pairedRun && snapshot.isPlaying && (playingSeen || !inSettle) &&
-            (index > stopIndex + 1 || remainingThroughStop() > POLL_NEAR_END_MS)
+            (index > stopIndex + 1 || remainingThroughStop() > MAX_CROSSFADE_MS + POLL_NEAR_END_MS)
         if (passedStop && playingSeen && !deviceJump) {
             // Crossed the stop point (the end-of-item timer was late), possibly while a seek is settling.
             finishAtBoundary()
@@ -624,7 +648,7 @@ class SpotifyBackend internal constructor(
                 recover(REASON_ERROR_STATE, positionMs())
                 return
             }
-            val inTrackGap = intendedPlaying && duration > 0 && snapshot.progressMs >= duration - TRACK_GAP_MS
+            val inTrackGap = intendedPlaying && !endsByItself() && duration > 0 && snapshot.progressMs >= duration - TRACK_GAP_MS
             if (playingSeen && intendedPlaying && !inTrackGap) {
                 // Paused outside the app (Spotify app, another controller): adopt it.
                 intendedPlaying = false
@@ -675,19 +699,21 @@ class SpotifyBackend internal constructor(
         return remaining
     }
 
-    private fun armEndTimer(minDelay: Long = 0L) {
+    /** [endMoved]: the device was found a moment before the end, which was worked out again from its report. */
+    private fun armEndTimer(minDelay: Long = 0L, endMoved: Boolean = false) {
         cancelEndTimer()
-        // Without a song to keep out, the poller sees Spotify stop by itself and nothing is clipped.
-        if (!holding || !started || !intendedPlaying || ended || repeatOne || currentIndex != stopIndex || endsByItself()) return
+        if (!holding || !started || !intendedPlaying || ended || repeatOne || currentIndex != stopIndex) return
         val a = anchor
         if (!a.playing || a.durationMs <= 0) return
-        val wait = (a.durationMs - positionMs() - END_LEAD_MS).coerceAtLeast(minDelay)
+        // The lead keeps out a following song that must not play; without one nothing is clipped.
+        val lead = if (endsByItself()) 0L else END_LEAD_MS
+        val wait = (a.durationMs - positionMs() - lead).coerceAtLeast(minDelay)
         val armedFor = loadId
         endTimerJob = scope.launch {
             delay(wait)
             commandMutex.withLock {
                 endTimerJob = null
-                if (armedFor == loadId) onEndTimer()
+                if (armedFor == loadId) onEndTimer(endMoved)
             }
         }
     }
@@ -697,12 +723,15 @@ class SpotifyBackend internal constructor(
         endTimerJob = null
     }
 
-    /** Forced poll at `remaining − 300 ms` of the stop item when another song follows; pauses there and ends the run. */
-    private suspend fun onEndTimer() {
+    /**
+     * Forced poll at the end of the stop item, or 300 ms before it when another song follows on the device;
+     * pauses there and ends the run.
+     */
+    private suspend fun onEndTimer(endMoved: Boolean) {
         if (!holding || !started || !intendedPlaying || ended || currentIndex != stopIndex) return
         val snapshot = pollState()
         if (snapshot == null) {
-            finishAtBoundary()
+            if (endsByItself()) endRun() else finishAtBoundary()
             return
         }
         val index = indexOf(snapshot, currentIndex)
@@ -715,7 +744,17 @@ class SpotifyBackend internal constructor(
                 return
             }
             playingSeen = true
+            if (endsByItself() && remaining >= END_PRECISION_MS && !endMoved) {
+                setAnchor(snapshot.progressMs, playing = true, durationMs = durationFor(snapshot, currentIndex))
+                armEndTimer(endMoved = true)
+                return
+            }
             finishAtBoundary()
+            return
+        }
+        if (endsByItself() && !snapshot.isPlaying && snapshot.progressMs <= END_TOLERANCE_MS && (index == 0 || index == currentIndex)) {
+            // Spotify went back to the start of its list. Only now is that no pause: the last report may be old.
+            endRun()
             return
         }
         onPoll(snapshot)
@@ -910,7 +949,8 @@ class SpotifyBackend internal constructor(
     }
 
     private fun endedNaturally(snapshot: SpotifyPlaybackSnapshot, duration: Long): Boolean =
-        (duration > 0 && snapshot.progressMs >= duration - END_TOLERANCE_WINDOW_MS) ||
+        // The timer watches the end of a song that ends by itself, so an earlier stop there is a pause.
+        (duration > 0 && snapshot.progressMs >= duration - if (endsByItself()) END_TOLERANCE_MS else END_TOLERANCE_WINDOW_MS) ||
             (snapshot.progressMs <= END_TOLERANCE_WINDOW_MS && lastPlayingRemainingMs <= NEAR_END_POLL_WINDOW_MS)
 
     /** Matches `item.id` or `item.linked_from.id`; searches [preferred], then forward, then backward. */
@@ -1024,7 +1064,11 @@ class SpotifyBackend internal constructor(
         const val POLL_PLAYING_MS = 2_000L
         const val POLL_PAUSED_MS = 5_000L
         const val NEAR_END_POLL_WINDOW_MS = 5_000L
+        /** The longest crossfade the Spotify app offers. */
+        const val MAX_CROSSFADE_MS = 12_000L
         const val END_LEAD_MS = 300L
+        /** Less than this left when the last song should be over counts as its end. */
+        const val END_PRECISION_MS = 100L
         const val END_TOLERANCE_MS = 700L
         const val END_TOLERANCE_WINDOW_MS = 2_000L
         const val TRACK_GAP_MS = 1_500L

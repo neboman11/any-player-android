@@ -728,6 +728,32 @@ class PlaybackIntegrationTest {
         playing(songs[0])
     }
 
+    @Test fun movingToAnotherCopyKeepsTheSoundRunning() = runBlocking {
+        val (repeated, between, after) = songs(3, 12_000)
+        queue(listOf(repeated, between, repeated, after))
+        val car = connect()
+        onMain { car.play() }
+        playing(repeated)
+        awaitUntil { engine.positionMs() > 1_500 }
+        val seen = CopyOnWriteArrayList<Int>()
+        val watch = launch(kotlinx.coroutines.Dispatchers.Default) { engine.queue.collect { seen += it.cursor } }
+        var last = onMain { exo.positionMs() }
+        val start = last
+        onMain { engine.moveToCopy(engine.queue.value.entryAt(2).uid, ChangeOrigin.SYNC) }
+        assertEquals(2, engine.queue.value.cursor)
+        while (last < start + 3_000) {
+            kotlinx.coroutines.delay(20)
+            val now = onMain { exo.positionMs() }
+            assertTrue("went back from $last to $now", now >= last)
+            assertEquals(PlaybackStateType.PLAYING, engine.player.value.status)
+            last = now
+        }
+        // What follows the copy plays next, not what followed the first one.
+        playing(after)
+        watch.cancelAndJoin()
+        assertEquals(listOf(0, 2, 3), seen.distinct())
+    }
+
     private fun songs(count: Int, durationMs: Long = 30_000) = (1..count).map { n ->
         Track("playback-$n", "Playback Song $n", "Integration Artist", album = "Integration Album", durationMs = durationMs,
             source = SourceType.CUSTOM, url = server.audio("/audio/playback-$n.wav", durationMs))

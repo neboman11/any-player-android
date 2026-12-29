@@ -30,6 +30,8 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
     var startDelayMs = 0L
     /** After a seek the reported state keeps the old position this long, although the device already moved. */
     var seekReportDelayMs = 0L
+    /** Spotify's crossfade setting: the next song of the list starts this long before the current one ends. */
+    var crossfadeMs = 0L
     private var staleSeek: Triple<Long, String?, Long>? = null
     /** Remaining failures per action name ("startQueue", "play", "pause", …). */
     val failures = mutableMapOf<String, Int>()
@@ -169,6 +171,9 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
 
     private fun duration(id: String): Long = durations[id] ?: defaultDurationMs
 
+    /** How far the current song plays before the device moves on. */
+    private fun playedMs(): Long = duration(uris[index]) - if (index < uris.lastIndex) crossfadeMs else 0
+
     private fun applyStart(trackIds: List<String>, offset: Int, positionMs: Long, at: Long) {
         uris = trackIds
         index = offset
@@ -203,8 +208,8 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
             baseAt = now
             return
         }
-        while (uris.isNotEmpty() && repeat != RepeatMode.ONE && progress >= duration(uris[index])) {
-            progress -= duration(uris[index])
+        while (uris.isNotEmpty() && repeat != RepeatMode.ONE && progress >= playedMs()) {
+            progress -= playedMs()
             if (index == uris.lastIndex) {
                 index = 0
                 playing = false

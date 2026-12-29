@@ -46,6 +46,8 @@ class PlexClient @Inject constructor(private val http: OkHttpClient) : ProviderC
     override suspend fun playlists(conn: StoredConnection): List<Playlist> = pages(conn, "playlists/all", mapOf("type" to "15")).mapNotNull { playlist(conn, it) }
     override suspend fun playlistTracks(conn: StoredConnection, playlistId: String): List<Track> =
         pages(conn, "playlists/$playlistId/items").mapNotNull { track(conn, it) }
+    override suspend fun tracksById(conn: StoredConnection, ids: List<String>): List<Track> =
+        get(conn, "library/metadata/" + ids.joinToString(",")).array("Metadata").mapNotNull { track(conn, it) }
     override suspend fun search(conn: StoredConnection, query: String, type: SearchType, limit: Int): SearchResult {
         val params = if (type == SearchType.TRACKS) mapOf("containerStart" to "0", "containerSize" to "${limit.coerceAtMost(50)}")
             else mapOf("limit" to "${limit.coerceAtMost(50)}")

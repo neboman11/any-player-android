@@ -156,6 +156,20 @@ class ExoBackend @Inject constructor(
             this.run = run; updateTimeline(run, currentKey); syncOverlay(); prefetch()
         }
     }
+    override suspend fun moveToCopy(loadId: Long, run: Run, key: ItemKey) = commands.withLock {
+        val p = player
+        val current = p?.currentMediaItem
+        if (loadId != this.loadId || p == null || current == null || key !is ItemKey.Song) return@withLock
+        this.run = run
+        changing = true
+        try {
+            // Only the id changes, so the player keeps the source it is playing.
+            p.replaceMediaItem(p.currentMediaItemIndex, current.buildUpon().setMediaId(key.uid.toString()).build())
+            updateTimeline(run, key)
+        } finally { changing = false }
+        retryKey = key
+        syncOverlay(); prefetch()
+    }
     private fun updateTimeline(run: Run, currentKey: ItemKey) {
         val p = player ?: return
         val index = run.items.indexOfFirst { it.key() == currentKey }
@@ -176,7 +190,7 @@ class ExoBackend @Inject constructor(
         val next = run?.items?.drop(index + 1)?.filterIsInstance<PlanItem.Song>()?.firstOrNull()
         if (next?.entry?.uid == prefetchedUid) return
         prefetchJob?.cancel(); prefetchedUid = next?.entry?.uid
-        prefetchJob = next?.let { scope.launch { cache.prefetch(it.entry.track) } }
+        prefetchJob = next?.let { scope.launch { cache.prefetch(it.entry) } }
     }
     private fun prepareVoice(uri: String): ExoPlayer {
         val voice = voicePlayer ?: ExoPlayer.Builder(context)
@@ -562,7 +576,7 @@ class ExoBackend @Inject constructor(
     override fun durationMs(): Long = player?.duration?.takeIf { it != C.TIME_UNSET } ?: 0
     private fun key(id: String): ItemKey? = if (id.startsWith("dj-filler:")) ItemKey.Break(id.removePrefix("dj-filler:")) else id.toLongOrNull()?.let(ItemKey::Song)
     private fun toMediaItem(item: PlanItem): MediaItem = when (item) {
-        is PlanItem.Song -> MediaItem.Builder().setMediaId(item.entry.uid.toString()).setUri(item.entry.track.url)
+        is PlanItem.Song -> MediaItem.Builder().setMediaId(item.entry.uid.toString()).setUri(item.entry.streamUri())
             .setCustomCacheKey("${item.entry.track.source}:${item.entry.track.id}")
             .setMediaMetadata(MediaMetadata.Builder().setTitle(item.entry.track.title).setArtist(item.entry.track.artist).setAlbumTitle(item.entry.track.album).build()).build()
         is PlanItem.Break -> MediaItem.Builder().setMediaId("dj-filler:${item.breakId}").setUri(item.audioUri).setTag(item)

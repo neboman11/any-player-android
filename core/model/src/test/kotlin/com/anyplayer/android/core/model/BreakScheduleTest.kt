@@ -189,4 +189,51 @@ class BreakScheduleTest {
         val s = reduce(failed, ScheduleEvent.QueueReplaced, q, Random(2))
         assertTrue(s.songsUntilBreak in 3..5); assertFalse(s.failedOnCurrent)
     }
+
+    private fun scheduleAt(q: QueueState, cursor: Int, songs: Int) =
+        BreakSchedule(enabled = true, songsUntilBreak = songs, anchorOrderPos = cursor, orderVersion = q.contentVersion)
+            .let { reduce(it, ScheduleEvent.CursorMoved, q.copy(cursor = cursor), Random(0)) }
+
+    @Test fun `jump over a block counts it once`() {
+        val q = pairedQueue()
+        val s = scheduleAt(q, 0, 3)
+        val after = move(s, q, 4)
+        assertEquals("the block and the song reached", 1, after.songsUntilBreak)
+        assertEquals("no song is left for the break", null, after.targetUid)
+        val shorter = scheduleAt(q, 0, 2)
+        assertEquals(q.entryAt(5).uid, shorter.targetUid)
+        assertEquals(shorter.targetUid, move(shorter, q, 4).targetUid)
+    }
+
+    @Test fun `jump into the middle of a block and back out keeps the target`() {
+        val q = pairedQueue()
+        val s = scheduleAt(q, 0, 2)
+        assertEquals(q.entryAt(5).uid, s.targetUid)
+        val inside = move(s, q, 2)
+        assertEquals("entering the block counts it once", 1, inside.songsUntilBreak)
+        assertEquals(s.targetUid, inside.targetUid)
+        assertEquals("the next block follows this one", 1, inside.songsAway(q.copy(cursor = 2)))
+        val back = move(inside, q, 0)
+        assertEquals(s.targetUid, back.targetUid)
+        assertEquals(inside, move(back, q, 2))
+    }
+
+    @Test fun `DJ filler next to a block does not count`() {
+        // Song 0 plays; the filler is right before the block or right behind it.
+        for ((filler, links) in listOf(1 to setOf(2, 3), 4 to setOf(1, 2))) {
+            val original = QueueOps.replace(QueueState(), queue(8).entries.map { it.track }, 0, Random(0), links = links)
+            val q = original.copy(entries = original.entries.mapIndexed { i, e ->
+                if (i == filler) e.copy(track = e.track.copy(isDjFiller = true)) else e
+            })
+            assertEquals("filler at $filler", q.entryAt(if (filler == 1) 2 else 1).uid, scheduleAt(q, 0, 0).targetUid)
+            assertEquals("filler at $filler", q.entryAt(5).uid, scheduleAt(q, 0, 1).targetUid)
+            val s = scheduleAt(q, 0, 2)
+            assertEquals("filler at $filler", q.entryAt(6).uid, s.targetUid)
+            assertEquals("filler at $filler", 2, s.songsAway(q))
+            val inBlock = move(s, q, 3)
+            assertEquals("filler at $filler", 1, inBlock.songsUntilBreak)
+            assertEquals("filler at $filler", s.targetUid, inBlock.targetUid)
+            assertEquals("filler at $filler", 1, inBlock.songsAway(q.copy(cursor = 3)))
+        }
+    }
 }

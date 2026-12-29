@@ -15,12 +15,13 @@ internal fun SongLink.toEntity(playlistId: String) = SongLinkEntity(playlistId, 
 
 internal fun playbackSelection(tracks: List<Track>, distinct: Boolean, links: List<SongLink>, fromIndex: Int?): PlaybackSelection {
     val kept = if (distinct) Dedupe.deduplicateTracks(tracks).tracks else tracks
-    val resolvedLinks = if (distinct) SongLinks.forDistinct(tracks, kept, links) else links
+    val resolvedLinks = if (distinct && links.isNotEmpty()) SongLinks.forDistinct(tracks, kept, links) else links
     val tapped = fromIndex?.let(tracks::getOrNull)
     val keptIndex = if (tapped == null) 0 else if (distinct) {
         val key = Dedupe.key(tapped.title, tapped.artist)
         kept.indexOfFirst { Dedupe.key(it.title, it.artist) == key }.coerceAtLeast(0)
     } else fromIndex
+    if (resolvedLinks.isEmpty()) return PlaybackSelection(kept, keptIndex)
     val arranged = SongLinks.arrange(kept, resolvedLinks)
     val start = if (tapped == null) 0 else arranged.order.indexOf(keptIndex).coerceAtLeast(0)
     return PlaybackSelection(arranged.order.map(kept::get), start, arranged.links)

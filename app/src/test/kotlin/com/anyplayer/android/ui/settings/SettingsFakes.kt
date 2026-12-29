@@ -43,6 +43,7 @@ internal class FakeEngine : PlaybackEngine {
     override fun positionMs() = 123L
     override suspend fun awaitRestored() = Unit
     override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin, links: Set<Int>, randomStart: Boolean) = Unit
+    override fun moveToCopy(uid: Long, origin: ChangeOrigin) = Unit
     override fun playNext(track: Track) = Unit
     override fun playEntry(uid: Long, autoPlay: Boolean) = Unit
     override fun play(origin: ChangeOrigin) = Unit

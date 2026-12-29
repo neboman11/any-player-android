@@ -70,7 +70,7 @@ fun reduce(s: BreakSchedule, event: ScheduleEvent, queue: QueueState, random: Ra
                 if (blocks >= next.songsUntilBreak) {
                     for (candidate in pos..end) {
                         val entry = queue.entryAt(candidate)
-                        if (!entry.track.isDjFiller && backendFor(entry.track) != BackendKind.UNPLAYABLE) {
+                        if (!entry.track.isDjFiller && backendFor(entry) != BackendKind.UNPLAYABLE) {
                             target = entry.uid
                             break
                         }

@@ -267,4 +267,57 @@ class QueueBlocksTest {
             }
         }
     }
+
+    /** Counts reads, to catch transitions that walk the whole block at every step. */
+    private class CountingEntries(private val entries: List<QueueEntry>) : AbstractList<QueueEntry>() {
+        var reads = 0L
+        override val size get() = entries.size
+        override fun get(index: Int): QueueEntry { reads++; return entries[index] }
+    }
+
+    @Test fun walkingAVeryLongChainReadsEachSongAFewTimes() {
+        val size = 2_000
+        val chain = QueueOps.replace(QueueState(repeat = RepeatMode.ONE), List(size) { jf("t$it") }, 0, Random(1),
+            links = (0 until size - 1).toSet())
+        val counting = CountingEntries(chain.entries)
+        var s = chain.copy(entries = counting, playNextOffset = 1)
+        repeat(size - 1) { s = QueueOps.ended(s)!! }
+        assertEquals(size - 1, s.cursor)
+        assertEquals("the stack stays inside the block", 1, s.playNextOffset)
+        repeat(size - 1) { s = QueueOps.back(s)!! }
+        assertEquals(1, s.playNextOffset)
+        assertTrue("${counting.reads} reads", counting.reads <= 20L * size)
+        s = QueueOps.ended(QueueOps.moveTo(s, size - 1))!!
+        assertEquals("the last song starts the block again", 0, s.cursor)
+    }
+
+    @Test fun movingToTheSameSongKeepsTheStackOnlyInAPair() {
+        for (cursor in 1..3) {
+            val s = QueueOps.playNext(paired(cursor), jf("p"))
+            assertEquals(1, QueueOps.moveTo(s, cursor).playNextOffset)
+            assertEquals(0, QueueOps.moveTo(s, 0).playNextOffset)
+            assertEquals(0, QueueOps.moveTo(s, 4).playNextOffset)
+        }
+        assertEquals(0, QueueOps.moveTo(QueueOps.playNext(paired(0), jf("p")), 0).playNextOffset)
+    }
+
+    @Test fun spreadUpcomingSeparatesAnArtistThatEndsABlockFromTheNextBlock() {
+        // The block a → b ends with P: a plain shuffle often puts a p right behind it.
+        val songs = listOf(jf("now", artist = "N"), jf("a", artist = "A"), jf("b", artist = "P")) +
+            List(4) { jf("p$it", artist = "P") } + List(20) { jf("other$it", artist = "Artist $it") }
+        fun collides(s: QueueState) = (1 until s.order.size).any { pos ->
+            !s.entryAt(pos - 1).linkedToNext && s.entryAt(pos - 1).track.artist == s.entryAt(pos).track.artist &&
+                s.entryAt(pos - 1).track.id == "b"
+        }
+        val plain = (0 until 400).map { seed ->
+            QueueOps.replace(QueueState(shuffle = true), songs, 0, Random(seed), links = setOf(1))
+        }
+        val collisions = plain.filter(::collides)
+        assertTrue("the fixture must collide without spreading", collisions.size >= 20)
+        for ((seed, s) in collisions.withIndex()) {
+            val spread = QueueOps.spreadUpcoming(s, Random(seed))
+            assertFalse("seed=$seed ${ids(spread)}", collides(spread))
+            assertEquals("now", spread.current!!.track.id)
+        }
+    }
 }

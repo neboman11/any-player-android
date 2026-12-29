@@ -19,6 +19,9 @@ fun backendFor(track: Track): BackendKind {
     return if (scheme != null && scheme in EXO_SCHEMES) BackendKind.EXO else BackendKind.UNPLAYABLE
 }
 
+/** [backendFor] its track, except that a stream URL still to be looked up counts as there. */
+fun backendFor(entry: QueueEntry): BackendKind = if (entry.lookUpStream) BackendKind.EXO else backendFor(entry.track)
+
 /**
  * DJ voice played on a separate player, at the user's volume, around the break before [targetUid].
  *
@@ -96,7 +99,7 @@ fun planRun(
     while (pos < state.order.size && pos <= repeatEnd &&
         (items.size < maxItems || !state.isBlockStart(pos))) {
         val entry = state.entryAt(pos)
-        val entryKind = backendFor(entry.track)
+        val entryKind = backendFor(entry)
         if (entryKind == BackendKind.UNPLAYABLE || shouldSkip(pos)) {
             pos++
             continue

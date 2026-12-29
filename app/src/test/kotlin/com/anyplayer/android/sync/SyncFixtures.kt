@@ -37,6 +37,7 @@ internal class FakeEngine : PlaybackEngine {
         queue.value = QueueOps.replace(queue.value, tracks, startIndex, Random(1), links = links, startAtBlockHead = origin == ChangeOrigin.USER)
         changed("queue:$autoPlay", origin, true)
     }
+    override fun moveToCopy(uid: Long, origin: ChangeOrigin) { queue.value = QueueOps.jumpToUid(queue.value, uid); changed("copy:$uid", origin) }
     override fun play(origin: ChangeOrigin) { player.value = player.value.copy(status = PlaybackStateType.PLAYING); changed("play", origin) }
     override fun pause(origin: ChangeOrigin) { player.value = player.value.copy(status = PlaybackStateType.PAUSED); changed("pause", origin) }
     override fun seekTo(ms: Long, origin: ChangeOrigin) { player.value = player.value.copy(anchorPositionMs = ms); changed("seek:$ms", origin) }

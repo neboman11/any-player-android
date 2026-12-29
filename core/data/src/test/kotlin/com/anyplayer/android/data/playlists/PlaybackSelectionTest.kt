@@ -34,4 +34,16 @@ class PlaybackSelectionTest {
         assertEquals(PlaybackSelection(tracks, 1), playbackSelection(tracks, false, emptyList(), 1))
         assertEquals(PlaybackSelection(tracks, 0), playbackSelection(tracks, false, emptyList(), 99))
     }
+
+    @Test fun withoutLinksTheTracksAreNeitherReadNorCopied() {
+        val tracks = object : AbstractList<Track>() {
+            var reads = 0
+            override val size = 5_000
+            override fun get(index: Int): Track { reads++; return song("$index") }
+        }
+        val result = playbackSelection(tracks, false, emptyList(), 4_000)
+        assertSame(tracks, result.tracks)
+        assertEquals(4_000, result.startIndex)
+        assertTrue("${tracks.reads} reads", tracks.reads <= 1)
+    }
 }

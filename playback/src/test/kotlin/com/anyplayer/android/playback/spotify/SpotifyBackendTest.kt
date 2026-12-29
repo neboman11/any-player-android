@@ -94,6 +94,84 @@ class SpotifyBackendTest {
     }
 
     @Test
+    fun lastSong_endsTheRunAtItsEndWithoutBeingCut() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 9_000), e.entry(2, durationMs = 10_000)), 0, 0, playWhenReady = true)
+        advance(18_990)
+        assertFalse(e.runEnded())
+        assertFalse("the last song is not cut", e.api.calls.contains("pause"))
+        advance(20)
+        assertTrue("no wait for the next poll", e.runEnded())
+        assertEquals(1, e.api.startCalls().size)
+    }
+
+    @Test
+    fun autoplay_isPausedRightAtTheEndOfTheLastSong() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 10_000)), 0, 0, playWhenReady = true)
+        advance(9_999)
+        e.api.playForeign("autoplay")
+        advance(10)
+        assertTrue(e.runEnded())
+        assertFalse(e.api.playbackState()!!.isPlaying)
+    }
+
+    @Test
+    fun lastSong_endFollowsSeekPauseAndResume() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 60_000)), 0, 0, playWhenReady = true)
+        advance(4_100)
+        e.backend.seekTo(50_000)
+        advance(3_000)
+        e.backend.pause()
+        advance(20_000)
+        assertFalse(e.runEnded())
+        e.backend.play()
+        advance(6_990)
+        assertFalse(e.runEnded())
+        assertFalse("only the user's pause", e.api.calls.count { it == "pause" } > 1)
+        advance(20)
+        assertTrue(e.runEnded())
+    }
+
+    @Test
+    fun lastSong_shortDelayOnTheDeviceMovesTheEndOnce() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 10_000)), 0, 0, playWhenReady = true)
+        advance(9_800)
+        e.api.setPlaying(listOf(id(1)), 0, 9_200) // the device lost 600 ms after the last report
+        advance(700)
+        assertFalse("still 100 ms to go", e.runEnded())
+        assertFalse(e.api.calls.contains("pause"))
+        advance(120)
+        assertTrue(e.runEnded())
+    }
+
+    @Test
+    fun lastSong_seekOnTheDeviceIsFollowed() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 10_000)), 0, 0, playWhenReady = true)
+        advance(9_800)
+        e.api.setPlaying(listOf(id(1)), 0, 5_000)
+        advance(4_990)
+        assertFalse(e.runEnded())
+        assertFalse(e.api.calls.contains("pause"))
+        advance(30)
+        assertTrue(e.runEnded())
+    }
+
+    @Test
+    fun lastSong_pausedOnTheDeviceShortlyBeforeItsEndStaysPaused() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 10_000)), 0, 0, playWhenReady = true)
+        advance(8_800)
+        e.api.externalPause()
+        advance(10_000)
+        assertFalse(e.runEnded())
+        assertTrue(e.playing().last().let { !it.isPlaying && it.byPlayer })
+    }
+
+    @Test
     fun lastSongEndingWhileItIsPaused_endsTheRun() = runTest {
         val e = env()
         e.backend.load(1, run(e.entry(1, durationMs = 10_000)), 0, 0, playWhenReady = true)

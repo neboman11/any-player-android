@@ -111,7 +111,8 @@ class AnyPlayerMediaLibraryService : MediaLibraryService() {
                 engine.playEntry(selection.entries[selection.startIndex].uid, autoPlay = false)
                 if (position != C.TIME_UNSET) engine.seekTo(position)
                 // The controller already assumes a queue of only its own items, and Media3 corrects that only when the
-                // timeline changes. Setting the same default commands again makes it resend the timeline.
+                // timeline changes. Setting its commands again makes it resend the timeline; they must match those that
+                // onConnect grants, or the controller would lose some.
                 session.setAvailableCommands(controller, MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS,
                     MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS)
                 currentQueue()

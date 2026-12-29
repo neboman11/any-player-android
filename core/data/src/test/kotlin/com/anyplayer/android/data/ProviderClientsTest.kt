@@ -133,4 +133,26 @@ class ProviderClientsTest {
             assertEquals("50", request.requestUrl!!.queryParameter("limit"))
         }
     }
+    @Test fun plexFindsSongsByIdInOneRequest() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"MediaContainer":{"Metadata":[{"ratingKey":"7","title":"Song","Media":[{"Part":[{"key":"/library/parts/7/1/file.flac"}]}]}]}}"""))
+            val conn = StoredConnection(SourceType.PLEX, server.url("/plex/").toString(), token = "t")
+            val track = PlexClient(http).tracksById(conn, listOf("7", "8")).single()
+            assertEquals("7", track.id)
+            assertEquals(server.url("/plex/library/parts/7/1/file.flac?X-Plex-Token=t").toString(), track.url)
+            assertEquals("/plex/library/metadata/7,8", server.takeRequest().requestUrl!!.encodedPath)
+        }
+    }
+    @Test fun jellyfinFindsSongsByIdInOneRequest() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""[{"Id":"uid","Name":"Listener"}]"""))
+            server.enqueue(MockResponse().setBody("""{"Items":[{"Id":"a","Type":"Audio","Name":"Song"},{"Id":"m","Type":"Movie","Name":"Film"}]}"""))
+            val conn = StoredConnection(SourceType.JELLYFIN, server.url("/").toString(), token = "secret")
+            val track = JellyfinClient(http, FakeConnections(conn)).tracksById(conn, listOf("a", "b", "m")).single()
+            assertTrue(track.url!!.startsWith(server.url("/Audio/a/universal?UserId=uid&").toString()))
+            assertFalse("the token goes into a header", "secret" in track.url!!)
+            server.takeRequest()
+            assertEquals("a,b,m", server.takeRequest().requestUrl!!.queryParameter("Ids"))
+        }
+    }
 }

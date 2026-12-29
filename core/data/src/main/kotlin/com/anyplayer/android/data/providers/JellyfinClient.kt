@@ -84,6 +84,11 @@ class JellyfinClient @Inject constructor(private val http: OkHttpClient, private
         return items(conn, uid, mapOf("ParentId" to playlistId, "Fields" to "AudioInfo,MediaSources,ParentId"))
             .filter { it.text("Type") == "Audio" }.mapNotNull { track(conn, uid, it) }
     }
+    override suspend fun tracksById(conn: StoredConnection, ids: List<String>): List<Track> {
+        val uid = user(conn)
+        return http.json(request(conn, "Users/$uid/Items", mapOf("Ids" to ids.joinToString(","), "Fields" to "AudioInfo,MediaSources")))
+            .array("Items").filter { it.text("Type") == "Audio" }.mapNotNull { track(conn, uid, it) }
+    }
     override suspend fun search(conn: StoredConnection, query: String, type: SearchType, limit: Int): SearchResult {
         val uid = user(conn)
         val parameters = mapOf("searchTerm" to query, "Recursive" to "true", "IncludeItemTypes" to

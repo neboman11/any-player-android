@@ -18,6 +18,9 @@ interface ProviderClient {
     suspend fun validate(conn: StoredConnection): ValidationResult
     suspend fun playlists(conn: StoredConnection): List<Playlist>
     suspend fun playlistTracks(conn: StoredConnection, playlistId: String): List<Track>
+    /** The songs among [ids] that the server still has, in any order. */
+    suspend fun tracksById(conn: StoredConnection, ids: List<String>): List<Track> =
+        throw UnsupportedOperationException("$source songs have no stream URL")
     suspend fun search(conn: StoredConnection, query: String, type: SearchType, limit: Int): SearchResult
 }
 

@@ -26,6 +26,7 @@ abstract class ProviderDataModule {
     @Binds abstract fun sessions(impl: SecureSpotifyAuthSessionStore): SpotifyAuthSessionStore
     @Binds abstract fun tokens(impl: DefaultSpotifyTokenProvider): SpotifyTokenProvider
     @Binds abstract fun auth(impl: DefaultAuthRepository): AuthRepository
+    @Binds abstract fun streams(impl: ProviderStreamLookup): StreamLookup
     @Binds abstract fun catalog(impl: RoomCatalogRepository): CatalogRepository
 
     companion object {
