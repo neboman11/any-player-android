@@ -27,13 +27,24 @@ internal class FakePlayerSettings : PlayerSettingsStore {
 }
 internal class FakeSync : SyncEngine {
     override val state = MutableStateFlow(SyncUiState())
-    val pulls = mutableListOf<Boolean>()
+    var pulls = 0
+    val answers = mutableListOf<Boolean>()
     val connects = Channel<Unit>(Channel.UNLIMITED)
     override fun start() = Unit
     override fun connect() { connects.trySend(Unit) }
-    override fun pull(confirmPlaylistOverwrite: Boolean) { pulls += confirmPlaylistOverwrite }
-    override fun resolveConflict(useLocal: Boolean) { state.value = state.value.copy(conflictPending = false) }
-    override fun dismissConflict() { state.value = state.value.copy(conflictPending = false, status = "Sync connect cancelled.") }
+    override fun pull() { pulls++ }
+    val dismissals = mutableListOf<Long>()
+    private var lastQuestion = 0L
+    fun askAboutPlaylists(ask: Boolean = true) { state.value = state.value.copy(playlistQuestion = if (ask) ++lastQuestion else null) }
+    fun askAboutEverything() { state.value = state.value.copy(conflictQuestion = ++lastQuestion) }
+    /** Like the real one: an id counts once, and only while its question is open. */
+    private fun take(question: Long): Boolean {
+        val before = state.value
+        state.value = before.copy(conflictQuestion = before.conflictQuestion.takeIf { it != question }, playlistQuestion = before.playlistQuestion.takeIf { it != question })
+        return state.value != before
+    }
+    override fun resolveConflict(question: Long, useLocal: Boolean) { if (take(question)) answers += useLocal }
+    override fun dismissConflict(question: Long) { if (take(question)) dismissals += question }
 }
 internal class FakeEngine : PlaybackEngine {
     override val queue = MutableStateFlow(QueueState())
@@ -42,15 +53,17 @@ internal class FakeEngine : PlaybackEngine {
     override val changes = MutableSharedFlow<EngineChange>()
     override fun positionMs() = 123L
     override suspend fun awaitRestored() = Unit
-    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin) = Unit
+    override fun setQueue(tracks: List<Track>, startIndex: Int, autoPlay: Boolean, origin: ChangeOrigin, links: Set<Int>, randomStart: Boolean) = Unit
+    override suspend fun moveToCopy(uid: Long, origin: ChangeOrigin) = true
+    override fun updateTracks(tracks: List<Track>, origin: ChangeOrigin) = Unit
     override fun playNext(track: Track) = Unit
-    override fun playEntry(uid: Long) = Unit
+    override fun playEntry(uid: Long, autoPlay: Boolean) = Unit
     override fun play(origin: ChangeOrigin) = Unit
     override fun pause(origin: ChangeOrigin) = Unit
     override fun togglePlayPause() = Unit
     override fun next() = Unit
     override fun previous() = Unit
-    override fun seekTo(ms: Long, origin: ChangeOrigin) = Unit
+    override fun seekTo(ms: Long, origin: ChangeOrigin, item: com.anyplayer.android.playback.backend.ItemKey?) = Unit
     override fun setVolume(percent: Int, origin: ChangeOrigin) { player.value = player.value.copy(volume = percent) }
     override fun setShuffle(on: Boolean, origin: ChangeOrigin) { queue.value = queue.value.copy(shuffle = on) }
     override fun setRepeat(mode: RepeatMode, origin: ChangeOrigin) { queue.value = queue.value.copy(repeat = mode) }
@@ -65,7 +78,9 @@ internal class FakeTransfer : StateTransfer, ConfigFiles {
     override suspend fun import(input: InputStream, policy: MergePolicy, passphrase: String?, dryRun: Boolean): ImportSummary { failure?.let { error(it) }; return summary }
     override suspend fun import(input: InputStream, policy: MergePolicy, dryRun: Boolean) = summary
     override suspend fun importJson(config: JsonElement, policy: MergePolicy, dryRun: Boolean) = summary
+    override suspend fun importMissingPairs(playlists: JsonElement): Unit = error("Not exercised")
     override suspend fun exportPlaylistsJson(): JsonElement = error("Not exercised")
+    override suspend fun exportPlaylistsWithCredentials(): JsonElement = error("Not exercised")
     override suspend fun exportProviderConfigJson(): JsonElement = error("Not exercised")
 }
 internal class FakeDocuments : SettingsDocuments {

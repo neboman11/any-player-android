@@ -9,6 +9,7 @@ import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.Track
 import com.anyplayer.android.data.catalog.CatalogRepository
 import com.anyplayer.android.data.playlists.PlaylistRepository
+import com.anyplayer.android.data.playlists.PlaylistRow
 import com.anyplayer.android.playback.PlaybackEngine
 import com.anyplayer.android.ui.components.ComputeDispatcher
 import com.anyplayer.android.ui.components.PlaylistChoice
@@ -97,7 +98,7 @@ class SearchViewModel @Inject constructor(
     val messages: Flow<String> = _messages.receiveAsFlow()
 
     private val tableController = TrackTableController(
-        savedStateHandle, "search_track", trackResults, viewModelScope, computeDispatcher,
+        savedStateHandle, "search_track", trackResults.map { it.map(::PlaylistRow) }, viewModelScope, computeDispatcher,
     )
 
     val state: StateFlow<SearchUi> = combine(

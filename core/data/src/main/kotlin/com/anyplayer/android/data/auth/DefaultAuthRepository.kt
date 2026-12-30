@@ -30,7 +30,9 @@ class DefaultAuthRepository @Inject constructor(
     private suspend fun connect(source: SourceType, url: String, token: String, pageSize: Int): ProviderConnectionProfile {
         require(url.trim().trimEnd('/').isNotBlank()) { "Server URL is required" }
         require(token.trim().isNotBlank()) { if (source == SourceType.JELLYFIN) "Jellyfin API key is required" else "Plex token is required" }
-        val trimmedUrl = url.trim().trimEnd('/')
+        // A token in the address is not used, and a password only for a proxy in front of Plex.
+        val trimmedUrl = (if (source == SourceType.PLEX) serverAddressWithLogin(url) else serverAddress(url)).trimEnd('/')
+        require(trimmedUrl.isNotBlank()) { "Server URL is not valid" }
         val normalizedUrl = if (trimmedUrl.startsWith("http://", true) || trimmedUrl.startsWith("https://", true))
             trimmedUrl else "https://$trimmedUrl"
         val connection = StoredConnection(source, serverUrl = normalizedUrl, token = token.trim(),

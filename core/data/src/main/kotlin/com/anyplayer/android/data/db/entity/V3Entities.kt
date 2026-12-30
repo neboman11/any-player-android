@@ -1,6 +1,7 @@
 package com.anyplayer.android.data.db.entity
 
 import androidx.room.Entity
+import androidx.room.ColumnInfo
 import androidx.room.PrimaryKey
 import com.anyplayer.android.core.model.SourceType
 
@@ -10,6 +11,7 @@ data class QueueEntryEntity(
     @PrimaryKey val uid: Long,
     val seq: Int,
     val trackJson: String,
+    @ColumnInfo(defaultValue = "0") val linkedToNext: Boolean = false,
 )
 
 /**
@@ -41,7 +43,8 @@ data class CachedPlaylistEntity(
     val updatedAtMs: Long,
 )
 
-/** `ownerKey` = `p:<source>:<playlistId>` (provider) or `u:<unionId>` (union materialization). */
+/** `ownerKey` = `p:<source>:<playlistId>` (provider), `u:<unionId>` (union materialization) or
+ * `s:<source>:<connection>:<songId>` (one song found by its id). */
 @Entity(tableName = "cached_tracks", primaryKeys = ["ownerKey", "position"])
 data class CachedTrackEntity(
     val ownerKey: String,

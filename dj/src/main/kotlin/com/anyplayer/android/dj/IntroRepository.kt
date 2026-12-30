@@ -3,20 +3,31 @@ package com.anyplayer.android.dj
 import com.anyplayer.android.core.model.AppJson
 import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.core.model.songKey
 import com.anyplayer.android.data.auth.ConnectionStore
 import com.anyplayer.android.data.net.await
+import com.anyplayer.android.data.providers.StreamLookup
+import com.anyplayer.android.data.settings.PlayerSettingsStore
 import com.anyplayer.android.data.settings.SyncSettingsStore
 import com.anyplayer.android.playback.backend.StreamHeaders
+import java.io.IOException
 import java.net.URI
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -59,6 +70,8 @@ class IntroRepository internal constructor(
     private val sync: SyncSettingsStore,
     private val connections: ConnectionStore,
     private val streamHeaders: StreamHeaders,
+    private val streams: StreamLookup,
+    private val player: PlayerSettingsStore,
     private val diagnostics: DjDiagnostics,
 ) {
     private val client = http.newBuilder().readTimeout(2, TimeUnit.MINUTES).callTimeout(2, TimeUnit.MINUTES)
@@ -72,15 +85,49 @@ class IntroRepository internal constructor(
         val headers: Map<String, String>,
     )
 
+    /**
+     * This is the only request that gives the sync server credentials of a music server: the server fetches
+     * the audio itself, with the same credentials the app's player uses. It only gets them while the AI DJ is
+     * on; without them it can still answer for songs it has analysed before.
+     */
     suspend fun lookup(track: Track): IntroInfo? = request("lookup") { account ->
-        val url = track.url?.trim()?.let(::parseUri)?.takeIf {
-            it.rawAuthority != null && (it.scheme.equals("http", true) || it.scheme.equals("https", true))
+        if (!player.awaitLoaded().aiDjEnabled) send(account, track, null, emptyMap())
+        else whileAllowed(account) {
+            val url = address(track)
+            val headers = url?.let { connections.awaitLoaded(); streamHeaders.forUrl(it.toString()) }.orEmpty()
+            // All of this can take a while, so what the user wants is asked again right before it is sent.
+            if (isAllowed(account)) send(account, track, url, headers) else null
         }
-        // The server fetches the audio itself, with the same credentials the app's player uses.
-        val headers = url?.let { connections.awaitLoaded(); streamHeaders.forUrl(it.toString()) }.orEmpty()
+    }
+
+    private suspend fun send(account: DjAccount, track: Track, url: URI?, headers: Map<String, String>): IntroInfo? {
         val body = Json.encodeToString(Lookup(introTrackKey(track), track.title, track.artist, url?.toString(), headers))
-        client.newCall(account.request("v1/dj-intros/lookup").post(body.toRequestBody(JSON)).build()).await().use {
+        return client.newCall(account.request("v1/dj-intros/lookup").post(body.toRequestBody(JSON)).build()).await().use {
             it.decode<IntroInfo>()
+        }
+    }
+
+    /** Whether [account] may still get credentials: the AI DJ is on, and it is the sync server the user has set. */
+    private suspend fun isAllowed(account: DjAccount) = player.settings.value.aiDjEnabled && sync.djAccount() == account
+
+    /** Cancels [lookup], also when it waits for an answer, as soon as it is not allowed any more. Null then. */
+    private suspend fun whileAllowed(account: DjAccount, lookup: suspend () -> IntroInfo?): IntroInfo? = coroutineScope {
+        val work = async { lookup() }
+        val watch = launch {
+            merge(player.settings, sync.preferences).first { !isAllowed(account) }
+            work.cancel()
+        }
+        try { work.await() } catch (e: CancellationException) { ensureActive(); null } finally { watch.cancel() }
+    }
+
+    /** Songs from other devices have no address that works here, so it comes from this device's own connection. */
+    private suspend fun address(track: Track): URI? {
+        val url = if (!streams.needsLookup(track)) track.url else
+            try { streams.url(track.songKey()) } catch (_: IOException) { null }
+        // The login of a proxy in front of Plex, which queues of older versions can hold, is not for the sync server.
+        val address = if (track.source == SourceType.PLEX) url?.trim()?.toHttpUrlOrNull()?.newBuilder()?.username("")?.password("")?.build()?.toString() else url
+        return address?.trim()?.let(::parseUri)?.takeIf {
+            it.rawAuthority != null && (it.scheme.equals("http", true) || it.scheme.equals("https", true))
         }
     }
 

@@ -2,6 +2,8 @@ package com.anyplayer.android.data.auth
 
 import com.anyplayer.android.core.model.ProviderConnectionProfile
 import com.anyplayer.android.core.model.SourceType
+import com.anyplayer.android.core.model.isSameServer
+import com.anyplayer.android.core.model.serverAddress
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
 
@@ -23,6 +25,19 @@ data class StoredConnection(
     val playlistPageSize: Int = DEFAULT_PAGE_SIZE,
     val jellyfinUserId: String? = null,
 ) {
+    /**
+     * With the server address [received] from another device or a file. A sign-in is only for the server it was made
+     * with, so another address changes nothing while there is one: the user has to sign in there. Null then.
+     */
+    fun withServer(received: String?): StoredConnection? {
+        val address = received?.let(::serverAddress)
+        return when {
+            address.isNullOrBlank() || serverUrl?.let { isSameServer(it, address) } == true -> this
+            token.isNullOrBlank() -> copy(serverUrl = address)
+            else -> null
+        }
+    }
+
     companion object {
         const val DEFAULT_PAGE_SIZE = 300
     }
@@ -69,3 +84,7 @@ interface AuthRepository {
     /** Legacy `isSourceConnected`: null/CUSTOM/ALL → true; fails open on errors. */
     fun isSourceConnected(source: SourceType?): Boolean
 }
+
+/** The addresses of the media servers this device is signed in to. */
+fun Map<SourceType, StoredConnection>.mediaServers(): List<String> = listOf(SourceType.JELLYFIN, SourceType.PLEX)
+    .mapNotNull { source -> this[source]?.takeIf { !it.token.isNullOrBlank() }?.serverUrl?.takeIf(String::isNotBlank) }

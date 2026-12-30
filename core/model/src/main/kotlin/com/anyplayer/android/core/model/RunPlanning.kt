@@ -19,6 +19,9 @@ fun backendFor(track: Track): BackendKind {
     return if (scheme != null && scheme in EXO_SCHEMES) BackendKind.EXO else BackendKind.UNPLAYABLE
 }
 
+/** [backendFor] its track, except that a stream URL still to be looked up counts as there. */
+fun backendFor(entry: QueueEntry): BackendKind = if (entry.lookUpStream) BackendKind.EXO else backendFor(entry.track)
+
 /**
  * DJ voice played on a separate player, at the user's volume, around the break before [targetUid].
  *
@@ -59,15 +62,18 @@ sealed interface PlanItem {
 /**
  * A play-order slice owned by one backend: [kind] is EXO or SPOTIFY, never UNPLAYABLE.
  * Break items only appear in EXO runs.
+ *
+ * [blockEndUid] is the run's last song of the block it starts in, or null when that block is a
+ * single song. A run can start at a block's last song, where the items alone no longer show it.
  */
-data class Run(val kind: BackendKind, val items: List<PlanItem>)
+data class Run(val kind: BackendKind, val items: List<PlanItem>, val blockEndUid: Long? = null)
 
 /** The single-item EXO run that plays [pendingBreak] at a SPOTIFY run boundary. */
 fun breakRun(pendingBreak: PendingBreak): Run =
     Run(BackendKind.EXO, listOf(PlanItem.Break(pendingBreak.breakId, pendingBreak.audioUri, pendingBreak.overlay)))
 
 /**
- * Plans the run starting at [fromOrderPos], without wrapping, at most [maxItems] items.
+ * Plans the run starting at [fromOrderPos], without wrapping, extending [maxItems] to a block boundary.
  * UNPLAYABLE entries are skipped (also before the first item) and never end a run; the run's
  * kind is that of its first playable entry and it ends at the first playable entry of another
  * kind. Returns null when no playable entry exists at or after [fromOrderPos].
@@ -75,22 +81,30 @@ fun breakRun(pendingBreak: PendingBreak): Run =
  * With a [pendingBreak], an EXO run splices the break right before `beforeUid`; a SPOTIFY run
  * stops before `beforeUid` (unless it is the run's first item — the engine plays [breakRun]
  * before starting a run at the break target).
+ *
+ * [shouldSkip] leaves songs out; a run never goes on to a song of [stopAt], where playback has to pause.
  */
 fun planRun(
     state: QueueState,
     fromOrderPos: Int,
     pendingBreak: PendingBreak?,
     maxItems: Int = 50,
+    shouldSkip: (orderPos: Int) -> Boolean = { false },
+    stopAt: (orderPos: Int) -> Boolean = { false },
 ): Run? {
     require(maxItems > 0) { "maxItems must be positive" }
     if (fromOrderPos < 0) return null
     var kind: BackendKind? = null
     val items = ArrayList<PlanItem>()
     var pos = fromOrderPos
-    while (pos < state.order.size && items.size < maxItems) {
+    val blockEnd = if (fromOrderPos in state.order.indices) state.blockEnd(fromOrderPos) else -1
+    val repeatEnd = if (state.repeat == RepeatMode.ONE && blockEnd > state.blockStart(fromOrderPos)) blockEnd else state.order.lastIndex
+    while (pos < state.order.size && pos <= repeatEnd &&
+        (items.size < maxItems || !state.isBlockStart(pos))) {
+        if (items.isNotEmpty() && stopAt(pos)) break
         val entry = state.entryAt(pos)
-        val entryKind = backendFor(entry.track)
-        if (entryKind == BackendKind.UNPLAYABLE) {
+        val entryKind = backendFor(entry)
+        if (entryKind == BackendKind.UNPLAYABLE || shouldSkip(pos)) {
             pos++
             continue
         }
@@ -106,5 +120,17 @@ fun planRun(
         items.add(PlanItem.Song(entry, pos))
         pos++
     }
-    return kind?.let { Run(it, items) }
+    return kind?.let { Run(it, items, blockEndUid(state, items)) }
+}
+
+private fun blockEndUid(state: QueueState, items: List<PlanItem>): Long? {
+    val first = items.firstNotNullOfOrNull { it as? PlanItem.Song } ?: return null
+    val end = state.blockEnd(first.orderPos)
+    if (state.blockStart(first.orderPos) == end) return null
+    var last = first
+    for (item in items) if (item is PlanItem.Song) {
+        if (item.orderPos > end) break
+        last = item
+    }
+    return last.entry.uid
 }

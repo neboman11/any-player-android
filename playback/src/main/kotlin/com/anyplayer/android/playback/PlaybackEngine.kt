@@ -5,6 +5,7 @@ import com.anyplayer.android.core.model.PlaybackStateType
 import com.anyplayer.android.core.model.QueueState
 import com.anyplayer.android.core.model.RepeatMode
 import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.playback.backend.ItemKey
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -28,7 +29,10 @@ data class PlayerState(
     val disabledReason: String? = null,
     /** Non-null while a DJ break plays (cursor stays on the pre-break song). */
     val activeBreak: ActiveBreak? = null,
-)
+) {
+    /** The song or DJ break that [anchorPositionMs] is a position in. */
+    val currentItem: ItemKey? get() = activeBreak?.let { ItemKey.Break(it.breakId) } ?: currentUid?.let(ItemKey::Song)
+}
 
 data class ActiveBreak(val breakId: String, val durationMs: Long)
 
@@ -43,6 +47,7 @@ sealed interface EngineEvent {
     data class BreakDropped(val breakId: String) : EngineEvent
     /** What a break's voice did (started, finished, stopped early and why), for the AI DJ log. */
     data class BreakVoice(val note: String) : EngineEvent
+    data class Notice(val message: String) : EngineEvent
     data object QueueReplaced : EngineEvent
 }
 
@@ -66,15 +71,29 @@ interface PlaybackEngine {
     /** Suspends until the persisted queue was restored (or there was nothing to restore). */
     suspend fun awaitRestored()
 
-    fun setQueue(tracks: List<Track>, startIndex: Int = 0, autoPlay: Boolean = true, origin: ChangeOrigin = ChangeOrigin.USER)
+    /**
+     * [links] holds each index in [tracks] whose song is paired with the next one. A USER start
+     * begins at the first song of the pair; other origins keep the exact [startIndex].
+     */
+    fun setQueue(tracks: List<Track>, startIndex: Int = 0, autoPlay: Boolean = true, origin: ChangeOrigin = ChangeOrigin.USER,
+        links: Set<Int> = emptySet(), randomStart: Boolean = true)
+    /**
+     * Makes the queue entry [uid], another copy of the current song, the current one: only what comes
+     * before and after changes, the song plays on. False, and nothing changes, when [uid] is not such a copy
+     * or the player is not known to be at the current song (any more).
+     */
+    suspend fun moveToCopy(uid: Long, origin: ChangeOrigin): Boolean
+    /** Other details and addresses for the songs of the queue, in its insertion order. Never interrupts the current song. */
+    fun updateTracks(tracks: List<Track>, origin: ChangeOrigin)
     fun playNext(track: Track)
-    fun playEntry(uid: Long)
+    fun playEntry(uid: Long, autoPlay: Boolean = true)
     fun play(origin: ChangeOrigin = ChangeOrigin.USER)
     fun pause(origin: ChangeOrigin = ChangeOrigin.USER)
     fun togglePlayPause()
     fun next()
     fun previous()
-    fun seekTo(ms: Long, origin: ChangeOrigin = ChangeOrigin.USER)
+    /** With an [item], only while that is still the current one. */
+    fun seekTo(ms: Long, origin: ChangeOrigin = ChangeOrigin.USER, item: ItemKey? = null)
     fun setVolume(percent: Int, origin: ChangeOrigin = ChangeOrigin.USER)
     fun setShuffle(on: Boolean, origin: ChangeOrigin = ChangeOrigin.USER)
     fun setRepeat(mode: RepeatMode, origin: ChangeOrigin = ChangeOrigin.USER)

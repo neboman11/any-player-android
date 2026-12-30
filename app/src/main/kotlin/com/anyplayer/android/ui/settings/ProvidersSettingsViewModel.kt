@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.anyplayer.android.core.model.ProviderConnectionProfile
 import com.anyplayer.android.core.model.SourceType
+import com.anyplayer.android.core.model.serverAddress
 import com.anyplayer.android.data.auth.AuthRepository
 import com.anyplayer.android.data.auth.ConnectionStore
 import com.anyplayer.android.data.auth.SpotifyAuthSessionStore
@@ -199,4 +200,4 @@ class ProvidersSettingsViewModel @Inject constructor(
 
 internal fun providerConnectionTooltip(profile: ProviderConnectionProfile): String = if (profile.source == SourceType.SPOTIFY) {
     "Connected • ${when (profile.isPremium) { true -> "Premium"; false -> "Free"; null -> "Tier unknown" }} • ${when (profile.playbackReady) { true -> "Playback ready"; false -> "Playback setup needed"; null -> "Playback status unknown" }}"
-} else "Connected" + (profile.serverUrl?.takeIf(String::isNotBlank)?.let { " • $it" } ?: "")
+} else "Connected" + (profile.serverUrl?.let(::serverAddress)?.takeIf(String::isNotBlank)?.let { " • $it" } ?: "")

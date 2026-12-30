@@ -58,6 +58,24 @@ class SpotifyPlayerApiTest {
         }
     }
 
+    /** The end of a run depends on the difference between "nothing plays" and "Spotify did not say". */
+    @Test fun aFailedStateRequestIsNotAnEmptyState() = runTest {
+        MockWebServer().use { server ->
+            val api = OkHttpSpotifyPlayerApi(OkHttpClient(), Tokens(), Connections(), server.url("/v1/"))
+            for (nothing in listOf(MockResponse().setResponseCode(204), MockResponse())) {
+                server.enqueue(nothing)
+                assertNull(api.playbackState())
+            }
+            for ((response, status) in listOf(MockResponse().setResponseCode(503) to 503, MockResponse().setResponseCode(429) to 429, MockResponse().setBody("<html>") to null)) {
+                server.enqueue(response)
+                val failure = try { api.playbackState(); null } catch (e: SpotifyCommandException) { e }
+                assertEquals(status, requireNotNull(failure).httpStatus)
+            }
+            server.enqueue(MockResponse().setResponseCode(503))
+            assertEquals(emptyList<SpotifyDevice>(), api.devices())
+        }
+    }
+
     @Test fun unauthorized_refreshesAndRetriesExactlyOnce() = runTest {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setResponseCode(401))

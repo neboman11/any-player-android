@@ -26,6 +26,7 @@ data class AnyPlayerStateData(
     val columnPreferences: Map<String, ColumnPreferences> = emptyMap(),
     val connections: Map<SourceType, ExportedConnection> = emptyMap(),
     val playbackState: PlaybackStatus? = null,
+    val playlistLinks: List<PlaylistSongLink> = emptyList(),
 )
 @Serializable
 data class ExportedConnection(

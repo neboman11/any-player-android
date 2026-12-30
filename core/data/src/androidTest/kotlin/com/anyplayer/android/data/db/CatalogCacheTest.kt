@@ -27,6 +27,22 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 @RunWith(AndroidJUnit4::class)
 class CatalogCacheTest {
     private fun database() = Room.inMemoryDatabaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, AppDatabase::class.java).build()
+    @Test fun songsFoundByIdAreKeptUntilTheCacheIsCleared() = runBlocking {
+        val db = database()
+        try {
+            val cache = RoomSongCache(db)
+            val track = Track("7", "Song", "Artist", source = SourceType.PLEX, url = "http://plex/7")
+            cache.put(mapOf("s:PLEX:c:7" to track, "s:PLEX:c:8" to track.copy(id = "8")), 100)
+            db.catalogCacheDao().replacePlaylists(SourceType.PLEX, emptyList())
+            assertEquals(track, cache.get("s:PLEX:c:7")!!.track)
+            assertEquals(100L, cache.get("s:PLEX:c:7")!!.updatedAtMs)
+            cache.remove(listOf("s:PLEX:c:8"))
+            assertNull(cache.get("s:PLEX:c:8"))
+            db.catalogCacheDao().clearProviders()
+            assertNull(cache.get("s:PLEX:c:7"))
+            assertNull(db.catalogCacheDao().owner("s:PLEX:c:7"))
+        } finally { db.close() }
+    }
     @Test fun replacingProviderListRemovesOnlyDisappearedTrackOwners() = runBlocking {
         val db = database()
         try {

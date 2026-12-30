@@ -51,6 +51,22 @@ class DesktopFixtureGeneratorTransferTest {
         ),
     )
 
+    private fun pairedState(): AnyPlayerStateData {
+        val data = rich(true)
+        return data.copy(
+            customPlaylists = data.customPlaylists + CustomPlaylist("z1", "Paired", createdAt = time, updatedAt = time,
+                trackCount = 2, playlistType = PlaylistType.STANDARD),
+            playlistTracks = data.playlistTracks + listOf(
+                PlaylistTrack("row-3", "z1", SourceType.PLEX, "a", 0, time, "A", "Artist"),
+                PlaylistTrack("row-4", "z1", SourceType.PLEX, "b", 1, time, "B", "Artist"),
+            ),
+            playlistLinks = listOf(
+                PlaylistSongLink("z1", SourceType.PLEX, "a", SourceType.PLEX, "b"),
+                PlaylistSongLink("p1", SourceType.SPOTIFY, "4uLU6hMCjMI75M1A2tKUQC", SourceType.CUSTOM, "c1"),
+            ),
+        )
+    }
+
     /** Exactly as [LegacyStateTransfer.export] builds the envelope. */
     private fun envelope(data: AnyPlayerStateData, appVersion: String = "1.2.3"): Pair<AnyPlayerStateEnvelope, String> {
         val seed = AnyPlayerStateEnvelope(createdAt = time, sourceApp = SourceAppInfo("android", appVersion), data = data, integrity = Integrity(""))
@@ -66,6 +82,7 @@ class DesktopFixtureGeneratorTransferTest {
             Triple("playback_minimal", AnyPlayerStateData(playbackState = PlaybackStatus(PlaybackStateType.IDLE, false, RepeatMode.OFF, 100, position = 0, duration = 0, queue = emptyList())), null),
             Triple("private_rich", rich(true), "pässwörd 🔑"),
             Triple("private_empty", AnyPlayerStateData(), "secret"),
+            Triple("playlist_links", pairedState(), null),
         ).map { (name, data, passphrase) ->
             val (env, integrityInput) = envelope(data)
             val json = AppJson.encodeToString(env)
@@ -98,6 +115,11 @@ class DesktopFixtureGeneratorTransferTest {
             "union_distinct" to listOf(ConfigCustomPlaylist(
                 ConfigPlaylistEntry("u1", "Union", "desc\n", "https://img/u", 1, 2, 0, "union", true),
                 unionSources = listOf(ConfigUnionSource(1, "u1", "jellyfin", "jf", 0, 5), ConfigUnionSource(2, "u1", "custom", "p1", 1, 6)))),
+            "playlist_pairs" to listOf(ConfigCustomPlaylist(
+                ConfigPlaylistEntry("p1", "Paired", createdAt = 1, updatedAt = 2, trackCount = 2, playlistType = "standard"),
+                tracks = listOf(ConfigTrack(1, "p1", "plex", "a", 0, 1, "A", "Artist"),
+                    ConfigTrack(2, "p1", "spotify", "b", 1, 1, "B", "Artist")),
+                pairs = listOf(ConfigSongPair("plex", "a", "spotify", "b")))),
         ).map { (name, entries) ->
             val json = syncJson.encodeToString(list, entries)
             assertEquals(entries, syncJson.decodeFromString(list, json))

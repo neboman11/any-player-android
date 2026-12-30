@@ -7,8 +7,8 @@ import com.anyplayer.android.dj.PreparationStatus
 /**
  * Where the next AI DJ break sits in "Up Next".
  *
- * [songsAway] is the number of upcoming songs before the break (0 = right after the current
- * song); null when no break is scheduled. The entry is shown only when [showEntries] is set.
+ * [songsAway] is the number of upcoming blocks before the break, where a single song is a block too
+ * (0 = right after the current block); null when no break is scheduled. The entry is shown only when [showEntries] is set.
  * [shape] describes a ready break.
  */
 @Immutable

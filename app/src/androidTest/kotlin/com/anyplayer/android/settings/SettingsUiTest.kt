@@ -4,6 +4,7 @@ import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import android.content.Context
+import androidx.activity.compose.setContent
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.media3.session.MediaController
@@ -56,6 +57,10 @@ class SettingsUiTest {
     @Inject lateinit var playlists: PlaylistRepository
     @Inject lateinit var database: AppDatabase
     @Inject lateinit var dj: Provider<DjController>
+    @Inject lateinit var transfer: com.anyplayer.android.data.transfer.StateTransfer
+    @Inject lateinit var config: com.anyplayer.android.data.transfer.ConfigFiles
+    @Inject lateinit var documents: com.anyplayer.android.ui.settings.SettingsDocuments
+    @Inject lateinit var importStatus: com.anyplayer.android.sync.SyncImportStatus
     private lateinit var server: FakeSyncServer
     private var activity: ActivityScenario<MainActivity>? = null
     private var controller: MediaController? = null
@@ -198,21 +203,140 @@ class SettingsUiTest {
         seedServerPlaylist("Replacement")
         openSettings()
         click("Force Pull from Server")
-        status("Confirm playlist overwrite")
+        status(QUESTION)
         click("Cancel")
-        absent("Confirm playlist overwrite")
+        absent(QUESTION)
         assertEquals(listOf(local.id), playlists.customPlaylists.first().map { it.id })
         assertEquals(1, server.server.requestsTo("/v1/snapshot").size)
         click("Force Pull from Server")
-        status("Confirm playlist overwrite")
-        click("Continue")
+        status(QUESTION)
+        click("Keep server playlists")
         status("Sync pull complete.")
         assertEquals(listOf("Replacement"), playlists.customPlaylists.first().map { it.name })
-        // Each attempt checks the merge; only Continue performs the final, forced pull.
+        // Each attempt checks the merge; only the answer performs the final, forced pull.
         assertEquals(3, server.server.requestsTo("/v1/snapshot").size)
         compose.onNodeWithTag("tab_PLAYLISTS").performClick()
         status("Replacement")
         absent("Local only")
+    }
+
+    @Test fun everyTabShowsExactlyOneOfTwoOpenQuestions() = runBlocking {
+        val states = kotlinx.coroutines.flow.MutableStateFlow(com.anyplayer.android.data.sync.SyncUiState())
+        val engine = object : SyncEngine {
+            override val state = states
+            override fun start() = Unit
+            override fun connect() = Unit
+            override fun pull() = Unit
+            override fun resolveConflict(question: Long, useLocal: Boolean) = close(question)
+            override fun dismissConflict(question: Long) = close(question)
+            private fun close(question: Long) { states.value = states.value.run {
+                copy(conflictQuestion = conflictQuestion.takeIf { it != question }, playlistQuestion = playlistQuestion.takeIf { it != question }) } }
+        }
+        openSettings()
+        var id = 0L
+        for (tab in listOf("GENERAL", "PROVIDERS", "AI_DJ")) for (answer in listOf("Cancel", "Keep This Device")) {
+            activity!!.onActivity { host ->
+                val general = com.anyplayer.android.ui.settings.GeneralSettingsViewModel(syncSettings, playerSettings, engine,
+                    this@SettingsUiTest.engine.get(), transfer, config, documents, importStatus)
+                host.setContent { com.anyplayer.android.ui.settings.SettingsScreen(general = general) }
+            }
+            compose.onNodeWithTag("settings_tab_$tab").performClick()
+            states.value = states.value.copy(playlistQuestion = ++id, conflictQuestion = null)
+            status(QUESTION)
+            states.value = states.value.copy(conflictQuestion = ++id)
+            status("Sync server already has data")
+            absent(QUESTION)
+            click(answer)
+            status(QUESTION)
+            absent("Sync server already has data")
+            click("Keep server playlists")
+            absent(QUESTION)
+        }
+    }
+
+    /** Nothing of either question is out of reach with the largest text on a low screen. */
+    @Test fun questionsCanBeReadAndAnsweredWithLargeTextOnALowScreen() = runBlocking {
+        val automation = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().uiAutomation
+        fun shell(command: String) = android.os.ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command)).use { String(it.readBytes()) }
+        playlists.create("Phone mix", PlaylistType.STANDARD)
+        seedServerPlaylist("Server mix")
+        try {
+            for (size in listOf("1080x1650", "1650x950")) {
+                shell("settings put system font_scale 2.0"); shell("wm size $size")
+                openSettings()
+                compose.waitUntil(30_000) { Device.context.resources.configuration.fontScale == 2f }
+                fun readable(buttons: List<String>, lastWords: String) {
+                    for (button in buttons) compose.onNodeWithText(button).assertIsDisplayed().assertHasClickAction()
+                    val text = compose.onNodeWithText(lastWords, substring = true)
+                    // A long drag ends at the last line, whose glyphs must lie inside the visible part.
+                    text.performScrollTo().assertIsDisplayed()
+                    repeat(4) { text.performTouchInput { swipeUp() } }
+                    compose.waitForIdle()
+                    val layout = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+                    val node = text.fetchSemanticsNode()
+                    node.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action!!(layout)
+                    val lastLineTop = node.positionInWindow.y + layout.single().getLineTop(layout.single().lineCount - 1)
+                    val lastLineBottom = node.positionInWindow.y + layout.single().getLineBottom(layout.single().lineCount - 1)
+                    assertTrue("$size: $lastLineTop..$lastLineBottom in ${node.boundsInWindow}",
+                        lastLineTop >= node.boundsInWindow.top - 1 && lastLineBottom <= node.boundsInWindow.bottom + 1)
+                }
+                for (answer in listOf("Cancel", "Keep this device's playlists", "Keep server playlists")) {
+                    seedServerPlaylist("Server mix $size $answer")
+                    playlists.rename(playlists.customPlaylists.first().first().id, "Phone mix $size $answer")
+                    click("Force Pull from Server")
+                    status(QUESTION)
+                    readable(listOf("Cancel", "Keep this device's playlists", "Keep server playlists"), "will be replaced.")
+                    compose.onNodeWithText(answer).performClick()
+                    absent(QUESTION)
+                    awaitUntil { sync.get().state.value.run { !inProgress && playlistSyncPaused == (answer == "Cancel") } }
+                }
+                for (answer in listOf("Cancel", "Keep This Device", "Use Server Data")) {
+                    seedServerPlaylist("Other $size $answer")
+                    playlists.rename(playlists.customPlaylists.first().first().id, "Phone $size $answer")
+                    click("Connect")
+                    status("Sync server already has data")
+                    readable(listOf("Cancel", "Keep This Device", "Use Server Data"), "(overwrites this device)?")
+                    compose.onNodeWithText(answer).performClick()
+                    absent("Sync server already has data")
+                    awaitUntil { !sync.get().state.value.inProgress }
+                }
+                activity!!.close()
+            }
+        } finally {
+            shell("wm size reset"); shell("settings put system font_scale 1.0")
+        }
+    }
+
+    /** The dialog was read before the server changed, so its buttons must not decide about the new data. */
+    @Test fun anAnswerToAnOutdatedDialogReplacesNothingAndAsksAgain() = runBlocking {
+        syncSettings.update { it.copy(syncAppState = false, syncProviderConfiguration = false, syncSettings = false) }
+        playlists.create("Phone mix", PlaylistType.STANDARD)
+        openSettings()
+        click("Connect")
+        status("Connected. Pushed local data to server.")
+        val socket = server.awaitSocket()
+        awaitUntil { sync.get().state.value.realtimeConnected }
+        server.namespaces["playlists"] = JsonArray(emptyList())
+        click("Force Pull from Server")
+        status(QUESTION)
+        val read = sync.get().state.value.playlistQuestion
+        assertNotNull(read)
+        seedServerPlaylist("Desktop meanwhile")
+        val phone = playlists.customPlaylists.first().single()
+        playlists.rename(phone.id, "Phone mix, edited")
+        server.publishFromOtherClient(socket, "playlists")
+        awaitUntil { sync.get().state.value.playlistQuestion.let { it != null && it != read } }
+        val writes = server.server.log.count { it.method == "PUT" }
+        for (answer in listOf("Keep server playlists", "Cancel")) {
+            click(answer)
+            if (answer == "Keep server playlists") compose.waitUntil(30_000) {
+                compose.onAllNodesWithText("The data has changed since your last answer", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals(listOf("Phone mix, edited"), playlists.customPlaylists.first().map { it.name })
+        }
+        absent(QUESTION)
+        assertEquals(writes, server.server.log.count { it.method == "PUT" })
+        assertTrue(server.namespaces["playlists"].toString().contains("Desktop meanwhile"))
     }
 
     @Test fun manualPullPreservesLocalOnlyEditsWithoutOverwriteDialog() = runBlocking {
@@ -225,7 +349,7 @@ class SettingsUiTest {
         playlists.create("Unpushed phone edit", PlaylistType.STANDARD)
         click("Force Pull from Server")
         status("Sync pull complete.")
-        absent("Confirm playlist overwrite")
+        absent(QUESTION)
         assertEquals(setOf("Agreed phone", "Unpushed phone edit"), playlists.customPlaylists.first().map { it.name }.toSet())
         assertTrue(server.server.requestsTo("/v1/snapshot").size > before)
         assertTrue(server.namespaces["playlists"].toString().contains("Unpushed phone edit"))
@@ -237,45 +361,61 @@ class SettingsUiTest {
         click("Connect")
         status("Connected. Pushed local data to server.")
         server.namespaces["playlists"] = JsonArray(emptyList())
-        sync.get().pull(false)
+        sync.get().pull()
         status("Sync cancelled: playlist overwrite requires confirmation.")
         assertEquals(listOf("Keep after reset"), playlists.customPlaylists.first().map { it.name })
+        status(QUESTION)
+        click("Cancel")
+        absent(QUESTION)
         click("Force Pull from Server")
-        status("Confirm playlist overwrite")
+        status(QUESTION)
         assertEquals(listOf("Keep after reset"), playlists.customPlaylists.first().map { it.name })
         click("Cancel")
         assertEquals(listOf("Keep after reset"), playlists.customPlaylists.first().map { it.name })
     }
 
 
-    @Test fun realtimeResetWaitsForOwnPullAndKeepDeviceRestoresServer() = runBlocking {
+    @Test fun aQuestionFromAnotherDeviceIsAnnouncedAndWaitsInSettings() = runBlocking {
         syncSettings.update { it.copy(syncAppState = false, syncProviderConfiguration = false, syncSettings = false) }
         playlists.create("Keep phone after reset", PlaylistType.STANDARD)
         openSettings()
         click("Connect")
         status("Connected. Pushed local data to server.")
         val socket = server.awaitSocket()
+        awaitUntil { sync.get().state.value.realtimeConnected }
+        compose.onNodeWithTag("settings_tab_PROVIDERS").performClick()
+        compose.onNodeWithTag("tab_PLAYLISTS").performClick()
         server.namespaces["playlists"] = JsonArray(emptyList())
         server.publishFromOtherClient(socket, "playlists")
-        awaitUntil { sync.get().state.value.playlistSyncPaused }
-        status("Playlist sync paused: confirm in Settings")
-        absent("Confirm playlist overwrite")
-        compose.onNodeWithTag("tab_PLAYLISTS").performClick()
+        status(PAUSED)
+        absent(PAUSED)
+        absent(QUESTION)
+        compose.onNodeWithTag("tab_SEARCH").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText(PAUSED).assertDoesNotExist()
+        // Settings opens on the tab it was left on.
         compose.onNodeWithTag("tab_SETTINGS").performClick()
-        absent("Confirm playlist overwrite")
-        click("Force Pull from Server")
-        status("Confirm playlist overwrite")
+        status(QUESTION)
         click("Cancel")
         awaitUntil { !sync.get().state.value.playlistConfirmationRequired }
         assertTrue(sync.get().state.value.playlistSyncPaused)
         compose.onNodeWithTag("tab_PLAYLISTS").performClick()
         compose.onNodeWithTag("tab_SETTINGS").performClick()
-        absent("Confirm playlist overwrite")
+        compose.onNodeWithTag("settings_tab_GENERAL").performClick()
+        absent(QUESTION)
         click("Force Pull from Server")
-        status("Confirm playlist overwrite")
+        status(QUESTION)
+        click("Cancel")
+        awaitUntil { !sync.get().state.value.playlistConfirmationRequired }
+        assertTrue(sync.get().state.value.playlistSyncPaused)
+        compose.onNodeWithTag("tab_PLAYLISTS").performClick()
+        compose.onNodeWithTag("tab_SETTINGS").performClick()
+        absent(QUESTION)
+        click("Force Pull from Server")
+        status(QUESTION)
         click("Keep this device's playlists")
         status("Pushed local data to server.")
-        absent("Confirm playlist overwrite")
+        absent(QUESTION)
         assertEquals(listOf("Keep phone after reset"), playlists.customPlaylists.first().map { it.name })
         assertTrue(server.namespaces["playlists"].toString().contains("Keep phone after reset"))
         assertFalse(sync.get().state.value.playlistSyncPaused)
@@ -549,5 +689,10 @@ class SettingsUiTest {
                 putJsonArray("union_sources") {}
             }
         }
+    }
+
+    private companion object {
+        const val QUESTION = "Which playlists do you want to keep?"
+        const val PAUSED = "Playlist sync is paused. Open Settings to choose which playlists to keep."
     }
 }

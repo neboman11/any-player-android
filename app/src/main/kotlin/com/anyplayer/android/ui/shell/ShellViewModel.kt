@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.anyplayer.android.core.model.PlaybackStateType
 import com.anyplayer.android.data.sync.AppStartup
+import com.anyplayer.android.playback.EngineEvent
 import com.anyplayer.android.playback.PlaybackEngine
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.stateIn
 
 @Immutable
@@ -38,6 +40,7 @@ class ShellViewModel @Inject constructor(
     private val engine: PlaybackEngine,
     private val startup: AppStartup,
     private val redirects: SpotifyRedirectHolder,
+    notices: SyncNotices,
 ) : ViewModel() {
     private val currentTrack = engine.queue.map { it.current?.track }.distinctUntilChanged()
     val miniPlayer = combine(currentTrack, engine.player) { track, player ->
@@ -53,6 +56,8 @@ class ShellViewModel @Inject constructor(
     val startupBanner = startup.status.map { StartupBannerUi(it.inProgress, it.message, it.warnings) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), StartupBannerUi())
     val spotifySettingsRequests = redirects.settingsRequests
+    val syncNotices = notices.messages
+    val playbackNotices = engine.events.filterIsInstance<EngineEvent.Notice>()
 
     fun retryStartup() = startup.retry()
     fun togglePlayback() = engine.togglePlayPause()

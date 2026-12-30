@@ -135,6 +135,7 @@ class DjCoordinator internal constructor(
             }
             is EngineEvent.TrackStarted -> Unit // queue cursor is the single counting source
             is EngineEvent.BreakVoice -> diagnostics.log("Playback", event.note)
+            is EngineEvent.Notice -> Unit
         }
     }
     private suspend fun prepare() {
@@ -159,7 +160,7 @@ class DjCoordinator internal constructor(
             var output: File? = null
             var undelivered: File? = null
             var undeliveredLead: File? = null
-            val intro = if (playerSettings.settings.value.djBlendIntros && backendFor(target.track) == BackendKind.EXO) {
+            val intro = if (playerSettings.settings.value.djBlendIntros && backendFor(target) == BackendKind.EXO) {
                 async { intros.lookup(target.track) }
             } else null
             val ending = previous?.takeIf { timed }?.let { async { intros.lookup(it.track) } }
@@ -282,13 +283,13 @@ class DjCoordinator internal constructor(
     /** The playable song right before [target] in play order. */
     private fun previousSong(q: QueueState, target: QueueEntry): QueueEntry? =
         (q.orderPosOfUid(target.uid) - 1 downTo 0).firstNotNullOfOrNull { pos ->
-            q.entryAt(pos).takeIf { backendFor(it.track) != BackendKind.UNPLAYABLE }
+            q.entryAt(pos).takeIf { backendFor(it) != BackendKind.UNPLAYABLE }
         }
     /** Whether a break between these songs is timed to the ending of [previous]. */
     private fun timesEnding(previous: QueueEntry, target: QueueEntry): Boolean {
         val settings = playerSettings.settings.value
         return (settings.djBlendIntros || settings.djTalkOverFades) &&
-            backendFor(previous.track) == BackendKind.EXO && backendFor(target.track) == BackendKind.EXO
+            backendFor(previous) == BackendKind.EXO && backendFor(target) == BackendKind.EXO
     }
     private fun writeOverlay(
         targetUid: Long, voice: File, lead: File, talkOverOnsetMs: Long?, previousUid: Long?, preRollMs: Long, trimMs: Long,

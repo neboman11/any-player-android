@@ -22,7 +22,19 @@ data class ConfigJellyfin(@SerialName("base_url") val baseUrl: String? = null)
 @Serializable
 data class ConfigPlex(@SerialName("base_url") val baseUrl: String? = null)
 @Serializable
-data class ConfigCustomPlaylist(val playlist: ConfigPlaylistEntry, val tracks: List<ConfigTrack> = emptyList(), @SerialName("union_sources") val unionSources: List<ConfigUnionSource> = emptyList())
+data class ConfigCustomPlaylist(
+    val playlist: ConfigPlaylistEntry,
+    val tracks: List<ConfigTrack> = emptyList(),
+    @SerialName("union_sources") val unionSources: List<ConfigUnionSource> = emptyList(),
+    val pairs: List<ConfigSongPair> = emptyList(),
+)
+@Serializable
+data class ConfigSongPair(
+    @SerialName("first_source") val firstSource: String,
+    @SerialName("first_track_id") val firstTrackId: String,
+    @SerialName("second_source") val secondSource: String,
+    @SerialName("second_track_id") val secondTrackId: String,
+)
 @Serializable
 data class ConfigPlaylistEntry(
     val id: String,

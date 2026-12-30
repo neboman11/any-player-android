@@ -7,7 +7,9 @@ import com.anyplayer.android.data.sync.StartupStatus
 import com.anyplayer.android.playback.ActiveBreak
 import com.anyplayer.android.playback.PlayerState
 import com.anyplayer.android.ui.shell.ShellViewModel
+import com.anyplayer.android.ui.settings.FakeSync
 import com.anyplayer.android.ui.shell.SpotifyRedirectHolder
+import com.anyplayer.android.ui.shell.SyncNotices
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
@@ -30,7 +32,7 @@ class ShellViewModelTest {
             override fun start() = Unit
             override fun retry() = Unit
         }
-        val vm = ShellViewModel(RecordingEngine(), startup, holder).also { viewModel = it }
+        val vm = ShellViewModel(RecordingEngine(), startup, holder, SyncNotices(FakeSync())).also { viewModel = it }
         val callback = "anyplayer://spotify-callback?code=code&state=state"
         val opened = mutableListOf<String>()
         val handled = mutableListOf<String>()
@@ -55,6 +57,28 @@ class ShellViewModelTest {
         assertEquals(listOf(callback, callback), late)
     }
 
+    /** The shell collects anew after a rotation, after leaving Settings and in a new activity. */
+    @Test fun everyPlaylistQuestionIsAnnouncedOnce() = runTest(dispatcher) {
+        val sync = FakeSync()
+        val notices = SyncNotices(sync)
+        val told = mutableListOf<String>()
+        fun collect() = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { notices.messages.toList(told) }
+        val first = collect()
+        assertTrue(told.isEmpty())
+        sync.askAboutPlaylists()
+        assertEquals(1, told.size)
+        assertTrue(told.single(), "paused" in told.single() && "Settings" in told.single())
+        sync.state.value = sync.state.value.copy(status = "Something else")
+        first.cancel(); collect()
+        assertEquals("the same question", 1, told.size)
+        sync.dismissConflict(sync.state.value.playlistQuestion!!)
+        assertEquals("cancelled", 1, told.size)
+        sync.askAboutPlaylists(); sync.askAboutPlaylists()
+        assertEquals("other questions", 3, told.size)
+        sync.askAboutEverything()
+        assertEquals("Connect has its own dialog", 3, told.size)
+    }
+
     @Test fun newestCallbackIsRetainedAndAStaleClaimCannotTakeIt() = runTest(dispatcher) {
         val holder = SpotifyRedirectHolder()
         holder.publish("first")
@@ -74,7 +98,7 @@ class ShellViewModelTest {
             override fun retry() { retries++ }
         }
         val engine = RecordingEngine()
-        val vm = ShellViewModel(engine, startup, SpotifyRedirectHolder()).also { viewModel = it }
+        val vm = ShellViewModel(engine, startup, SpotifyRedirectHolder(), SyncNotices(FakeSync())).also { viewModel = it }
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.miniPlayer.collect() }
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.startupBanner.collect() }
         runCurrent()

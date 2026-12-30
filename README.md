@@ -15,6 +15,44 @@ With a sync server set, the songs you play on any device are saved there and sho
 habits. History can be paused or cleared in the same place. Plays made in other apps, such
 as Spotify's own, are not included.
 
+## Paired songs
+
+In one of your own or combined playlists, open a song's menu and choose **Play right
+after this…**, then pick the song that should follow it. You can link more songs into
+a chain. Choose **Unpair** on a linked song to remove its links. Provider playlists
+cannot be paired directly; add their songs to a combined playlist instead. Pairing
+changes that playlist, not other playlists containing the same songs, and takes effect
+the next time you play it.
+
+A pair or chain plays as a block in order. Starting at either song starts the block
+from the beginning; shuffle moves whole blocks, skip moves to the next block, and
+previous returns to the beginning of the current block from a later song. Repeat one
+repeats the whole block. Add to Queue inserts after the current block, and AI DJ breaks
+do not interrupt it. Jellyfin and Plex songs in a pair are skipped while that provider is
+not connected; if no song of the pair can play, playback pauses as it does for a single
+song. Spotify and Jellyfin/Plex use different players, so a mixed pair
+may have a short gap.
+
+Desktop plays, shows and syncs pairs, but create and remove them on Android.
+
+Playlists synced from another device or read from a config file carry no stream addresses.
+Their Jellyfin and Plex songs play once that provider is connected: the app asks the server
+for each song by its id shortly before it plays. A song the server no longer has is skipped.
+
+## What leaves the device
+
+Sync, portable exports and config files hold addresses without tokens or passwords; each device
+uses its own connection to play the songs and show their pictures. If Plex is behind a proxy with a
+login, enter the address as `https://name:password@host`; the login goes only to that server. If a Plex or Jellyfin server
+address arrives this way and is not the server you are signed in to, the app keeps your server; to
+use the other one, connect to it in Settings. A private export also holds
+the tokens of your music servers, encrypted with your passphrase. Portable files exported by
+earlier versions may contain a Plex token: do not share those.
+
+While the AI DJ is on, the app sends the stream addresses of the songs that play, together with their Plex
+token or your Jellyfin sign-in, to your own sync server, which fetches them to find where the
+vocals start. Switching the AI DJ off also stops a request that is under way. With the AI DJ off, nothing sent to the sync server contains these credentials.
+
 ## Module layout
 
 | Module | Responsibility |
@@ -100,7 +138,7 @@ Spotify-only playback also keeps the media playback foreground service alive.
 
 V2 upgrades in place (`com.anyplayer.android`, versionCode 2), preserving playlists,
 provider credentials, sync settings, DJ files and export formats. Room migrates
-`any_player.db` from v1/v2 to v3 without destructive fallback; the encrypted legacy
+`any_player.db` to v5 without destructive fallback; the encrypted legacy
 queue is migrated once into Room plus plain non-secret playback settings. Restored
 playback is paused and does not take over a Spotify device until Play.
 

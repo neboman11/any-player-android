@@ -3,9 +3,11 @@ package com.anyplayer.android.playback.spotify
 import com.anyplayer.android.core.model.BackendKind
 import com.anyplayer.android.core.model.PlanItem
 import com.anyplayer.android.core.model.QueueEntry
+import com.anyplayer.android.core.model.QueueState
 import com.anyplayer.android.core.model.Run
 import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.core.model.planRun
 import com.anyplayer.android.playback.backend.BackendEvent
 import com.anyplayer.android.playback.backend.ItemKey
 import kotlinx.coroutines.CompletableDeferred
@@ -58,9 +60,126 @@ class SpotifyBackendTest {
     private fun run(vararg entries: QueueEntry) =
         Run(BackendKind.SPOTIFY, entries.mapIndexed { i, e -> PlanItem.Song(e, i) })
 
+    /** The run the engine plans when [cursor] is current. */
+    private fun planned(cursor: Int, vararg entries: QueueEntry): Run =
+        planRun(QueueState(entries.toList(), entries.indices.toList(), cursor), cursor, null)!!
+
     private fun TestScope.advance(ms: Long) {
         advanceTimeBy(ms)
         runCurrent()
+    }
+
+    @Test
+    fun linkedRunInstallsItsUrisInsteadOfAdoptingForeignContext() = runTest {
+        val e = env()
+        val a = e.entry(1, durationMs = 10_000).copy(linkedToNext = true)
+        val b = e.entry(2, durationMs = 10_000)
+        e.api.setPlaying(listOf(id(1), id(99)), 0, 1_000)
+        e.backend.load(1, planned(0, a, b), 0, 1_000, playWhenReady = true)
+        advance(10_000)
+        assertEquals(id(2), e.api.currentTrack())
+        assertEquals(listOf(1L, 2L), e.started())
+    }
+
+    @Test
+    fun autoplayAfterTheLastSong_isPausedBeforeTheRunEnds() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 10_000)), 0, 0, playWhenReady = true)
+        advance(9_990)
+        assertFalse("the last song is not cut", e.api.calls.contains("pause"))
+        e.api.playForeign("autoplay")
+        advance(1_000)
+        assertTrue(e.runEnded())
+        assertFalse(e.api.playbackState()!!.isPlaying)
+    }
+
+    @Test
+    fun lastSong_endsTheRunAtItsEndWithoutBeingCut() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 9_000), e.entry(2, durationMs = 10_000)), 0, 0, playWhenReady = true)
+        advance(18_990)
+        assertFalse(e.runEnded())
+        assertFalse("the last song is not cut", e.api.calls.contains("pause"))
+        advance(20)
+        assertTrue("no wait for the next poll", e.runEnded())
+        assertEquals(1, e.api.startCalls().size)
+    }
+
+    @Test
+    fun autoplay_isPausedRightAtTheEndOfTheLastSong() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 10_000)), 0, 0, playWhenReady = true)
+        advance(9_999)
+        e.api.playForeign("autoplay")
+        advance(10)
+        assertTrue(e.runEnded())
+        assertFalse(e.api.playbackState()!!.isPlaying)
+    }
+
+    @Test
+    fun lastSong_endFollowsSeekPauseAndResume() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 60_000)), 0, 0, playWhenReady = true)
+        advance(4_100)
+        e.backend.seekTo(ItemKey.Song(1), 50_000)
+        advance(3_000)
+        e.backend.pause()
+        advance(20_000)
+        assertFalse(e.runEnded())
+        e.backend.play()
+        advance(6_990)
+        assertFalse(e.runEnded())
+        assertFalse("only the user's pause", e.api.calls.count { it == "pause" } > 1)
+        advance(20)
+        assertTrue(e.runEnded())
+    }
+
+    @Test
+    fun lastSong_shortDelayOnTheDeviceMovesTheEndOnce() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 10_000)), 0, 0, playWhenReady = true)
+        advance(9_800)
+        e.api.setPlaying(listOf(id(1)), 0, 9_200) // the device lost 600 ms after the last report
+        advance(700)
+        assertFalse("still 100 ms to go", e.runEnded())
+        assertFalse(e.api.calls.contains("pause"))
+        advance(120)
+        assertTrue(e.runEnded())
+    }
+
+    @Test
+    fun lastSong_seekOnTheDeviceIsFollowed() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 10_000)), 0, 0, playWhenReady = true)
+        advance(9_800)
+        e.api.setPlaying(listOf(id(1)), 0, 5_000)
+        advance(4_990)
+        assertFalse(e.runEnded())
+        assertFalse(e.api.calls.contains("pause"))
+        advance(30)
+        assertTrue(e.runEnded())
+    }
+
+    @Test
+    fun lastSong_pausedOnTheDeviceShortlyBeforeItsEndStaysPaused() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 10_000)), 0, 0, playWhenReady = true)
+        advance(8_800)
+        e.api.externalPause()
+        advance(10_000)
+        assertFalse(e.runEnded())
+        assertTrue(e.playing().last().let { !it.isPlaying && it.byPlayer })
+    }
+
+    @Test
+    fun lastSongEndingWhileItIsPaused_endsTheRun() = runTest {
+        val e = env()
+        e.backend.load(1, run(e.entry(1, durationMs = 10_000)), 0, 0, playWhenReady = true)
+        advance(9_900)
+        e.api.setPlaying(listOf(id(1)), 0, 0, isPlaying = false)
+        e.backend.pause()
+        advance(11_000)
+        assertTrue(e.runEnded())
     }
 
     @Test
@@ -192,6 +311,34 @@ class SpotifyBackendTest {
     }
 
     @Test
+    fun updateUpcoming_songAddedAfterNextOne_reloadsAtTransitionOnlyWhenUnpaired() = runTest {
+        for (paired in listOf(true, false)) {
+            val e = env()
+            val a = e.entry(1, durationMs = 10_000).copy(linkedToNext = paired)
+            val b = e.entry(2, durationMs = 10_000)
+            val c = e.entry(3, durationMs = 10_000)
+            val x = e.entry(4, durationMs = 10_000)
+            e.backend.load(1, planned(0, a, b, c), 0, 0, playWhenReady = true)
+            advance(3_000)
+            e.backend.updateUpcoming(1, planned(0, a, b, x, c), ItemKey.Song(1))
+            advance(9_000)
+            assertEquals(listOf(1L, 2L), e.started())
+            assertEquals(1, e.api.startCalls().size)
+
+            e.backend.updateUpcoming(1, planned(1, a, b, x, c), ItemKey.Song(2))
+            advance(1_000)
+            assertEquals(if (paired) 1 else 2, e.api.startCalls().size)
+            if (paired) {
+                assertFalse(e.runEnded())
+                advance(7_000)
+                assertTrue(e.runEnded())
+                assertEquals("device never advanced into c", id(2), e.api.currentTrack())
+                assertEquals(1, e.api.startCalls().size)
+            }
+        }
+    }
+
+    @Test
     fun externalMidTrackPause_isReportedByPlayerAndNotRecovered() = runTest {
         val e = env()
         val a = e.entry(1, durationMs = 200_000)
@@ -265,7 +412,7 @@ class SpotifyBackendTest {
         assertTrue(calls.indexOf("shuffle:false") in 0 until calls.indexOfFirst { it.startsWith("start:") })
         assertTrue(calls.contains("repeat:OFF"))
 
-        e.backend.setRepeatOne(true)
+        e.backend.setRepeatOne(ItemKey.Song(1))
         assertEquals("repeat:ONE", e.api.calls.last())
     }
 
@@ -471,7 +618,7 @@ class SpotifyBackendTest {
     }
 
     @Test
-    fun boundaryPauseFailure_whileSpotifyPlaysOn_reportsErrorInsteadOfClaimingRunEnded() = runTest {
+    fun boundaryPauseFailure_whileSpotifyPlaysOn_isTriedAgainWithoutClaimingRunEnded() = runTest {
         val e = env()
         val a = e.entry(1, durationMs = 20_000)
         val b = e.entry(2, durationMs = 20_000)
@@ -480,10 +627,14 @@ class SpotifyBackendTest {
         e.backend.updateUpcoming(1, run(a), ItemKey.Song(1)) // a DJ break now comes after a
         e.api.failures["pause"] = 2
         advance(18_500) // past the end of a: Spotify moved on into b and both pauses failed
-        // The failure is reported; the next poll past the stop point pauses Spotify and only then
-        // hands over (never while it was still playing b).
-        assertEquals(listOf("Spotify command failed: pause"), e.errors())
+        assertEquals(id(2), e.api.currentTrack())
+        assertEquals(2, e.api.calls.count { it == "pause" })
+        assertFalse(e.runEnded())
+        // Only a pause that worked hands over, and nothing is reported as an error.
+        advance(1_500)
         assertEquals(3, e.api.calls.count { it == "pause" })
+        assertTrue(e.runEnded())
+        assertEquals(emptyList<String>(), e.errors())
     }
 
     @Test

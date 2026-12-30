@@ -44,6 +44,7 @@ class ProviderIntegrationTest {
     @get:Rule(order = 2) val compose = createEmptyComposeRule()
 
     @Inject lateinit var auth: Provider<AuthRepository>
+    @Inject lateinit var database: com.anyplayer.android.data.db.AppDatabase
     @Inject lateinit var connections: Provider<ConnectionStore>
     @Inject lateinit var catalog: Provider<CatalogRepository>
     @Inject lateinit var engine: Provider<PlaybackEngine>
@@ -165,6 +166,133 @@ class ProviderIntegrationTest {
     }
 
     @Test fun disconnectJellyfinBlocksCurrentPlaybackButNextStillWorks() = runBlocking { disconnectGate(SourceType.JELLYFIN) }
+
+    @Test fun songsKnownOnlyByIdStreamFromTheirServer() = runBlocking {
+        auth.get().connectPlex(plex.url, plex.token, 300)
+        auth.get().connectJellyfin(jellyfin.url, jellyfin.token, 300)
+        app = ActivityScenario.launch(MainActivity::class.java) // Android lets only visible apps start audio.
+        fun known(id: String, source: SourceType) = Track(id, "Song $id", "Artist", durationMs = 60_000, source = source)
+        val songs = listOf(known("px-gone", SourceType.PLEX), known("px-1", SourceType.PLEX), known("jf-gone", SourceType.JELLYFIN), known("jf-1", SourceType.JELLYFIN))
+        val player = engine.get()
+        player.awaitRestored()
+        player.setQueue(songs)
+        suspend fun playing(id: String) = awaitUntil(message = "playing $id") {
+            player.queue.value.current?.track?.id == id && player.player.value.status == PlaybackStateType.PLAYING && player.positionMs() > 500
+        }
+        playing("px-1")
+        assertTrue(server.requestsTo("/plex/library/parts/px-1/").all { it.query("X-Plex-Token") == plex.token })
+        player.next()
+        playing("jf-1")
+        assertTrue("the queue stays without addresses", player.queue.value.entries.all { it.track.url == null })
+        withTimeout(30_000) { while (database.queueDao().entries().size != 4) kotlinx.coroutines.delay(100) }
+        assertTrue(database.queueDao().entries().none { plex.token in it.trackJson || "http" in it.trackJson })
+        // Known now, so the songs play again without asking.
+        val asked = server.requestsTo("/plex/library/metadata/").size
+        player.setQueue(listOf(songs[1]))
+        playing("px-1")
+        assertEquals(asked, server.requestsTo("/plex/library/metadata/").size)
+        player.pause()
+    }
+
+    @Test fun plexBehindAProxyWithALoginPlaysAndNobodyElseGetsIt() = runBlocking {
+        val basic = okhttp3.Credentials.basic("listener", "invented")
+        val gate = server.url("/plex").replace("://", "://listener:invented@")
+        val picture = "/library/metadata/1/thumb/2"
+        server.route("GET", "/plex$picture") { okhttp3.mockwebserver.MockResponse().setResponseCode(200) }
+        auth.get().connectPlex(gate, plex.token, 300)
+        val other = foreign ?: TestServer().also { foreign = it }
+        app = ActivityScenario.launch(MainActivity::class.java)
+        val byId = Track("px-1", "Synced song", "Artist", durationMs = 60_000, source = SourceType.PLEX, imageUrl = plex.url + picture)
+        val elsewhere = Track("own", "Own file", "Artist", durationMs = 60_000, source = SourceType.CUSTOM, url = other.audio("/own.wav"))
+        val player = engine.get()
+        player.awaitRestored()
+        player.setQueue(listOf(byId, elsewhere))
+        awaitPlaying("px-1")
+        awaitUntil(message = "artwork") { server.requestsTo("/plex$picture").isNotEmpty() }
+        player.next()
+        awaitPlaying("own")
+        assertTrue(server.requestsTo("/plex/library/parts/px-1/").isNotEmpty())
+        for (request in server.requestsTo("/plex")) assertEquals(request.path, basic, request.headers["Authorization"])
+        assertTrue(other.log.isNotEmpty() && other.log.all { it.headers["Authorization"] == null })
+        assertTrue(database.queueDao().entries().none { "listener" in it.trackJson })
+        player.pause()
+    }
+
+    @Test fun songsAndArtworkOfAnotherDevicePlayAndShowWithThisDevicesToken() = runBlocking {
+        auth.get().connectPlex(plex.url, plex.token, 300)
+        val picture = "/library/metadata/1/thumb/2"
+        server.route("GET", "/plex$picture") { okhttp3.mockwebserver.MockResponse().setResponseCode(if (it.query("X-Plex-Token") == plex.token) 200 else 401) }
+        val art = foreign ?: TestServer().also { foreign = it }
+        app = ActivityScenario.launch(MainActivity::class.java)
+        // As synced by a device that reaches the same Plex server under another address, without its token.
+        val synced = Track("px-1", "Synced song", "Artist", durationMs = 60_000, source = SourceType.PLEX,
+            url = art.url("/library/parts/px-1/file.wav"), imageUrl = art.url(picture))
+        val local = synced.copy(id = "px-2", title = "Local song", url = "${plex.url}/library/parts/px-2/file.wav?X-Plex-Token=${plex.token}",
+            imageUrl = "${plex.url}/library/metadata/2/thumb/2?X-Plex-Token=${plex.token}")
+        val player = engine.get()
+        player.awaitRestored()
+        player.setQueue(listOf(synced, local))
+        awaitPlaying("px-1")
+        awaitUntil(message = "artwork signed in") { server.requestsTo("/plex$picture").any { it.query("X-Plex-Token") == plex.token } }
+        assertTrue("nothing is asked of the other address", art.log.isEmpty())
+        assertTrue(server.requestsTo("/plex/library/parts/px-1/").all { it.query("X-Plex-Token") == plex.token })
+        // Other apps read the session's items.
+        val controller = Device.connectController()
+        awaitUntil { onMain { controller.mediaItemCount } == 2 }
+        val shown = onMain { (0..1).map { controller.getMediaItemAt(it).mediaMetadata.artworkUri.toString() } }
+        onMain { controller.release() }
+        assertTrue("$shown", shown.none { plex.token in it } && shown[1].endsWith("/library/metadata/2/thumb/2"))
+        player.pause()
+    }
+
+    @Test fun anotherServerNeverPlaysTheKeptBytesOfTheFirst() = runBlocking {
+        val other = TestServer().also { foreign = it }
+        val second = FakePlex(other)
+        auth.get().connectPlex(plex.url, plex.token, 300)
+        app = ActivityScenario.launch(MainActivity::class.java)
+        val song = Track("px-1", "Song", "Artist", durationMs = 60_000, source = SourceType.PLEX)
+        val player = engine.get()
+        player.awaitRestored()
+        player.setQueue(listOf(song))
+        awaitPlaying("px-1")
+        val path = "/plex/library/parts/px-1/file.wav"
+        awaitUntil { server.log.any { it.path == path } }
+        player.pause()
+        auth.get().connectPlex(second.url, second.token, 300)
+        player.setQueue(listOf(song))
+        awaitPlaying("px-1")
+        assertTrue("the same id is another song there", other.log.any { it.path == path })
+        player.pause()
+    }
+
+    @Test fun anotherAccountOnTheSameServerNeverPlaysTheKeptBytesOfTheFirst() = runBlocking {
+        val first = plex.token
+        auth.get().connectPlex(plex.url, first, 300)
+        app = ActivityScenario.launch(MainActivity::class.java)
+        fun song(id: String) = Track(id, "Song $id", "Artist", durationMs = 60_000, source = SourceType.PLEX,
+            url = "${plex.url}/library/parts/$id/file.wav?X-Plex-Token=$first")
+        fun asked(id: String, token: String) = server.requestsTo("/plex/library/parts/$id/").count { it.query("X-Plex-Token") == token }
+        val player = engine.get()
+        player.awaitRestored()
+        player.setQueue(listOf(song("px-1"), song("px-2")))
+        awaitPlaying("px-1")
+        awaitUntil(message = "the next song is loaded ahead") { asked("px-2", first) > 0 }
+        val before = player.positionMs()
+        plex.token = "px-other-account"
+        auth.get().connectPlex(plex.url, plex.token, 300)
+        kotlinx.coroutines.delay(1_000)
+        assertEquals("the current song plays on", PlaybackStateType.PLAYING, player.player.value.status)
+        assertTrue(player.queue.value.current?.track?.id == "px-1" && player.positionMs() > before)
+        val old = asked("px-2", first)
+        player.next()
+        awaitPlaying("px-2")
+        assertTrue("asked with the new account", asked("px-2", plex.token) > 0)
+        assertEquals("the old account is not used again", old, asked("px-2", first))
+        player.setQueue(listOf(song("px-1")))
+        awaitPlaying("px-1")
+        assertTrue(asked("px-1", plex.token) > 0)
+        player.pause()
+    }
 
     @Test fun disconnectPlexBlocksCurrentPlaybackButNextStillWorks() = runBlocking { disconnectGate(SourceType.PLEX) }
 

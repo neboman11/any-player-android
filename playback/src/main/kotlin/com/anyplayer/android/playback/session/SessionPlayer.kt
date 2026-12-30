@@ -18,6 +18,8 @@ import kotlin.math.abs
 class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Looper.getMainLooper()) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var itemData = HashMap<Long, MediaItemData>()
+    /** What [itemData] was made of. */
+    private var itemTracks = HashMap<Long, Track>()
     private var version = -1L
     private var start = 0
     private var end = -1
@@ -38,6 +40,7 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
         if (current == null) {
             if (window.isNotEmpty()) {
                 itemData = HashMap()
+                itemTracks = HashMap()
                 window = emptyList()
                 end = -1
                 cachedCurrentUid = null
@@ -53,10 +56,16 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
             end = last
             version = q.contentVersion
             val previousData = itemData
+            val previousTracks = itemTracks
             itemData = HashMap()
+            itemTracks = HashMap()
             window = (start..end).map { index ->
                 val entry = q.entryAt(index)
-                (previousData[entry.uid] ?: entry.toMediaItemData()).also { itemData[entry.uid] = it }
+                itemTracks[entry.uid] = entry.track
+                val known = previousData[entry.uid]?.takeIf { previousTracks[entry.uid] == entry.track }
+                // Its known length has to be put in again.
+                if (known == null && entry.uid == cachedCurrentUid) cachedCurrentUid = null
+                (known ?: entry.toMediaItemData()).also { itemData[entry.uid] = it }
             }
             breakId = null
         }
@@ -124,7 +133,11 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
             Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> engine.previous()
             Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM -> engine.seekTo(position)
             else -> when (val uid = window.getOrNull(mediaItemIndex)?.uid) {
-                is Long -> { if (uid != engine.queue.value.current?.uid || engine.player.value.activeBreak != null) engine.playEntry(uid); engine.seekTo(position) }
+                is Long -> {
+                    val action = engine.queue.value.itemSeek(uid, positionMs.takeUnless { it == C.TIME_UNSET }, engine.player.value.activeBreak != null)
+                    if (action != ItemSeek.SEEK) engine.playEntry(uid)
+                    if (action != ItemSeek.PLAY_ENTRY) engine.seekTo(position)
+                }
                 is String -> engine.seekTo(position)
             }
         }
@@ -135,8 +148,10 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
         val ids = QueueMediaIds(q)
         val resolved = mediaItems.mapNotNull { ids.resolve(it.mediaId) }
         if (resolved.isNotEmpty() && resolved.map { it.uid }.toSet() != q.entries.map { it.uid }.toSet()) {
-            engine.setQueue(resolved.map { it.track }, startIndex.coerceIn(resolved.indices), autoPlay = false)
-            if (startPositionMs != C.TIME_UNSET) engine.seekTo(startPositionMs)
+            val selection = q.withWholeBlocks(resolved, startIndex)
+            val position = selection.positionFor(resolved[startIndex.coerceIn(resolved.indices)], startPositionMs)
+            engine.setQueue(selection.entries.map { it.track }, selection.startIndex, autoPlay = false, links = selection.links)
+            if (position != C.TIME_UNSET) engine.seekTo(position)
         }
         return Futures.immediateVoidFuture()
     }
@@ -153,7 +168,8 @@ class SessionPlayer(private val engine: PlaybackEngine) : SimpleBasePlayer(Loope
 }
 
 fun QueueEntry.toMediaItem(): MediaItem {
-    val track = track
+    // Every media app on the device can read these, and the session's own picture loader signs in by itself.
+    val track = track.withoutCredentials()
     return MediaItem.Builder().setMediaId(uid.toString()).apply { track.url?.let { setUri(it) } }
         .setMediaMetadata(MediaMetadata.Builder().setTitle(track.title).setArtist(track.artist).setAlbumTitle(track.album)
             .setArtworkUri(track.imageUrl?.toUri()).setIsBrowsable(false).setIsPlayable(true).build()).build()

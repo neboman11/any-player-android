@@ -51,6 +51,7 @@ abstract class TestNetworkModule {
     @Binds abstract fun tokens(impl: DefaultSpotifyTokenProvider): SpotifyTokenProvider
     @Binds abstract fun auth(impl: DefaultAuthRepository): AuthRepository
     @Binds abstract fun catalog(impl: RoomCatalogRepository): CatalogRepository
+    @Binds abstract fun streams(impl: com.anyplayer.android.data.providers.ProviderStreamLookup): com.anyplayer.android.data.providers.StreamLookup
 
     companion object {
         @Provides @Singleton

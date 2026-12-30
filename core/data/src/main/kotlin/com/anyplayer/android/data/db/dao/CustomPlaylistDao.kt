@@ -2,11 +2,31 @@ package com.anyplayer.android.data.db.dao
 
 import androidx.room.*
 import com.anyplayer.android.core.model.PlaylistType
+import com.anyplayer.android.core.model.SourceType
+import com.anyplayer.android.core.model.songKey
+import com.anyplayer.android.data.playlists.toTrack
 import com.anyplayer.android.data.db.entity.*
 import kotlinx.coroutines.flow.Flow
 
 @Dao
 abstract class CustomPlaylistDao {
+    @Query("SELECT * FROM playlist_import_receipts WHERE target = :target")
+    abstract suspend fun importReceipt(target: String): PlaylistImportReceipt?
+    @Query("SELECT * FROM playlist_import_receipts WHERE target != :target LIMIT 1")
+    abstract suspend fun otherImportReceipt(target: String): PlaylistImportReceipt?
+    @Upsert
+    protected abstract suspend fun upsertImportReceipt(receipt: PlaylistImportReceipt)
+    @Query("DELETE FROM playlist_import_receipts WHERE target != :target")
+    protected abstract suspend fun clearOtherImportReceipts(target: String)
+    /** An import replaces the playlists, so what earlier ones brought from other accounts says nothing any more. */
+    @Transaction
+    open suspend fun saveImportReceipt(receipt: PlaylistImportReceipt) {
+        clearOtherImportReceipts(receipt.target)
+        upsertImportReceipt(receipt)
+    }
+    @Query("DELETE FROM playlist_import_receipts WHERE target = :target")
+    abstract suspend fun clearImportReceipt(target: String)
+
     @Query("SELECT * FROM custom_playlists ORDER BY name COLLATE NOCASE, id")
     abstract suspend fun getAll(): List<CustomPlaylistEntity>
     @Query("SELECT * FROM custom_playlists ORDER BY updatedAt DESC")
@@ -29,6 +49,25 @@ abstract class CustomPlaylistDao {
     abstract fun observeTracks(id: String): Flow<List<PlaylistTrackEntity>>
     @Query("SELECT * FROM playlist_tracks ORDER BY playlistId, position")
     abstract suspend fun allTracks(): List<PlaylistTrackEntity>
+    @Query("SELECT * FROM playlist_song_links WHERE playlistId = :id")
+    abstract suspend fun links(id: String): List<SongLinkEntity>
+    @Query("SELECT * FROM playlist_song_links")
+    abstract suspend fun allLinks(): List<SongLinkEntity>
+    @Query("SELECT * FROM playlist_song_links WHERE playlistId = :id")
+    abstract fun observeLinks(id: String): Flow<List<SongLinkEntity>>
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    abstract suspend fun insertLinks(links: List<SongLinkEntity>)
+    @Query("DELETE FROM playlist_song_links WHERE playlistId = :id")
+    abstract suspend fun clearLinks(id: String)
+    @Query("DELETE FROM playlist_song_links WHERE playlistId = :id AND ((firstSource = :source AND firstTrackId = :trackId) OR (secondSource = :source AND secondTrackId = :trackId))")
+    abstract suspend fun deleteLinksForSong(id: String, source: SourceType, trackId: String): Int
+
+    @Transaction
+    open suspend fun replaceLinks(id: String, links: List<SongLinkEntity>) {
+        clearLinks(id)
+        insertLinks(links.map { it.copy(playlistId = id) })
+    }
+
     @Query("SELECT * FROM union_playlist_sources WHERE unionPlaylistId = :id ORDER BY position")
     abstract suspend fun sources(id: String): List<UnionPlaylistSourceEntity>
     @Query("SELECT * FROM union_playlist_sources WHERE unionPlaylistId = :id ORDER BY position")
@@ -95,7 +134,10 @@ abstract class CustomPlaylistDao {
     open suspend fun removeAt(id: String, index: Int, now: String) {
         val rows = tracks(id).toMutableList()
         if (index !in rows.indices) return
-        rows.removeAt(index)
+        val removed = rows.removeAt(index).toTrack().songKey()
+        if (rows.none { it.toTrack().songKey() == removed }) {
+            deleteLinksForSong(id, removed.source, removed.id)
+        }
         replaceTracks(id, rows)
         updateTrackCount(id, now)
     }

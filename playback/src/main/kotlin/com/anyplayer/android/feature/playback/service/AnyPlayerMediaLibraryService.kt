@@ -9,14 +9,20 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.media3.common.*
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSourceBitmapLoader
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.session.*
 import com.anyplayer.android.core.model.*
+import com.anyplayer.android.data.providers.PlexArtwork
 import com.anyplayer.android.playback.PlaybackEngine
 import com.anyplayer.android.playback.PlaybackNotifications
 import com.anyplayer.android.playback.R
 import com.anyplayer.android.playback.session.QueueMediaIds
 import com.anyplayer.android.playback.session.SessionPlayer
+import com.anyplayer.android.playback.session.positionFor
 import com.anyplayer.android.playback.session.toMediaItem
+import com.anyplayer.android.playback.session.withWholeBlocks
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -29,6 +35,7 @@ import kotlinx.coroutines.*
 @AndroidEntryPoint
 class AnyPlayerMediaLibraryService : MediaLibraryService() {
     @Inject lateinit var engine: PlaybackEngine
+    @Inject lateinit var artwork: PlexArtwork
     private var session: MediaLibrarySession? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val projection = HashSet<MediaSession.ControllerInfo>()
@@ -57,6 +64,8 @@ class AnyPlayerMediaLibraryService : MediaLibraryService() {
             }
         })
         val builder = MediaLibrarySession.Builder(this, SessionPlayer(engine), LibraryCallback())
+            .setBitmapLoader(CacheBitmapLoader(DataSourceBitmapLoader(DataSourceBitmapLoader.DEFAULT_EXECUTOR_SERVICE.get(),
+                DefaultDataSource.Factory(this, OkHttpDataSource.Factory(artwork.client)))))
         packageManager.getLaunchIntentForPackage(packageName)?.let { launch ->
             builder.setSessionActivity(PendingIntent.getActivity(this, 0, launch, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
         }
@@ -77,6 +86,7 @@ class AnyPlayerMediaLibraryService : MediaLibraryService() {
         return future
     }
     private fun queueItems(): List<MediaItem> { val q = engine.queue.value; return q.order.map { q.entries[it].toMediaItem() } }
+    private fun currentQueue() = MediaSession.MediaItemsWithStartPosition(queueItems(), engine.queue.value.cursor.coerceAtLeast(0), engine.positionMs())
     private inner class LibraryCallback : MediaLibrarySession.Callback {
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
             if (isProjection(controller)) { projection.add(controller); projectionPause?.cancel() }
@@ -91,17 +101,29 @@ class AnyPlayerMediaLibraryService : MediaLibraryService() {
         }
         override fun onPlaybackResumption(session: MediaSession, controller: MediaSession.ControllerInfo): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = future {
             withTimeoutOrNull(5000) { engine.awaitRestored() }
-            val q = engine.queue.value
-            MediaSession.MediaItemsWithStartPosition(queueItems(), q.cursor.coerceAtLeast(0), engine.positionMs())
+            currentQueue()
         }
         override fun onSetMediaItems(session: MediaSession, controller: MediaSession.ControllerInfo, mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = future {
             withTimeoutOrNull(5000) { engine.awaitRestored() }
             val q = engine.queue.value
             val ids = QueueMediaIds(q)
             val matches = mediaItems.mapNotNull { ids.resolve(it.mediaId) }
-            val same = matches.isNotEmpty() && matches.map { it.uid }.toSet() == q.entries.map { it.uid }.toSet()
-            if (same || matches.isEmpty()) MediaSession.MediaItemsWithStartPosition(queueItems(), q.cursor.coerceAtLeast(0), engine.positionMs())
-            else MediaSession.MediaItemsWithStartPosition(matches.map { it.toMediaItem() }, startIndex.coerceIn(matches.indices), startPositionMs)
+            val queueUids = q.entries.mapTo(HashSet()) { it.uid }
+            val same = matches.isNotEmpty() && matches.mapTo(HashSet()) { it.uid } == queueUids
+            if (same || matches.isEmpty()) return@future currentQueue()
+            val selection = q.withWholeBlocks(matches, startIndex)
+            val position = selection.positionFor(matches[startIndex.coerceIn(matches.indices)], startPositionMs)
+            if (selection.entries.mapTo(HashSet()) { it.uid } == queueUids) {
+                // SessionPlayer ignores items that match the whole queue; prepare the block here.
+                engine.playEntry(selection.entries[selection.startIndex].uid, autoPlay = false)
+                if (position != C.TIME_UNSET) engine.seekTo(position)
+                // The controller already assumes a queue of only its own items, and Media3 corrects that only when the
+                // timeline changes. Setting its commands again makes it resend the timeline; they must match those that
+                // onConnect grants, or the controller would lose some.
+                session.setAvailableCommands(controller, MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS,
+                    MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS)
+                currentQueue()
+            } else MediaSession.MediaItemsWithStartPosition(selection.entries.map { it.toMediaItem() }, selection.startIndex, position)
         }
         override fun onGetLibraryRoot(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, params: LibraryParams?): ListenableFuture<LibraryResult<MediaItem>> =
             Futures.immediateFuture(LibraryResult.ofItem(MediaItem.Builder().setMediaId("root")

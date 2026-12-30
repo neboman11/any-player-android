@@ -4,10 +4,12 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.anyplayer.android.core.model.*
+import com.anyplayer.android.data.playlists.PlaybackSelection
 import com.anyplayer.android.ui.components.*
 import com.anyplayer.android.ui.playlists.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.*
 import org.junit.After
 import org.junit.Assert.*
@@ -45,6 +47,30 @@ class PlaylistViewModelsTest {
         assertEquals(2, engine.selection?.startIndex)
     }
 
+    @Test fun tappingPairLeaderAtArrangedIndexZeroDoesNotStartRandomly() = runTest(dispatcher) {
+        val (a, b, c) = listOf(track("a"), track("b"), track("c"))
+        val playlists = object : com.anyplayer.android.data.playlists.PlaylistRepository by UiPlaylists() {
+            override suspend fun playbackSelection(id: String, fromIndex: Int?): PlaybackSelection {
+                // Stored order is [b, a, c]; both Play All and tapping saved row 1 map to index 0.
+                assertTrue(fromIndex == null || fromIndex == 1)
+                return PlaybackSelection(listOf(a, b, c), 0, links = setOf(0))
+            }
+        }
+        val engine = RecordingEngine()
+        engine.queue.value = QueueState(shuffle = true)
+        assertTrue(playCustomPlaylist(playlists, engine, "p", fromIndex = 1))
+        assertEquals("a", engine.queue.value.current?.track?.id)
+        assertTrue(playCustomPlaylist(playlists, engine, "p"))
+        assertEquals("c", engine.queue.value.current?.track?.id)
+    }
+
+    @Test fun startingSelectionPassesPairsToEngine() {
+        val engine = RecordingEngine()
+        val selection = PlaybackSelection(listOf(track("a"), track("b"), track("c")), 1, links = setOf(0))
+        assertTrue(engine.startSelection(selection))
+        assertEquals(selection, engine.selection)
+    }
+
     @Test fun customDetailsRemoveUsingUnsortedIndexAndFilterSortPersistInSavedState() = runTest(dispatcher) {
         val playlists = UiPlaylists()
         val item = playlists.create("Standard", PlaylistType.STANDARD)
@@ -58,12 +84,68 @@ class PlaylistViewModelsTest {
         vm.toggleSort(TrackSortColumn.TITLE); vm.setFilter("Alpha"); runCurrent()
         assertEquals(listOf(1, 2), vm.state.value.table.rows.map { it.originalIndex })
         assertEquals("Alpha", handle.get<String>("playlist_custom_track_filter"))
-        vm.removeTrackAt(vm.state.value.table.rows.last().originalIndex); runCurrent()
+        val row = vm.state.value.table.rows.last()
+        assertEquals(row.entry, vm.state.value.duplicates.single().duplicates.single().entry)
+        vm.remove(row.entry!!); runCurrent()
         assertEquals(listOf(2), playlists.removals)
         vm.toggleSort(TrackSortColumn.TITLE); runCurrent()
         assertFalse(vm.state.value.table.sort.ascending)
         vm.toggleSort(TrackSortColumn.TITLE); runCurrent()
         assertNull(vm.state.value.table.sort.column)
+    }
+
+    private suspend fun TestScope.pairedDetails(playlists: UiPlaylists, tracks: List<Track>): CustomPlaylistViewModel {
+        val item = playlists.create("Pairs", PlaylistType.STANDARD)
+        playlists.tracks.value = tracks
+        val vm = CustomPlaylistViewModel(SavedStateHandle(mapOf("id" to item.id)), UiCatalog(), playlists, RecordingEngine(), dispatcher)
+            .also { viewModels += it }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect() }
+        runCurrent()
+        return vm
+    }
+
+    @Test fun pairAndUnpairCallRepository() = runTest(dispatcher) {
+        val playlists = UiPlaylists()
+        val (z, a, m) = listOf(track("z", "Zulu"), track("a", "Alpha"), track("m", "Mike"))
+        val vm = pairedDetails(playlists, listOf(z, a, m))
+        vm.toggleSort(TrackSortColumn.TITLE); vm.setFilter("Zulu"); runCurrent()
+        val row = vm.state.value.table.rows.single()
+        assertTrue(row.originalIndex in vm.state.value.pairs.canLink)
+        val choices = vm.pairChoices(row.track.songKey()).first()
+        assertEquals(listOf("Alpha", "Mike"), choices.map { it.title })
+        vm.pair(row.track.songKey(), choices.last()); runCurrent()
+        assertEquals(listOf(Triple("p0", z.songKey(), m.songKey())), playlists.linkCalls)
+        assertEquals(mapOf(0 to listOf("then: Mike"), 2 to listOf("after: Zulu")), vm.state.value.pairs.notes)
+        vm.unpair(m.songKey()); runCurrent()
+        assertEquals(listOf("p0" to m.songKey()), playlists.unlinkCalls)
+        assertEquals(PairsUi(canLink = setOf(0, 1, 2)), vm.state.value.pairs)
+    }
+
+    @Test fun reorderedPlaylistStillPairsTheTappedSong() = runTest(dispatcher) {
+        val playlists = UiPlaylists()
+        val (a, b, c) = listOf(track("a"), track("b"), track("c"))
+        val vm = pairedDetails(playlists, listOf(a, b, c))
+        val choice = vm.pairChoices(a.songKey()).first().single { it.song == b.songKey() }
+        playlists.tracks.value = listOf(c, b, a); runCurrent()
+        vm.pair(a.songKey(), choice); runCurrent()
+        assertEquals(listOf(SongLink(a.songKey(), b.songKey())), playlists.links.value)
+        assertEquals(mapOf(2 to listOf("then: b"), 1 to listOf("after: a")), vm.state.value.pairs.notes)
+    }
+
+    @Test fun pairingARemovedSongWritesNothingAndSaysSo() = runTest(dispatcher) {
+        val playlists = UiPlaylists()
+        val (a, b, c) = listOf(track("a"), track("b"), track("c"))
+        val vm = pairedDetails(playlists, listOf(a, b, c))
+        val messages = mutableListOf<String>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.messages.collect { messages += it } }
+        val choice = vm.pairChoices(a.songKey()).first().single { it.song == b.songKey() }
+        playlists.tracks.value = listOf(a, c); runCurrent()
+        vm.pair(a.songKey(), choice); runCurrent()
+        assertEquals(listOf("Could not pair these songs"), messages)
+        playlists.tracks.value = listOf(b, c); runCurrent()
+        vm.pair(a.songKey(), choice); runCurrent()
+        assertEquals(List(2) { "Could not pair these songs" }, messages)
+        assertEquals(emptyList<SongLink>(), playlists.links.value)
     }
 
     @Test fun unionSourcesAreNormalizedOrderedAndSavedViaRepository() = runTest(dispatcher) {

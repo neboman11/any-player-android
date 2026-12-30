@@ -36,14 +36,46 @@ class RoomPlaylistRepository @Inject constructor(
     override val customPlaylists = dao.observeAll().distinctUntilChanged().map { rows -> rows.map { it.toModel() } }
     override fun observePlaylist(id: String) = dao.observe(id).distinctUntilChanged().map { it?.toModel() }
     @OptIn(ExperimentalCoroutinesApi::class)
-    override fun observeTracks(id: String): Flow<List<Track>> = dao.observe(id).map { it?.playlistType }.distinctUntilChanged().flatMapLatest { type ->
+    override fun observeRows(id: String): Flow<List<PlaylistRow>> = dao.observe(id).map { it?.playlistType }.distinctUntilChanged().flatMapLatest { type ->
         when (type) {
-            PlaylistType.STANDARD -> dao.observeTracks(id).distinctUntilChanged().map { rows -> rows.map { it.toTrack() } }
-            PlaylistType.UNION -> observeUnionTracks(id)
+            PlaylistType.STANDARD -> dao.observeTracks(id).distinctUntilChanged().map { rows ->
+                rows.zip(playlistEntries(rows.identities())) { row, entry -> PlaylistRow(row.toTrack(), entry) }
+            }
+            PlaylistType.UNION -> observeUnionTracks(id).map { tracks -> tracks.map(::PlaylistRow) }
             null -> flowOf(emptyList())
         }
     }.flowOn(Dispatchers.Default)
     override fun observeUnionSources(id: String) = dao.observeSources(id).map { rows -> rows.map { it.toModel() } }
+    override fun observeLinks(id: String) = dao.observeLinks(id).map { rows -> rows.map { it.toModel() }.sortedWith(SongLinks.ORDER) }
+
+    override suspend fun linkSongs(playlistId: String, first: SongKey, second: SongKey): Boolean = locked(playlistId) {
+        db.withTransaction {
+            val playlist = dao.get(playlistId) ?: return@withTransaction false
+            val tracks = if (playlist.playlistType == PlaylistType.UNION) {
+                cache.tracks("u:$playlistId").map { AppJson.decodeFromString<Track>(it.trackJson) }
+            } else dao.tracks(playlistId).map { it.toTrack() }
+            val keys = tracks.mapTo(HashSet()) { it.songKey() }
+            val candidate = SongLink(first.normalized(), second.normalized())
+            if (candidate.first !in keys || candidate.second !in keys) return@withTransaction false
+            val updated = SongLinks.add(dao.links(playlistId).map { it.toModel() }, tracks, candidate)
+                ?: return@withTransaction false
+            dao.replaceLinks(playlistId, updated.map { it.toEntity(playlistId) })
+            dao.touch(playlistId, Instant.now().toString())
+            true
+        }
+    }
+
+    override suspend fun unlinkSong(playlistId: String, song: SongKey) = locked(playlistId) {
+        db.withTransaction {
+            val key = song.normalized()
+            if (dao.deleteLinksForSong(playlistId, key.source, key.id) > 0) {
+                dao.touch(playlistId, Instant.now().toString())
+            }
+        }
+    }
+
+    private fun SongKey.normalized() =
+        if (source == SourceType.SPOTIFY) copy(id = normalizeSpotifyTrackId(id)) else this
 
     private fun observeUnionTracks(id: String): Flow<List<Track>> = flow {
         // Room invalidates the shared table on unrelated writes. Keep only a digest of
@@ -78,7 +110,19 @@ class RoomPlaylistRepository @Inject constructor(
         val now = Instant.now().toString()
         dao.append(PlaylistTrackEntity(UUID.randomUUID().toString(), playlistId, track.source, track.id, 0, now, track.title, track.artist, track.album, track.durationMs, track.imageUrl, track.url), now)
     }
-    override suspend fun removeTrackAt(playlistId: String, index: Int) = locked(playlistId) { dao.removeAt(playlistId, index, Instant.now().toString()) }
+    override fun observeHasEntry(playlistId: String, entry: PlaylistEntry): Flow<Boolean> =
+        dao.observeTracks(playlistId).map { findEntry(it.identities(), entry) != null }.distinctUntilChanged().flowOn(Dispatchers.Default)
+    override suspend fun removeEntry(playlistId: String, entry: PlaylistEntry): Boolean = locked(playlistId) {
+        db.withTransaction {
+            val index = findEntry(dao.tracks(playlistId).identities(), entry) ?: return@withTransaction false
+            dao.removeAt(playlistId, index, Instant.now().toString())
+            true
+        }
+    }
+    /** Imported files are not checked for readable times; entries without one still count as copies. */
+    private fun List<PlaylistTrackEntity>.identities() = map { row ->
+        EntryRow(row.id, row.toTrack().songKey(), runCatching { Instant.parse(row.addedAt).epochSecond }.getOrDefault(0))
+    }
     override suspend fun reorderTracks(playlistId: String, orderedTrackIds: List<String>) = locked(playlistId) { dao.reorder(playlistId, orderedTrackIds, Instant.now().toString()) }
 
     override suspend fun replaceUnionSources(unionId: String, sources: List<Pair<SourceType, String>>) = editSources(unionId) {
@@ -173,12 +217,13 @@ class RoomPlaylistRepository @Inject constructor(
     }
 
     override suspend fun playbackSelection(id: String, fromIndex: Int?): PlaybackSelection = withContext(Dispatchers.Default) {
-        val playlist = dao.get(id) ?: return@withContext PlaybackSelection(emptyList(), 0)
-        val tracks = if (playlist.playlistType == PlaylistType.UNION) materializeUnion(id) else dao.tracks(id).map { it.toTrack() }
-        if (!playlist.isDistinct) return@withContext PlaybackSelection(tracks, (fromIndex ?: 0).takeIf { it in tracks.indices } ?: 0)
-        val distinct = Dedupe.deduplicateTracks(tracks).tracks
-        val key = fromIndex?.let { tracks.getOrNull(it) }?.let { Dedupe.key(it.title, it.artist) }
-        val index = if (key == null) 0 else distinct.indexOfFirst { Dedupe.key(it.title, it.artist) == key }.coerceAtLeast(0)
-        PlaybackSelection(distinct, index)
+        val initial = dao.get(id) ?: return@withContext PlaybackSelection(emptyList(), 0)
+        // Union source edits can clear the cache after refresh; keep the materialized tracks.
+        val unionTracks = if (initial.playlistType == PlaylistType.UNION) materializeUnion(id) else null
+        db.withTransaction {
+            val playlist = dao.get(id) ?: return@withTransaction PlaybackSelection(emptyList(), 0)
+            val tracks = unionTracks ?: dao.tracks(id).map { it.toTrack() }
+            playbackSelection(tracks, playlist.isDistinct, dao.links(id).map { it.toModel() }, fromIndex)
+        }
     }
 }

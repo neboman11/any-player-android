@@ -8,7 +8,19 @@ import kotlinx.coroutines.CompletableDeferred
  * advances natively and, after the last one, resets to the first uri paused (like Spotify).
  */
 class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
-    val calls = mutableListOf<String>()
+    /** Every request, with the time it was made in [callTimes]. */
+    val calls = object : java.util.AbstractList<String>() {
+        private val list = ArrayList<String>()
+        override val size get() = list.size
+        override fun get(index: Int) = list[index]
+        override fun add(index: Int, element: String) { list.add(index, element); callTimes += clock() }
+        override fun clear() { list.clear(); callTimes.clear() }
+    }
+    val callTimes = mutableListOf<Long>()
+    /** Remaining requests per action name (and "state") that get no answer, as on a bad connection. */
+    val unanswered = mutableMapOf<String, Int>()
+    /** Holds back the next answer about the state. */
+    var stateGate: CompletableDeferred<Unit>? = null
     val devicesList = mutableListOf(SpotifyDevice("phone", "Phone", "Smartphone", isActive = true, isRestricted = false))
     val durations = mutableMapOf<String, Long>()
     var defaultDurationMs = 200_000L
@@ -16,7 +28,12 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
     /** Track id → relinked id reported as `item.id` (with the original in `linked_from`). */
     val relinked = mutableMapOf<String, String>()
 
+    /** False: Spotify reports that nothing plays (HTTP 204), whatever the device does. */
     var available = true
+    /** No request gets an answer; the device plays on. */
+    var unreachable = false
+    /** Plays by itself after the last song of the list, like Spotify's Autoplay. */
+    var autoplay: String? = null
     var shuffle = false
     var repeat = RepeatMode.OFF
     var volume = 50
@@ -28,6 +45,11 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
         }
     /** A started context only becomes visible after this delay (device lag). */
     var startDelayMs = 0L
+    /** After a seek the reported state keeps the old position this long, although the device already moved. */
+    var seekReportDelayMs = 0L
+    /** Spotify's crossfade setting: the next song of the list starts this long before the current one ends. */
+    var crossfadeMs = 0L
+    private var staleSeek: Triple<Long, String?, Long>? = null
     /** Remaining failures per action name ("startQueue", "play", "pause", …). */
     val failures = mutableMapOf<String, Int>()
     var startGate: CompletableDeferred<Unit>? = null
@@ -78,13 +100,22 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
 
     override suspend fun playbackState(): SpotifyPlaybackSnapshot? {
         calls += "state"
+        failIfUnreachable()
+        loseAnswer("state")
+        val before = if (stateGate == null) null else snapshot()
+        stateGate?.let { stateGate = null; it.await(); return before }
+        return snapshot()
+    }
+
+    private fun snapshot(): SpotifyPlaybackSnapshot? {
         if (!available) return null
         settle()
-        val id = foreignTrack ?: uris.getOrNull(index) ?: return null
+        val stale = staleSeek?.takeIf { (at) -> clock() < at + seekReportDelayMs }
+        val id = stale?.second ?: foreignTrack ?: uris.getOrNull(index) ?: return null
         val reported = relinked[id]
         return SpotifyPlaybackSnapshot(
             isPlaying = playing,
-            progressMs = baseProgress,
+            progressMs = stale?.let { (at, _, progress) -> progress + clock() - at } ?: baseProgress,
             durationMs = duration(id),
             trackId = reported ?: id,
             linkedFromId = if (reported != null) id else null,
@@ -131,6 +162,7 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
         calls += "seek:$positionMs"
         maybeFail("seek")
         settle()
+        if (seekReportDelayMs > 0) staleSeek = Triple(clock(), foreignTrack ?: uris.getOrNull(index), baseProgress)
         baseProgress = positionMs
         baseAt = clock()
     }
@@ -155,7 +187,20 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
 
     fun startCalls(): List<String> = calls.filter { it.startsWith("start:") }
 
+    private fun failIfUnreachable() {
+        if (unreachable) throw SpotifyCommandException("offline", httpStatus = null)
+    }
+
+    private fun loseAnswer(action: String) {
+        val remaining = unanswered[action] ?: return
+        if (remaining <= 0) return
+        unanswered[action] = remaining - 1
+        throw SpotifyCommandException("timeout", httpStatus = null)
+    }
+
     private fun maybeFail(action: String) {
+        failIfUnreachable()
+        loseAnswer(action)
         val remaining = failures[action] ?: return
         if (remaining <= 0) return
         failures[action] = remaining - 1
@@ -163,6 +208,9 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
     }
 
     private fun duration(id: String): Long = durations[id] ?: defaultDurationMs
+
+    /** How far the current song plays before the device moves on. */
+    private fun playedMs(): Long = duration(uris[index]) - if (index < uris.lastIndex) crossfadeMs else 0
 
     private fun applyStart(trackIds: List<String>, offset: Int, positionMs: Long, at: Long) {
         uris = trackIds
@@ -198,8 +246,14 @@ class FakeSpotifyPlayerApi(private val clock: () -> Long) : SpotifyPlayerApi {
             baseAt = now
             return
         }
-        while (uris.isNotEmpty() && repeat != RepeatMode.ONE && progress >= duration(uris[index])) {
-            progress -= duration(uris[index])
+        while (uris.isNotEmpty() && repeat != RepeatMode.ONE && progress >= playedMs()) {
+            progress -= playedMs()
+            if (index == uris.lastIndex && autoplay != null) {
+                foreignTrack = autoplay
+                baseProgress = progress
+                baseAt = now
+                return
+            }
             if (index == uris.lastIndex) {
                 index = 0
                 playing = false

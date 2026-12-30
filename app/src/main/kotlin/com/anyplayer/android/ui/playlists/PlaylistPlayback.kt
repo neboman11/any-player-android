@@ -54,11 +54,12 @@ internal suspend fun playCustomPlaylist(
     engine: PlaybackEngine,
     playlistId: String,
     fromIndex: Int? = null,
-): Boolean = engine.startSelection(playlists.playbackSelection(playlistId, fromIndex))
+): Boolean = engine.startSelection(playlists.playbackSelection(playlistId, fromIndex), explicitStart = fromIndex != null)
 
-internal fun PlaybackEngine.startSelection(selection: PlaybackSelection): Boolean {
+internal fun PlaybackEngine.startSelection(selection: PlaybackSelection, explicitStart: Boolean = false): Boolean {
     if (selection.tracks.isEmpty()) return false
-    setQueue(selection.tracks, selection.startIndex, autoPlay = true)
+    setQueue(selection.tracks, selection.startIndex, autoPlay = true, links = selection.links,
+        randomStart = !explicitStart || selection.links.isEmpty())
     return true
 }
 

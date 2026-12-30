@@ -13,6 +13,25 @@ import org.junit.Test
 
 class ProviderClientsTest {
     private val http = OkHttpClient()
+    @Test fun providerCredentialsStayOnTheirOriginalOriginAcrossRedirects() {
+        val protected = listOf("Authorization", "X-Emby-Token", "x-plex-token", "X-MediaBrowser-Token", "Cookie", "X-Provider-Credential")
+        MockWebServer().use { origin -> MockWebServer().use { other ->
+            origin.enqueue(MockResponse().setResponseCode(302).addHeader("Location", "/same-origin"))
+            origin.enqueue(MockResponse().setResponseCode(307).addHeader("Location", other.url("/elsewhere")))
+            other.enqueue(MockResponse().setBody("media"))
+            val request = okhttp3.Request.Builder().url(origin.url("/original")).header("Range", "bytes=0-")
+                .apply { protected.forEach { header(it, "invented") } }.build()
+            ProviderDataModule.http().newCall(request).execute().use { assertEquals("media", it.body!!.string()) }
+            repeat(2) {
+                val received = origin.takeRequest()
+                protected.forEach { assertEquals(it, "invented", received.getHeader(it)) }
+            }
+            val redirected = other.takeRequest()
+            protected.forEach { assertNull(it, redirected.getHeader(it)) }
+            assertEquals("bytes=0-", redirected.getHeader("Range"))
+        } }
+    }
+
     @Test fun jellyfinResolvesUserOnceAndPagesRawItems() = runTest {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setBody("""[{"Id":"first","Name":"First"},{"Id":"chosen","Name":"Chosen"}]"""))
@@ -131,6 +150,49 @@ class ProviderClientsTest {
             val request = server.takeRequest()
             assertEquals("playlist", request.requestUrl!!.queryParameter("type"))
             assertEquals("50", request.requestUrl!!.queryParameter("limit"))
+        }
+    }
+    @Test fun plexFindsSongsByIdInOneRequest() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"MediaContainer":{"Metadata":[{"ratingKey":"7","title":"Song","Media":[{"Part":[{"key":"/library/parts/7/1/file.flac"}]}]}]}}"""))
+            val conn = StoredConnection(SourceType.PLEX, server.url("/plex/").toString(), token = "t")
+            val track = PlexClient(http).tracksById(conn, listOf("7", "8")).single()
+            assertEquals("7", track.id)
+            assertEquals(server.url("/plex/library/parts/7/1/file.flac?X-Plex-Token=t").toString(), track.url)
+            assertEquals("/plex/library/metadata/7,8", server.takeRequest().requestUrl!!.encodedPath)
+        }
+    }
+    @Test fun plexSignsInToAProxyInFrontOfItsServerOnly() = runTest {
+        MockWebServer().use { server -> MockWebServer().use { other ->
+            val answer = """{"MediaContainer":{"Metadata":[{"ratingKey":"7","title":"Song","thumb":"/library/metadata/7/thumb/1","Media":[{"Part":[{"key":"/library/parts/7/1/file.flac"}]}]}]}}"""
+            val conn = StoredConnection(SourceType.PLEX, server.url("/plex/").toString().replace("://", "://listener:in%20v%C3%A9nted@"), token = "t")
+            val basic = okhttp3.Credentials.basic("listener", "in vénted", Charsets.UTF_8)
+            repeat(2) { server.enqueue(MockResponse().setBody(answer)) }
+            server.enqueue(MockResponse().setResponseCode(302).addHeader("Location", other.url("/library")))
+            other.enqueue(MockResponse().setBody(answer))
+            val client = PlexClient(http)
+            client.validate(conn)
+            val track = client.tracksById(conn, listOf("7")).single()
+            assertEquals("addresses of songs never hold the login", server.url("/plex/library/parts/7/1/file.flac?X-Plex-Token=t").toString(), track.url)
+            assertEquals(server.url("/plex/library/metadata/7/thumb/1?X-Plex-Token=t").toString(), track.imageUrl)
+            client.search(conn, "x", SearchType.TRACKS, 5)
+            repeat(3) { server.takeRequest().let { assertEquals(it.path, basic, it.getHeader("Authorization")) } }
+            assertNull("not after a redirect", other.takeRequest().getHeader("Authorization"))
+            server.enqueue(MockResponse().setBody(answer))
+            client.validate(conn.copy(serverUrl = server.url("/plex/").toString()))
+            assertNull(server.takeRequest().getHeader("Authorization"))
+        } }
+    }
+    @Test fun jellyfinFindsSongsByIdInOneRequest() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""[{"Id":"uid","Name":"Listener"}]"""))
+            server.enqueue(MockResponse().setBody("""{"Items":[{"Id":"a","Type":"Audio","Name":"Song"},{"Id":"m","Type":"Movie","Name":"Film"}]}"""))
+            val conn = StoredConnection(SourceType.JELLYFIN, server.url("/").toString(), token = "secret")
+            val track = JellyfinClient(http, FakeConnections(conn)).tracksById(conn, listOf("a", "b", "m")).single()
+            assertTrue(track.url!!.startsWith(server.url("/Audio/a/universal?UserId=uid&").toString()))
+            assertFalse("the token goes into a header", "secret" in track.url!!)
+            server.takeRequest()
+            assertEquals("a,b,m", server.takeRequest().requestUrl!!.queryParameter("Ids"))
         }
     }
 }

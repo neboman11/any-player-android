@@ -64,6 +64,20 @@ class PlayHistoryTest {
         assertEquals(60_000, play["listened_ms"]!!.jsonPrimitive.int)
     }
 
+    @Test fun `plays stored by older versions leave without credentials`() = runBlocking {
+        configure()
+        outbox.save(row("a").copy(imageUrl = "http://me:FAKE-PASSWORD@plex:32400/library/metadata/7/thumb/1?X-Plex-Token=FAKE-PLEX-TOKEN"))
+        outbox.save(row("b").copy(imageUrl = "http://plex:99999/thumb?X-Plex-Token=FAKE-PLEX-TOKEN"))
+        outbox.save(row("c").copy(imageUrl = "content://media/audio/1?tag=2&token=FAKE-TOKEN"))
+        outbox.save(row("d").copy(imageUrl = "content://user:FAKE-PASSWORD@media/audio/2"))
+        server.enqueue(MockResponse().setBody("""{"accepted":4}"""))
+        history().start(); awaitEmpty()
+        val body = server.takeRequest().body.readUtf8()
+        assertFalse(body, "FAKE" in body)
+        val pictures = Json.parseToJsonElement(body).jsonObject["plays"]!!.jsonArray.map { it.jsonObject["image_url"]?.jsonPrimitive?.contentOrNull }
+        assertEquals(listOf("http://plex:32400/library/metadata/7/thumb/1", null, "content://media/audio/1?tag=2", null), pictures)
+    }
+
     @Test fun `only the refused play is dropped and the rest upload`() = runBlocking {
         configure(); listOf("a", "b", "c").forEach { outbox.save(row(it)) }
         val stored = java.util.concurrent.ConcurrentLinkedQueue<String>()

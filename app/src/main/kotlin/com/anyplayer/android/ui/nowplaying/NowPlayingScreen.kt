@@ -62,6 +62,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.anyplayer.android.core.model.PlaybackStateType
 import com.anyplayer.android.core.model.RepeatMode
 import com.anyplayer.android.dj.PreparationStatus
+import com.anyplayer.android.playback.backend.ItemKey
 import com.anyplayer.android.ui.components.Artwork
 import com.anyplayer.android.ui.components.LabelBadge
 import com.anyplayer.android.ui.components.Pill
@@ -80,7 +81,7 @@ class NowPlayingActions(
     val onTogglePlayPause: () -> Unit,
     val onNext: () -> Unit,
     val onPrevious: () -> Unit,
-    val onSeek: (Long) -> Unit,
+    val onSeek: (Long, ItemKey?) -> Unit,
     val onVolume: (Int) -> Unit,
     val onToggleShuffle: () -> Unit,
     val onRepeat: (RepeatMode) -> Unit,
@@ -154,6 +155,7 @@ fun NowPlayingScreen(state: NowPlayingUi, actions: NowPlayingActions) {
                 anchorElapsedMs = state.anchorElapsedMs,
                 durationMs = state.durationMs,
                 canSeek = state.canSeek,
+                item = state.item,
                 positionMs = actions.positionMs,
                 onSeek = actions.onSeek,
             )
@@ -235,8 +237,9 @@ private fun PositionSection(
     anchorElapsedMs: Long,
     durationMs: Long,
     canSeek: Boolean,
+    item: ItemKey?,
     positionMs: () -> Long,
-    onSeek: (Long) -> Unit,
+    onSeek: (Long, ItemKey?) -> Unit,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val position by produceState(initialValue = anchorPositionMs, isPlaying, anchorPositionMs, anchorElapsedMs, lifecycleOwner) {
@@ -252,12 +255,12 @@ private fun PositionSection(
     }
     val drag = remember { SliderDragState() }
     val max = durationMs.coerceAtLeast(1L).toFloat()
-    val shown = drag.displayValue(position.toFloat()).coerceIn(0f, max)
+    val shown = drag.displayValue(position.toFloat(), item).coerceIn(0f, max)
     Column {
         Slider(
             value = shown,
-            onValueChange = drag::onValueChange,
-            onValueChangeFinished = { drag.onValueChangeFinished { onSeek(it.toLong()) } },
+            onValueChange = { drag.onValueChange(it, item) },
+            onValueChangeFinished = { drag.onValueChangeFinished { onSeek(it.toLong(), drag.item) } },
             valueRange = 0f..max,
             enabled = canSeek,
             modifier = Modifier.semantics { contentDescription = "Playback position" },
@@ -366,7 +369,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.queueItems(queue: Que
     }
     if (queue.history.isNotEmpty()) {
         item(key = "history_title", contentType = "title") {
-            val count = queue.history.size
+            val count = queue.playedTracks
             SectionTitle(if (count == 1) "1 track already played" else "$count tracks already played")
         }
         items(queue.history, key = { "history_${it.key}" }, contentType = { "queue_row" }) { row ->
@@ -407,7 +410,12 @@ private fun QueueRow(row: QueueRowUi, subdued: Boolean, onPlayEntry: (Long) -> U
             Artwork(row.imageUrl, size = 40.dp, cornerRadius = 6.dp)
         }
         Column(modifier = Modifier.weight(1f)) {
-            Text(row.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                row.title,
+                style = MaterialTheme.typography.bodyLarge,
+                maxLines = if (row.isBlock) 2 else 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Text(
                 row.subtitle,
                 style = MaterialTheme.typography.bodySmall,

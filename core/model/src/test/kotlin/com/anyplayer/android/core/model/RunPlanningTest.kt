@@ -17,6 +17,56 @@ class RunPlanningTest {
         }
     }
 
+    @Test fun windowNeverEndsInsideBlock() {
+        val tracks = (0 until 60).map { jf("t$it") }
+        val paired = QueueOps.replace(QueueState(), tracks, 0, Random(1), links = setOf(49, 50))
+        assertEquals(52, planRun(paired, 0, null, 50)!!.items.size)
+        assertEquals(50, planRun(QueueOps.replace(QueueState(), tracks, 0, Random(1)), 0, null, 50)!!.items.size)
+    }
+
+    @Test fun runStartingInsideABlockPlaysItsRest() {
+        val s = QueueOps.replace(QueueState(), listOf(jf("x"), jf("a"), jf("b"), jf("c"), jf("y")), 0, Random(1), links = setOf(1, 2))
+        assertEquals(listOf("b@2", "c@3", "y@4"), planRun(s, 2, null).describe())
+        assertEquals(s.entries[3].uid, planRun(s, 2, null)!!.blockEndUid)
+        assertEquals("the window still reaches the end of the block", listOf("b@2", "c@3"), planRun(s, 2, null, maxItems = 1).describe())
+        val looping = QueueOps.setRepeat(s, RepeatMode.ONE)
+        assertEquals(listOf("b@2", "c@3"), planRun(looping, 2, null).describe())
+    }
+
+    @Test fun unplayableSongsAtTheWindowEndDoNotCutABlock() {
+        // The window is full after a; the block b-u-c starts right behind it and must not be entered.
+        val behind = QueueOps.replace(QueueState(), listOf(jf("x"), jf("a"), jf("b"), dead("u"), jf("c")), 0, Random(1), links = setOf(2, 3))
+        assertEquals(listOf("x@0", "a@1"), planRun(behind, 0, null, maxItems = 2).describe())
+        // The window is full in the middle of a block whose next song cannot play.
+        val inside = QueueOps.replace(QueueState(), listOf(jf("x"), jf("a"), dead("u"), jf("b"), jf("y")), 0, Random(1), links = setOf(1, 2))
+        assertEquals(listOf("x@0", "a@1", "b@3"), planRun(inside, 0, null, maxItems = 2).describe())
+        // An unplayable first song does not hide that its block starts here.
+        val headless = QueueOps.replace(QueueState(), listOf(jf("x"), dead("u"), jf("b"), jf("c")), 0, Random(1), links = setOf(1, 2))
+        assertEquals(listOf("x@0"), planRun(headless, 0, null, maxItems = 1).describe())
+    }
+
+    @Test fun mixedBlockSplitsByBackend() {
+        val s = QueueOps.replace(QueueState(), listOf(jf("a"), sp("b")), 0, Random(1), links = setOf(0))
+        assertEquals(BackendKind.EXO, planRun(s, 0, null)!!.kind)
+        assertEquals(listOf("a@0"), planRun(s, 0, null).describe())
+    }
+
+    @Test fun repeatOneRunStopsAtBlockEnd() {
+        val s = QueueOps.replace(QueueState(repeat = RepeatMode.ONE), listOf(jf("x"), jf("a"), jf("b"), jf("y")), 1, Random(1), links = setOf(1))
+        assertEquals(listOf("a@1", "b@2"), planRun(s, 1, null).describe())
+        assertEquals(listOf("x@0", "a@1", "b@2", "y@3"), planRun(s.copy(entries = s.entries.map { it.copy(linkedToNext = false) }), 0, null).describe())
+    }
+
+    @Test fun runKnowsWhereItsFirstBlockEnds() {
+        val s = QueueOps.replace(QueueState(), listOf(jf("a"), jf("b"), dead("c"), jf("d"), sp("e")), 0, Random(1), links = setOf(0, 1, 3))
+        fun endFrom(pos: Int) = planRun(s, pos, null)!!.blockEndUid?.let { uid -> s.entries.first { it.uid == uid }.track.label }
+        assertEquals("b", endFrom(0))
+        assertEquals("b", endFrom(1))
+        assertEquals("d", endFrom(3))
+        assertEquals("e", endFrom(4))
+        assertNull(planRun(q(jf("a"), jf("b")), 0, null)!!.blockEndUid)
+    }
+
     @Test
     fun backendFor_classifiesBySourceAndScheme() {
         assertEquals(BackendKind.SPOTIFY, backendFor(sp("s")))

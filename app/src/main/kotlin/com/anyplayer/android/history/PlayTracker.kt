@@ -2,6 +2,7 @@ package com.anyplayer.android.history
 
 import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.core.model.withoutCredentials
 import com.anyplayer.android.data.db.entity.PlayOutboxEntity
 import java.util.TimeZone
 import java.util.UUID
@@ -92,7 +93,7 @@ internal class PlayTracker(
         id = listen.id, source = listen.track.source, trackId = listen.track.id, title = listen.track.title,
         artist = listen.track.artist, album = listen.track.album, durationMs = listen.durationMs,
         // Plex and Jellyfin artwork URLs can carry server tokens.
-        imageUrl = listen.track.imageUrl.takeIf { listen.track.source == SourceType.SPOTIFY },
+        imageUrl = listen.track.imageUrl.takeIf { listen.track.source == SourceType.SPOTIFY }?.let(::withoutCredentials),
         startedAtMs = listen.startedAtMs, endedAtMs = listen.endedAtMs,
         utcOffsetMinutes = utcOffsetMinutes(listen.startedAtMs), listenedMs = listen.listenedMs, finished = finished,
     )

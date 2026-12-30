@@ -41,6 +41,10 @@ internal class FakeJellyfin(val server: TestServer) {
     private fun items(request: Recorded): MockResponse {
         val search = request.query("searchTerm")
         if (search != null && searchFailure || search == null && request.query("ParentId") == null && playlistFailure) return unavailable()
+        request.query("Ids")?.let { ids ->
+            val found = tracks().filter { it.getString("Id") in ids.split(',') }
+            return response(body = JSONObject().put("Items", JSONArray(found)).toString())
+        }
         val rows = if (request.query("ParentId") != null || request.query("IncludeItemTypes") == "Audio") tracks() else playlists()
         val filtered = if (search == null) rows else rows.filter { it.getString("Name").contains(search, ignoreCase = true) }
         val offset = request.query("StartIndex")?.toIntOrNull() ?: 0
@@ -62,7 +66,8 @@ internal class FakeJellyfin(val server: TestServer) {
 
 internal class FakePlex(val server: TestServer) {
     val url = server.url("/plex")
-    val token = "px-tok"
+    /** Another value stands for another account. */
+    @Volatile var token = "px-tok"
     @Volatile var online = true
     @Volatile var playlistFailure = false
     @Volatile var searchFailure = false
@@ -76,6 +81,10 @@ internal class FakePlex(val server: TestServer) {
                 request.path == "/plex/identity" -> container(emptyList())
                 request.path == "/plex/playlists/all" -> if (playlistFailure) unavailable() else page(request, playlists())
                 request.path.startsWith("/plex/playlists/") && request.path.endsWith("/items") -> page(request, tracks())
+                // Like Plex, 404 when nothing in the list exists.
+                request.path.startsWith("/plex/library/metadata/") -> request.path.substringAfterLast('/').split("%2C", ",").let { ids ->
+                    tracks().filter { it.getString("ratingKey") in ids }.let { if (it.isEmpty()) response(404, "{}") else container(it) }
+                }
                 request.path == "/plex/search" -> if (searchFailure) unavailable() else {
                     val query = request.query("query").orEmpty()
                     container((tracks() + playlists()).filter { it.getString("title").contains(query, ignoreCase = true) })

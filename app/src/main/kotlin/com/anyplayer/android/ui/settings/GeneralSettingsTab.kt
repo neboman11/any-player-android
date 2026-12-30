@@ -3,11 +3,15 @@ package com.anyplayer.android.ui.settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.anyplayer.android.data.transfer.ExportMode
 import com.anyplayer.android.data.transfer.MergePolicy
@@ -41,23 +45,51 @@ internal fun GeneralSettingsTab(viewModel: GeneralSettingsViewModel) {
     Text("Data", style = MaterialTheme.typography.titleMedium)
     DataWorkflows(viewModel, state.transferBusy)
     if (state.transferStatus != "State transfer idle") { HorizontalDivider(); Text(state.transferStatus) }
-    if (state.confirmOverwrite) AlertDialog(onDismissRequest = viewModel::cancelPull,
-        title = { Text("Confirm playlist overwrite") },
-        text = { Text("Syncing playlists replaces local playlists with server state and may delete local-only playlists. Continue?") },
-        confirmButton = { TextButton(onClick = viewModel::confirmPull) { Text("Continue") } },
-        dismissButton = { Column {
-            TextButton(onClick = { viewModel.resolveConflict(true) }) { Text("Keep this device's playlists") }
-            TextButton(onClick = viewModel::cancelPull) { Text("Cancel") }
-        } })
-    if (state.sync.conflictPending) AlertDialog(onDismissRequest = viewModel::cancelConflict,
-        title = { Text("Sync server already has data") },
-        text = { Text("This server already has synced data for at least one enabled domain. Keep this device's data (overwrites the server) or take the server's data (overwrites this device)?") },
-        confirmButton = { TextButton(onClick = { viewModel.resolveConflict(true) }) { Text("Keep This Device") } },
-        dismissButton = { Column {
-            TextButton(onClick = { viewModel.resolveConflict(false) }) { Text("Use Server Data") }
-            TextButton(onClick = viewModel::cancelConflict) { Text("Cancel") }
-        } })
 }
+
+/**
+ * The open question, on every tab. One about all domains comes first, so there are never two dialogs. Each button
+ * answers the question its dialog was opened for, not the one that is open when the click arrives.
+ */
+@Composable
+internal fun SyncQuestionDialog(viewModel: GeneralSettingsViewModel) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val changed = if (state.askedAgain) "The data has changed since your last answer, so nothing was replaced. " else ""
+    state.conflictQuestion?.let { question ->
+        QuestionDialog("Sync server already has data",
+            changed + "This server already has synced data for at least one enabled domain. Keep this device's data (overwrites the server) or take the server's data (overwrites this device)?",
+            onCancel = { viewModel.cancelQuestion(question) }) {
+            TextButton(onClick = { viewModel.resolveConflict(question, true) }) { Text("Keep This Device") }
+            TextButton(onClick = { viewModel.resolveConflict(question, false) }) { Text("Use Server Data") }
+        }
+    } ?: state.overwriteQuestion?.let { question ->
+        QuestionDialog("Which playlists do you want to keep?",
+            changed + "This device and the server have different playlists. The playlists you don't keep will be replaced.",
+            onCancel = { viewModel.cancelQuestion(question) }) {
+            TextButton(onClick = { viewModel.resolveConflict(question, false) }) { Text("Keep server playlists") }
+            TextButton(onClick = { viewModel.resolveConflict(question, true) }) { Text("Keep this device's playlists") }
+        }
+    }
+}
+
+/**
+ * Made for large text on a low screen, too: the title scrolls with the text, or it would leave no room for it, the
+ * buttons are one column, as they can wrap with a gap that hides the last one, and the dialog may be as wide as fits.
+ */
+@Composable
+private fun QuestionDialog(title: String, text: String, onCancel: () -> Unit, answers: @Composable ColumnScope.() -> Unit) = AlertDialog(
+    onDismissRequest = onCancel,
+    modifier = Modifier.padding(horizontal = 24.dp),
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+    text = { Column(Modifier.verticalScroll(rememberScrollState()), Arrangement.spacedBy(16.dp)) {
+        Text(title, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.headlineSmall)
+        Text(text)
+    } },
+    confirmButton = { Column(horizontalAlignment = Alignment.End) {
+        answers()
+        TextButton(onClick = onCancel) { Text("Cancel") }
+    } },
+)
 
 private enum class DataWorkflow { NONE, EXPORT, IMPORT, CONFIG }
 
@@ -104,7 +136,7 @@ private fun DataWorkflows(viewModel: GeneralSettingsViewModel, busy: Boolean) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ExportMode.entries.forEach { choice -> FilterChip(mode == choice, { modeName = choice.name }, enabled = !busy, label = { Text(choice.name.lowercase()) }) }
         }
-        Text(if (mode == ExportMode.PORTABLE) "Portable: playlists and server URLs only, no auth tokens. Safe to share." else "Private: includes auth tokens. Encrypt with a passphrase.")
+        Text(if (mode == ExportMode.PORTABLE) "Portable: playlists, queue and server addresses, without tokens or passwords. Files exported by earlier versions may contain a Plex token; do not share those." else "Private: also includes the tokens of your music servers. Encrypted with your passphrase.")
         if (mode == ExportMode.PRIVATE) SettingsField(passphrase, { passphrase = it }, "Passphrase", secret = true)
         Button(onClick = { exportLauncher.launch("any-player-state.json") }, enabled = !busy && (mode == ExportMode.PORTABLE || passphrase.isNotBlank())) { Text("Choose location & Export") }
     } else {

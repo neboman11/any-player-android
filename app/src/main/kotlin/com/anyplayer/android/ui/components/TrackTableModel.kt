@@ -3,6 +3,7 @@ package com.anyplayer.android.ui.components
 import androidx.compose.runtime.Immutable
 import com.anyplayer.android.core.model.SourceType
 import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.data.playlists.PlaylistEntry
 
 enum class TrackSortColumn(val label: String) {
     TITLE("Title"),
@@ -22,7 +23,10 @@ data class TrackSort(val column: TrackSortColumn? = null, val ascending: Boolean
     }
 }
 
-/** One table row; [originalIndex] is the position in the unsorted, unfiltered list (the row key). */
+/**
+ * One table row; [originalIndex] is the position in the unsorted, unfiltered list (the row key). [entry] names the
+ * shown song in a playlist that can be edited, whatever is at that position by the time the user acts.
+ */
 @Immutable
 data class TrackRowUi(
     val originalIndex: Int,
@@ -31,6 +35,7 @@ data class TrackRowUi(
     val subtitle: String,
     val durationText: String,
     val sourceLabel: String,
+    val entry: PlaylistEntry? = null,
 )
 
 @Immutable
@@ -40,10 +45,13 @@ data class TrackTableUi(
     val totalCount: Int = 0,
 )
 
+/** Row menu entries, in menu order. */
 enum class TrackRowAction(val label: String) {
     PLAY("Play"),
     ADD_TO_QUEUE("Add to Queue"),
     ADD_TO_PLAYLIST("Add to Playlist"),
+    PLAY_AFTER("Play right after this…"),
+    UNPAIR("Unpair"),
     REMOVE("Remove"),
 }
 
@@ -79,7 +87,7 @@ object TrackTables {
         return result
     }
 
-    fun rowFor(index: Int, track: Track) = TrackRowUi(
+    fun rowFor(index: Int, track: Track, entry: PlaylistEntry? = null) = TrackRowUi(
         originalIndex = index,
         track = track,
         title = "${index + 1}. ${track.title}",
@@ -89,6 +97,7 @@ object TrackTables {
             .ifEmpty { "—" },
         durationText = formatDuration(track.durationMs),
         sourceLabel = sourceLabel(track.source),
+        entry = entry,
     )
 
     /** Clipboard lines of `title\tartist\talbum`; tabs/newlines inside a field become a space. */

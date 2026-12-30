@@ -47,6 +47,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.anyplayer.android.ui.components.Artwork
 import com.anyplayer.android.ui.components.LocalSnackbarHostState
+import com.anyplayer.android.ui.components.MessagesEffect
 import com.anyplayer.android.ui.nav.AnyPlayerNavigation
 import com.anyplayer.android.ui.nav.MainDestination
 import com.anyplayer.android.ui.nav.YOUR_YEAR_ROUTE
@@ -62,6 +63,9 @@ fun AnyPlayerShell(viewModel: ShellViewModel = hiltViewModel()) {
     val mini by viewModel.miniPlayer.collectAsStateWithLifecycle()
     val startup by viewModel.startupBanner.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
+    LaunchedEffect(viewModel, snackbar) {
+        viewModel.playbackNotices.collect { snackbar.showSnackbar(it.message) }
+    }
     val navigate: (MainDestination) -> Unit = { destination ->
         controller.navigate(destination.route) {
             popUpTo(controller.graph.findStartDestination().id) { saveState = true }
@@ -80,6 +84,8 @@ fun AnyPlayerShell(viewModel: ShellViewModel = hiltViewModel()) {
         }
     }
     CompositionLocalProvider(LocalSnackbarHostState provides snackbar) {
+        // Settings shows the question itself.
+        if (route != null && route != MainDestination.SETTINGS.route) MessagesEffect(viewModel.syncNotices)
         Scaffold(
             topBar = {
                 if (!fullScreen) TopAppBar(

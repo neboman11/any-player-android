@@ -27,13 +27,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
  * General sync fields persist on IME Done/focus loss; SAF metadata and file work run on IO.
  */
 @Composable
-fun SettingsScreen(modifier: Modifier = Modifier, onOpenYourYear: () -> Unit = {}) {
-    val general: GeneralSettingsViewModel = hiltViewModel()
+fun SettingsScreen(modifier: Modifier = Modifier, onOpenYourYear: () -> Unit = {}, general: GeneralSettingsViewModel = hiltViewModel()) {
     val providers: ProvidersSettingsViewModel = hiltViewModel()
     val dj: AiDjSettingsViewModel = hiltViewModel()
     var selectedTab by rememberSaveable { mutableStateOf("GENERAL") }
     SpotifyAuthLauncher(providers)
     SpotifyResultReveal(providers) { general.commitFields(); selectedTab = "PROVIDERS" }
+    SyncQuestionDialog(general)
     DisposableEffect(general) { onDispose { general.commitFields() } }
     Column(modifier.fillMaxSize()) {
         TabRow(selectedTabIndex = listOf("GENERAL", "PROVIDERS", "AI_DJ").indexOf(selectedTab)) {

@@ -83,56 +83,145 @@ class SettingsViewModelsTest {
         runCurrent(); vm.setDomain("playlists", false)
         assertFalse(settings.writes.receive().syncPlaylists)
     }
-    @Test fun backgroundPlaylistConflictDoesNotOpenDialogOnSettingsVisits() = runTest(dispatcher) {
-        val sync = FakeSync().apply { state.value = state.value.copy(playlistConfirmationRequired = true) }
+    @Test fun anOpenPlaylistQuestionIsShownWheneverSettingsIsOpen() = runTest(dispatcher) {
+        val sync = FakeSync().apply { askAboutPlaylists() }
         val first = general(sync = sync); runCurrent()
-        assertFalse("Opening Settings is not permission to overwrite", first.state.value.confirmOverwrite)
+        assertEquals("on opening Settings", sync.state.value.playlistQuestion, first.state.value.overwriteQuestion)
+        assertFalse(first.state.value.askedAgain)
         first.viewModelScope.cancel()
         val second = general(sync = sync); runCurrent()
-        assertFalse(second.state.value.confirmOverwrite)
+        assertEquals("not answered yet", sync.state.value.playlistQuestion, second.state.value.overwriteQuestion)
+        second.cancelQuestion(second.state.value.overwriteQuestion!!); runCurrent()
+        assertNull(second.state.value.overwriteQuestion)
+        second.viewModelScope.cancel()
+        val third = general(sync = sync); runCurrent()
+        assertNull("cancelled", third.state.value.overwriteQuestion)
+        sync.askAboutPlaylists(); runCurrent()
+        assertEquals("while Settings is open", sync.state.value.playlistQuestion, third.state.value.overwriteQuestion)
+        assertTrue(sync.answers.isEmpty() && sync.pulls == 0)
+    }
+    @Test fun onlyOneQuestionIsShownAtATime() = runTest(dispatcher) {
+        for (playlistsFirst in listOf(true, false)) for (cancel in listOf(true, false)) {
+            val name = "playlistsFirst=$playlistsFirst cancel=$cancel"
+            val sync = FakeSync(); val vm = general(sync = sync); runCurrent()
+            if (playlistsFirst) { sync.askAboutPlaylists(); runCurrent(); sync.askAboutEverything() } else { sync.askAboutEverything(); runCurrent(); sync.askAboutPlaylists() }
+            runCurrent()
+            val all = sync.state.value.conflictQuestion!!
+            assertEquals(name, all to null, vm.state.value.run { conflictQuestion to overwriteQuestion })
+            if (cancel) vm.cancelQuestion(all) else vm.resolveConflict(all, true)
+            runCurrent()
+            val playlists = sync.state.value.playlistQuestion!!
+            assertEquals(name, null to playlists, vm.state.value.run { conflictQuestion to overwriteQuestion })
+            assertFalse("it was open before the answer", vm.state.value.askedAgain)
+            vm.resolveConflict(playlists, false); runCurrent()
+            assertEquals(if (cancel) listOf(false) else listOf(true, false), sync.answers)
+            assertNull(vm.state.value.overwriteQuestion)
+            // One that comes up after the answer is about changed data.
+            sync.askAboutPlaylists(); runCurrent()
+            assertTrue(vm.state.value.askedAgain)
+        }
+    }
+
+    /** The note belongs to a question that followed an answer, not to a conflict of another day. */
+    @Test fun theNoteAboutChangedDataEndsWithTheAnswer() = runTest(dispatcher) {
+        val sync = FakeSync(); val vm = general(sync = sync)
+        for (settled in listOf(false, true)) {
+            sync.state.value = sync.state.value.copy(playlistSyncPaused = true)
+            sync.askAboutPlaylists(); runCurrent()
+            vm.resolveConflict(vm.state.value.overwriteQuestion!!, true)
+            sync.state.value = sync.state.value.copy(inProgress = true); runCurrent()
+            sync.state.value = sync.state.value.copy(inProgress = false, playlistSyncPaused = !settled); runCurrent()
+            sync.askAboutPlaylists(); runCurrent()
+            assertEquals("settled=$settled", !settled, vm.state.value.askedAgain)
+            vm.cancelQuestion(vm.state.value.overwriteQuestion!!); runCurrent()
+        }
     }
 
     @Test fun keepDeviceChoiceDismissesPullDialog() = runTest(dispatcher) {
         val sync = FakeSync(); val vm = general(sync = sync)
         runCurrent(); vm.requestPull()
-        sync.state.value = sync.state.value.copy(playlistConfirmationRequired = true)
+        sync.askAboutPlaylists()
         runCurrent()
-        assertTrue(vm.state.value.confirmOverwrite)
-        vm.resolveConflict(true); runCurrent()
-        assertFalse(vm.state.value.confirmOverwrite)
-        assertEquals("Keep must not issue a destructive pull", listOf(false), sync.pulls)
+        assertNotNull(vm.state.value.overwriteQuestion)
+        vm.resolveConflict(vm.state.value.overwriteQuestion!!, true); runCurrent()
+        assertNull(vm.state.value.overwriteQuestion)
+        assertEquals("Keep must not issue a destructive pull", 1, sync.pulls)
+        assertEquals(listOf(true), sync.answers)
     }
 
     @Test fun manualPlaylistPullRunsMergeBeforeAskingForConfirmation() = runTest(dispatcher) {
         val sync = FakeSync(); val vm = general(sync = sync)
         runCurrent(); vm.requestPull()
-        assertFalse(vm.state.value.confirmOverwrite)
-        assertEquals(listOf(false), sync.pulls)
-        vm.cancelPull()
-        assertEquals(listOf(false), sync.pulls)
+        assertNull(vm.state.value.overwriteQuestion)
+        assertEquals(1, sync.pulls)
+        assertEquals(1, sync.pulls)
     }
     @Test fun playlistDialogOnlyFollowsEngineConflictAndContinueForcesOverwrite() = runTest(dispatcher) {
         val sync = FakeSync(); val vm = general(sync = sync)
         runCurrent(); vm.requestPull()
-        assertFalse(vm.state.value.confirmOverwrite)
-        sync.state.value = sync.state.value.copy(playlistConfirmationRequired = true)
+        assertNull(vm.state.value.overwriteQuestion)
+        sync.askAboutPlaylists()
         runCurrent()
-        assertTrue(vm.state.value.confirmOverwrite)
-        vm.cancelPull()
-        assertFalse(vm.state.value.confirmOverwrite)
-        assertEquals(listOf(false), sync.pulls)
-        sync.state.value = sync.state.value.copy(playlistConfirmationRequired = false)
+        assertNotNull(vm.state.value.overwriteQuestion)
+        vm.cancelQuestion(vm.state.value.overwriteQuestion!!)
+        assertNull(vm.state.value.overwriteQuestion)
+        assertEquals(1, sync.pulls)
+        sync.askAboutPlaylists(false)
         runCurrent(); vm.requestPull()
-        sync.state.value = sync.state.value.copy(playlistConfirmationRequired = true)
-        runCurrent(); vm.confirmPull()
-        assertFalse(vm.state.value.confirmOverwrite)
-        assertEquals(listOf(false, false, true), sync.pulls)
+        sync.askAboutPlaylists()
+        runCurrent(); vm.resolveConflict(vm.state.value.overwriteQuestion!!, false)
+        assertNull(vm.state.value.overwriteQuestion)
+        assertEquals(2, sync.pulls)
+        assertEquals("the answer belongs to the question that was shown", listOf(false), sync.answers)
+        runCurrent()
+        // Playlists changed since: the engine asks again, and so does the dialog.
+        sync.askAboutPlaylists()
+        runCurrent()
+        assertNotNull(vm.state.value.overwriteQuestion)
+    }
+    /** The playlists change while the dialog is open: the user has not read about those. */
+    @Test fun aClickInAnOutdatedDialogOnlyOpensTheCurrentQuestion() = runTest(dispatcher) {
+        for (click in listOf<GeneralSettingsViewModel.(Long) -> Unit>({ resolveConflict(it, true) }, { resolveConflict(it, false) }, { cancelQuestion(it) }))
+            for (all in listOf(false, true)) {
+                val sync = FakeSync(); val vm = general(sync = sync)
+                fun ask() = if (all) sync.askAboutEverything() else sync.askAboutPlaylists()
+                fun shown() = vm.state.value.run { if (all) conflictQuestion else overwriteQuestion }
+                runCurrent(); vm.requestPull()
+                ask(); runCurrent()
+                val read = shown()!!
+                ask(); runCurrent()
+                assertEquals("the open dialog does not silently become another one", read, shown())
+                vm.click(read); runCurrent()
+                assertTrue(sync.answers.isEmpty() && sync.dismissals.isEmpty())
+                val current = shown()!!
+                assertNotEquals(read, current)
+                assertTrue("and says so", vm.state.value.askedAgain)
+                vm.click(read); runCurrent()
+                assertEquals("a second click on the old one", current, shown())
+                assertTrue(sync.answers.isEmpty() && sync.dismissals.isEmpty())
+                vm.click(current); vm.click(current); runCurrent()
+                assertEquals("once", 1, sync.answers.size + sync.dismissals.size)
+                assertNull(shown())
+            }
+    }
+    @Test fun cancelUsesTheQuestionUp() = runTest(dispatcher) {
+        val sync = FakeSync(); val vm = general(sync = sync)
+        runCurrent(); vm.requestPull(); sync.askAboutPlaylists(); runCurrent()
+        val question = vm.state.value.overwriteQuestion!!
+        vm.cancelQuestion(question); vm.resolveConflict(question, true); runCurrent()
+        assertTrue("a click that was already on its way", sync.answers.isEmpty())
+        assertEquals(listOf(question), sync.dismissals)
+        vm.requestPull(); sync.askAboutPlaylists(); runCurrent()
+        assertNotEquals(question, vm.state.value.overwriteQuestion)
+        vm.resolveConflict(question, true); runCurrent()
+        assertTrue(sync.answers.isEmpty())
+        assertNotNull(vm.state.value.overwriteQuestion)
     }
     @Test fun disabledPlaylistDomainPullsWithoutConfirmation() = runTest(dispatcher) {
         val settings = FakeSyncSettings().apply { preferences.value = SyncPreferences(syncPlaylists = false) }
         val sync = FakeSync(); val vm = general(settings, sync)
         runCurrent(); vm.requestPull()
-        assertFalse(vm.state.value.confirmOverwrite); assertEquals(listOf(false), sync.pulls)
+        assertNull(vm.state.value.overwriteQuestion); assertEquals(1, sync.pulls)
     }
     @Test fun providerConnectUsesLegacyFeedback() = runTest(dispatcher) {
         val auth = FakeAuth(); val catalog = FakeCatalog().apply {
@@ -254,4 +343,7 @@ class SettingsViewModelsTest {
         vm.state.first { !it.transferBusy }
         assertEquals(before, engine.player.value to engine.queue.value)
     }
+
+    @Test fun theConnectionHintNeverShowsTheLoginInTheServerAddress() = assertEquals("Connected • https://media.example/plex",
+        providerConnectionTooltip(ProviderConnectionProfile(SourceType.PLEX, true, serverUrl = "https://listener:invented@media.example/plex")))
 }

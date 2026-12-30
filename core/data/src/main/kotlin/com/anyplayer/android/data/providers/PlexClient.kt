@@ -14,13 +14,18 @@ import okhttp3.Request
 @Singleton
 class PlexClient @Inject constructor(private val http: OkHttpClient) : ProviderClient {
     override val source = SourceType.PLEX
+    /** Without the login of a proxy, which goes into a header: the addresses of songs and pictures are kept and shown. */
+    private fun address(conn: StoredConnection) = conn.serverUrl.orEmpty().let { if ('@' in it) serverAddress(it) else it }
     private fun url(conn: StoredConnection, path: String, query: Map<String, String> = emptyMap()): String =
-        (conn.serverUrl.orEmpty().trimEnd('/') + "/" + path.trimStart('/')).toHttpUrl().newBuilder().apply {
+        (address(conn).trimEnd('/') + "/" + path.trimStart('/')).toHttpUrl().newBuilder().apply {
             query.forEach { (key, value) -> addQueryParameter(key, value) }
             addQueryParameter("X-Plex-Token", conn.token.orEmpty())
         }.build().toString()
     private suspend fun get(conn: StoredConnection, path: String, query: Map<String, String> = emptyMap()) =
-        http.json(Request.Builder().url(url(conn, path, query)).header("Accept", "application/json").build()).obj("MediaContainer")
+        url(conn, path, query).let { url ->
+            http.json(Request.Builder().url(url).header("Accept", "application/json")
+                .apply { loginFor(url, conn.serverUrl.orEmpty())?.let { header("Authorization", it) } }.build()).obj("MediaContainer")
+        }
     override suspend fun validate(conn: StoredConnection): ValidationResult {
         try { get(conn, "identity") } catch (e: HttpFailure) {
             throw HttpFailure(e.status, "Plex authentication failed: HTTP ${e.status}")
@@ -46,6 +51,8 @@ class PlexClient @Inject constructor(private val http: OkHttpClient) : ProviderC
     override suspend fun playlists(conn: StoredConnection): List<Playlist> = pages(conn, "playlists/all", mapOf("type" to "15")).mapNotNull { playlist(conn, it) }
     override suspend fun playlistTracks(conn: StoredConnection, playlistId: String): List<Track> =
         pages(conn, "playlists/$playlistId/items").mapNotNull { track(conn, it) }
+    override suspend fun tracksById(conn: StoredConnection, ids: List<String>): List<Track> =
+        get(conn, "library/metadata/" + ids.joinToString(",")).array("Metadata").mapNotNull { track(conn, it) }
     override suspend fun search(conn: StoredConnection, query: String, type: SearchType, limit: Int): SearchResult {
         val params = if (type == SearchType.TRACKS) mapOf("containerStart" to "0", "containerSize" to "${limit.coerceAtMost(50)}")
             else mapOf("limit" to "${limit.coerceAtMost(50)}")

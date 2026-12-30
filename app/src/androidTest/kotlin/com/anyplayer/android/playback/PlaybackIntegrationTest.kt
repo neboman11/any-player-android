@@ -187,6 +187,70 @@ class PlaybackIntegrationTest {
         assertFalse(engine.player.value.playRequested)
     }
 
+    @Test fun browsingToSecondSongLoadsWholePair() = runBlocking {
+        val songs = songs(4)
+        queue(songs, links = setOf(1))
+        val car = connect()
+        browseTo(car, engine.queue.value.entries[2].uid, 20_000)
+        playing(songs[1])
+        assertEquals(listOf(songs[1], songs[2]), engine.queue.value.entries.map { it.track })
+        assertEquals(setOf(0), engine.queue.value.links)
+        assertEquals(0, engine.queue.value.cursor)
+        assertTrue("the second song's position was applied to the first", engine.positionMs() < 10_000)
+        awaitUntil { onMain { car.mediaItemCount == 2 && car.currentMediaItemIndex == 0 && car.mediaMetadata.title.toString() == songs[1].title } }
+    }
+
+    @Test fun browsingToSecondSongOfPairOnlyQueueStartsAtFirst() = runBlocking {
+        val songs = songs(2)
+        queue(songs, 1, links = setOf(0))
+        engine.seekTo(20_000)
+        awaitUntil { engine.positionMs() == 20_000L }
+        val uids = engine.queue.value.entries.map { it.uid }
+        val car = connect()
+        browseTo(car, uids[1], 20_000)
+        playing(songs[0])
+        assertEquals("the queue was replaced", uids, engine.queue.value.entries.map { it.uid })
+        assertEquals(setOf(0), engine.queue.value.links)
+        assertTrue("the second song's position was applied to the first", engine.positionMs() < 10_000)
+        awaitUntil(message = "controller shows the whole pair") {
+            onMain { car.mediaItemCount == 2 && car.currentMediaItemIndex == 0 && car.mediaMetadata.title.toString() == songs[0].title }
+        }
+        onMain { car.seekTo(29_000) }
+        playing(songs[1])
+        awaitUntil(message = "controller follows into the second song") {
+            onMain { car.currentMediaItemIndex == 1 && car.mediaMetadata.title.toString() == songs[1].title }
+        }
+    }
+
+    @Test fun controllerSeekInsideSecondSongDoesNotRestartPair() = runBlocking {
+        val songs = songs(3)
+        queue(songs, 1, links = setOf(0))
+        val starts = CopyOnWriteArrayList<Long>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) { engine.events.collect { if (it is EngineEvent.TrackStarted) starts += it.uid } }
+        try {
+            val car = connect()
+            onMain { car.play() }
+            playing(songs[1])
+            awaitUntil { onMain { car.currentMediaItemIndex == 1 && car.isPlaying } }
+            val second = engine.queue.value.current!!.uid
+            for ((position, seek) in listOf<Pair<Long, (Long) -> Unit>>(
+                20_000L to { ms -> car.seekTo(ms) },
+                10_000L to { ms -> car.seekTo(1, ms) },
+                0L to { ms -> car.seekTo(ms) },
+            )) {
+                onMain { seek(position) }
+                awaitUntil(message = "seek to $position within the second song") {
+                    engine.positionMs() in position..position + 3_000 && onMain { car.currentPosition in position..position + 3_000 }
+                }
+                playing(songs[1])
+            }
+            assertEquals("another song was started", setOf(second), starts.toSet())
+            // Choosing the second song itself, rather than a point in it, starts the pair.
+            onMain { car.seekToDefaultPosition(1) }
+            playing(songs[0])
+        } finally { collector.cancelAndJoin() }
+    }
+
     @Test fun restoredQueueCursorAndPositionAreAvailableToCarBeforePlayback() = runBlocking {
         val songs = songs(3)
         seed(songs, order = listOf(3, 1, 2), cursorUid = 1)
@@ -635,15 +699,126 @@ class PlaybackIntegrationTest {
         assertEquals(1f, volume!!, 0.01f)
     }
 
+    @Test fun settingSecondSongOfWholeQueuePreparesThePairWithoutPlaying() = runBlocking {
+        val songs = songs(2)
+        queue(songs, startAt = 1, links = setOf(0))
+        val car = connect()
+        val uid = engine.queue.value.entries[1].uid
+        onMain {
+            car.setMediaItem(MediaItem.Builder().setMediaId(uid.toString()).build())
+            car.prepare()
+        }
+        awaitUntil { engine.queue.value.current?.track == songs[0] }
+        assertFalse(engine.player.value.playRequested)
+        assertEquals(songs, engine.queue.value.entries.map { it.track })
+        onMain { car.play() }
+        playing(songs[0])
+    }
+
+    @Test fun indexedSeekToZeroStaysOnSecondSongButDefaultPositionStartsThePair() = runBlocking {
+        val songs = songs(3)
+        queue(songs, startAt = 1, links = setOf(0))
+        val car = connect()
+        engine.seekTo(5_000)
+        awaitUntil { engine.positionMs() == 5_000L }
+        onMain { car.seekTo(car.currentMediaItemIndex, 0) }
+        awaitUntil { engine.positionMs() == 0L }
+        assertEquals(songs[1], engine.queue.value.current?.track)
+        onMain { car.seekToDefaultPosition(car.currentMediaItemIndex) }
+        playing(songs[0])
+    }
+
+    @Test fun movingToAnotherCopyKeepsTheSoundRunning() = runBlocking {
+        val (repeated, between, after) = songs(3, 12_000)
+        queue(listOf(repeated, between, repeated, after))
+        val car = connect()
+        onMain { car.play() }
+        playing(repeated)
+        awaitUntil { engine.positionMs() > 1_500 }
+        val seen = CopyOnWriteArrayList<Int>()
+        val watch = launch(kotlinx.coroutines.Dispatchers.Default) { engine.queue.collect { seen += it.cursor } }
+        var last = onMain { exo.positionMs() }
+        val start = last
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+            assertTrue(engine.moveToCopy(engine.queue.value.entryAt(2).uid, ChangeOrigin.SYNC))
+        }
+        assertEquals(2, engine.queue.value.cursor)
+        while (last < start + 3_000) {
+            kotlinx.coroutines.delay(20)
+            val now = onMain { exo.positionMs() }
+            assertTrue("went back from $last to $now", now >= last)
+            assertEquals(PlaybackStateType.PLAYING, engine.player.value.status)
+            last = now
+        }
+        // What follows the copy plays next, not what followed the first one.
+        playing(after)
+        watch.cancelAndJoin()
+        assertEquals(listOf(0, 2, 3), seen.distinct())
+    }
+
+    @Test fun newDetailsReachTheSessionWithoutInterruptingTheSong() = runBlocking {
+        val songs = songs(3)
+        queue(songs)
+        val car = connect()
+        onMain { car.play() }
+        playing(songs[0])
+        awaitUntil { engine.positionMs() > 1_000 }
+        val before = onMain { exo.positionMs() }
+        val opened = server.log.count { it.path == "/audio/playback-1.wav" }
+        val named = songs.mapIndexed { i, song -> song.copy(title = "Renamed ${i + 1}", imageUrl = "https://art.example/$i.png") }
+        onMain { engine.updateTracks(named, ChangeOrigin.SYNC) }
+        awaitUntil(message = "new title in the session") {
+            onMain { car.mediaMetadata.title.toString() == "Renamed 1" && car.getMediaItemAt(1).mediaMetadata.title.toString() == "Renamed 2" }
+        }
+        assertEquals("https://art.example/0.png", onMain { car.mediaMetadata.artworkUri.toString() })
+        assertTrue(onMain { exo.positionMs() } >= before)
+        assertEquals(PlaybackStateType.PLAYING, engine.player.value.status)
+        assertEquals("not opened again", opened, server.log.count { it.path == "/audio/playback-1.wav" })
+    }
+
+    @Test fun commandsForASongThePlayerHasLeftDoNotTouchTheNextOne() = runBlocking {
+        val songs = songs(3, 4_000)
+        queue(songs)
+        // Audio needs the app's session, as the test itself is in the background.
+        val car = connect()
+        onMain { car.play() }
+        playing(songs[1])
+        val (first, second, third) = engine.queue.value.entries.map { com.anyplayer.android.playback.backend.ItemKey.Song(it.uid) }
+        awaitUntil { onMain { exo.positionMs() } > 1_000 }
+        val run = com.anyplayer.android.core.model.planRun(engine.queue.value, 0, null)!!
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+            val before = exo.positionMs()
+            exo.seekTo(first, 0)
+            exo.setRepeatOne(first)
+            // The engine's loads are numbered from one, and nothing was reloaded.
+            for (load in 1L..5L) exo.moveToCopy(load, run, from = first, key = third)
+            assertTrue(exo.positionMs() >= before)
+        }
+        playing(songs[2])
+        assertEquals(2, engine.queue.value.cursor)
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { exo.setRepeatOne(third) }
+        kotlinx.coroutines.delay(5_500)
+        assertEquals("the song it is for loops", PlaybackStateType.PLAYING, engine.player.value.status)
+        assertNotEquals(second, third)
+    }
+
     private fun songs(count: Int, durationMs: Long = 30_000) = (1..count).map { n ->
         Track("playback-$n", "Playback Song $n", "Integration Artist", album = "Integration Album", durationMs = durationMs,
             source = SourceType.CUSTOM, url = server.audio("/audio/playback-$n.wav", durationMs))
     }
 
-    private suspend fun queue(songs: List<Track>, startAt: Int = 0) {
+    /** Paired queues load with a SYNC origin, which keeps the exact [startAt] even inside a pair. */
+    private suspend fun queue(songs: List<Track>, startAt: Int = 0, links: Set<Int> = emptySet()) {
         engine.awaitRestored()
-        engine.setQueue(songs, startAt, autoPlay = false)
+        engine.setQueue(songs, startAt, autoPlay = false, origin = if (links.isEmpty()) ChangeOrigin.USER else ChangeOrigin.SYNC, links = links)
         awaitUntil { engine.queue.value.entries.map { it.track } == songs && engine.queue.value.current?.track == songs[startAt] }
+    }
+
+    /** Chooses one item from the browse list, as Android Auto does. */
+    private fun browseTo(car: MediaBrowser, uid: Long, positionMs: Long) = onMain {
+        car.setMediaItem(MediaItem.Builder().setMediaId(uid.toString()).build(), positionMs)
+        car.prepare()
+        car.play()
     }
 
     private suspend fun seed(songs: List<Track>, order: List<Int> = songs.indices.map { it + 1 }, cursorUid: Long = 1) {

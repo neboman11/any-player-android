@@ -5,6 +5,7 @@ import com.anyplayer.android.core.model.*
 import com.anyplayer.android.dj.PreparationStatus
 import com.anyplayer.android.playback.ActiveBreak
 import com.anyplayer.android.playback.PlayerState
+import com.anyplayer.android.playback.backend.ItemKey
 import com.anyplayer.android.ui.nowplaying.*
 import com.anyplayer.android.ui.settings.FakeDj
 import kotlinx.coroutines.*
@@ -65,6 +66,54 @@ class NowPlayingViewModelTest {
         engine.queue.value = engine.queue.value.copy(cursor = 2)
         runCurrent()
         assertEquals(listOf(10L, 12L), vm.state.value.queue.history.map { it.uid })
+    }
+
+    @Test fun rowsFollowAQueueWhoseLinksAloneChange() = runTest(dispatcher) {
+        val tracks = listOf("x", "a", "b").map { track(it) }
+        fun QueueState.linked(vararg links: Int) = QueueOps.replace(this, tracks, 0, kotlin.random.Random(0), links = links.toSet())
+        val engine = RecordingEngine().apply { queue.value = QueueState().linked() }
+        val vm = NowPlayingViewModel(engine, FakeDj(), dispatcher).also { viewModel = it }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect() }
+        runCurrent()
+        fun titles() = vm.state.value.queue.upcoming.map { it.title }
+        assertEquals(listOf("a", "b"), titles())
+        engine.queue.value = engine.queue.value.linked(1); runCurrent()
+        assertEquals(listOf("a → b"), titles())
+        engine.queue.value = engine.queue.value.linked(0); runCurrent()
+        assertEquals(listOf("then: a", "b"), titles())
+        engine.queue.value = engine.queue.value.linked(); runCurrent()
+        assertEquals(listOf("a", "b"), titles())
+    }
+
+    @Test fun cursorMoveInsideBlockReusesRows() = runTest(dispatcher) {
+        val engine = RecordingEngine().apply {
+            queue.value = QueueState(
+                entries = listOf(
+                    QueueEntry(1, track("x")),
+                    QueueEntry(2, track("a", title = "A").copy(imageUrl = "art-a"), linkedToNext = true),
+                    QueueEntry(3, track("b", title = "B").copy(imageUrl = "art-b"), linkedToNext = true),
+                    QueueEntry(4, track("c", title = "C")),
+                    QueueEntry(5, track("d", title = "D"), linkedToNext = true),
+                    QueueEntry(6, track("e", title = "E")),
+                ),
+                order = (0..5).toList(), cursor = 1, contentVersion = 1,
+            )
+        }
+        val vm = NowPlayingViewModel(engine, FakeDj(), dispatcher).also { viewModel = it }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect() }
+        runCurrent()
+        val first = vm.state.value
+        assertEquals("A" to "art-a", first.title to first.imageUrl)
+        assertEquals(listOf("then: B → C", "D → E"), first.queue.upcoming.map { it.title })
+
+        engine.queue.value = engine.queue.value.copy(cursor = 2)
+        runCurrent()
+        val second = vm.state.value
+        // The header follows the playing song, not its block.
+        assertEquals("B" to "art-b", second.title to second.imageUrl)
+        assertEquals(listOf("then: C", "D → E"), second.queue.upcoming.map { it.title })
+        assertSame(first.queue.upcoming[1], second.queue.upcoming[1])
+        assertSame(first.queue.history.single(), second.queue.history.single())
     }
 
     @Test fun breakPresentationAndGuardComeFromPlayerState() = runTest(dispatcher) {
@@ -137,6 +186,39 @@ class NowPlayingViewModelTest {
 
     @Test fun emptyQueueNeverShowsSyntheticDjOnlyQueue() {
         assertTrue(QueueUiBuilder.build(QueueState(), DjQueueHint(true, 0, PreparationStatus.READY)).isEmpty)
+    }
+
+    @Test fun aDragBelongsToTheSongOrBreakItBeganOn() = runTest(dispatcher) {
+        val engine = RecordingEngine()
+        val vm = NowPlayingViewModel(engine, FakeDj(), dispatcher).also { viewModel = it }
+        val song = ItemKey.Song(1); val next = ItemKey.Song(2); val dj = ItemKey.Break("dj")
+        val drag = SliderDragState()
+        for ((from, to) in listOf(song to next, song to dj, dj to next)) {
+            drag.onValueChange(9_000f, from)
+            assertEquals(9_000f, drag.displayValue(100f, from))
+            assertEquals("the live position of what plays now", 200f, drag.displayValue(200f, to))
+            // The finger still moves, also after going back to the first song.
+            drag.onValueChange(9_500f, to)
+            drag.onValueChange(9_600f, from)
+            assertEquals(300f, drag.displayValue(300f, from))
+            drag.onValueChangeFinished { vm.seekTo(it.toLong(), from) }
+            assertTrue(engine.seeks.isEmpty())
+            assertEquals(400f, drag.displayValue(400f, to))
+        }
+        // The next drag works as ever, and names what it began on, for a change the screen has not shown yet.
+        drag.onValueChange(2_000f, next)
+        drag.onValueChangeFinished { vm.seekTo(it.toLong(), next) }
+        assertEquals(listOf(2_000L) to listOf(next), engine.seeks to engine.soughtItems)
+    }
+
+    @Test fun theShownPositionNamesItsSongOrBreak() = runTest(dispatcher) {
+        val engine = RecordingEngine()
+        val vm = NowPlayingViewModel(engine, FakeDj(), dispatcher).also { viewModel = it }
+        backgroundScope.launch { vm.state.collect {} }
+        engine.player.value = PlayerState(currentUid = 7, durationMs = 1_000); runCurrent()
+        assertEquals(ItemKey.Song(7), vm.state.value.item)
+        engine.player.value = engine.player.value.copy(activeBreak = ActiveBreak("dj", 5_000)); runCurrent()
+        assertEquals(ItemKey.Break("dj"), vm.state.value.item)
     }
 
     @Test fun sliderDragsCommitOnlyOnceOnFinishToEngine() = runTest(dispatcher) {

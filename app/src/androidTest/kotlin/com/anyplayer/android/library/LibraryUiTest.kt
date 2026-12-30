@@ -4,8 +4,10 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.room.withTransaction
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.anyplayer.android.MainActivity
@@ -231,6 +233,161 @@ class LibraryUiTest {
         assertEquals(insertedUid, engine.queue.value.current?.uid)
     }
 
+    @Test fun pairSongsFromMenuShowsMarksAndPlaysTogether() = runBlocking {
+        val zulu = song("zulu", "Zulu", duration = 120_000)
+        val mike = song("mike", "Mike", artist = "Other Artist", duration = 120_000)
+        val alpha = song("alpha", "Alpha", duration = 120_000)
+        val playlist = seed("Paired mix", listOf(zulu, mike, alpha))
+        openPlaylist(playlist.name)
+        rowAction("1. Zulu", "Play right after this…")
+        inDialog("Play right after \"Zulu\"").assertIsDisplayed()
+        // The picker searches title and artist, and says so when nothing matches.
+        inDialog("Search tracks").performTextInput("other art")
+        inDialog("Mike").assertIsDisplayed()
+        compose.onNode(hasText("Alpha") and hasAnyAncestor(isDialog())).assertDoesNotExist()
+        inDialog("other art").performTextReplacement("nothing like this")
+        inDialog("No tracks match your search").assertIsDisplayed()
+        inDialog("nothing like this").performTextReplacement("alp")
+        inDialog("Alpha").performClick()
+        withTimeout(30_000) { playlists.observeLinks(playlist.id).first { it.isNotEmpty() } }
+        compose.onNode(isDialog()).assertDoesNotExist()
+        assertEquals(listOf(SongLink(zulu.songKey(), alpha.songKey())), playlists.observeLinks(playlist.id).first())
+        assertMarkBelow("1. Zulu", "then: Alpha")
+        assertMarkBelow("3. Alpha", "after: Zulu")
+        clickList("Title")
+        assertRowOrder("3. Alpha", "1. Zulu")
+        assertMarkBelow("3. Alpha", "after: Zulu")
+        assertMarkBelow("1. Zulu", "then: Alpha")
+        openRowMenu("1. Zulu")
+        text("Unpair").assertIsDisplayed()
+        text("Play right after this…").assertDoesNotExist()
+        pressBackIn("Unpair")
+        waitAbsent("Unpair")
+        rowAction("3. Alpha", "Play")
+        awaitPlaying("zulu")
+        val queue = engine.queue.value
+        assertEquals(listOf("zulu", "alpha", "mike"), queue.order.map { queue.entries[it].track.id })
+    }
+
+    @Test fun pickerHeaderAndChoicesShareOneScrollableList() = runBlocking {
+        val songs = listOf(song("head", "The opening song with a long title")) +
+            (1..18).map { song("choice-$it", "Choice $it") }
+        val playlist = seed("Scrollable picker", songs)
+        openPlaylist(playlist.name)
+        rowAction("1. The opening song with a long title", "Play right after this…")
+        val list = hasAnyAncestor(isDialog()) and SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex)
+        val scroll = await(list)
+        val title = hasText("Play right after \"The opening song with a long title\"")
+        compose.onNode(title and hasAnyAncestor(list)).assertIsDisplayed()
+        scroll.performScrollToNode(hasText("Search tracks"))
+        compose.onNode(hasText("Search tracks") and hasAnyAncestor(list)).assertIsDisplayed()
+        scroll.performScrollToNode(hasText("Choice 18"))
+        compose.onNode(title and hasAnyAncestor(list)).assertIsNotDisplayed()
+        inDialog("Choice 18").performClick()
+        assertEquals(listOf(SongLink(songs.first().songKey(), songs.last().songKey())),
+            withTimeout(30_000) { playlists.observeLinks(playlist.id).first { it.isNotEmpty() } })
+    }
+
+    @Test fun openPairPickerFollowsSameSizePlaylistReplacement() = runBlocking {
+        val playlist = seed("Live picker", listOf(song("picker-a", "Picker first"), song("picker-b", "Obsolete choice")))
+        openPlaylist(playlist.name)
+        rowAction("1. Picker first", "Play right after this…")
+        inDialog("Obsolete choice").assertIsDisplayed()
+        database.withTransaction {
+            playlists.removeTrackAt(playlist.id, 1)
+            playlists.addTrack(playlist.id, song("picker-c", "Fresh choice"))
+        }
+        inDialog("Fresh choice").assertIsDisplayed()
+        compose.onNode(hasText("Obsolete choice") and hasAnyAncestor(isDialog())).assertDoesNotExist()
+    }
+
+    private fun confirmRemoval() = compose.onNode(hasText("Remove") and hasAnyAncestor(isDialog())).performClick()
+
+    @Test fun openRemoveDialogKeepsTheChosenTrackWhenASyncMovesIt() = runBlocking {
+        val playlist = seed("Moving mix", listOf("One", "Two", "Three", "Four").map { song(it.lowercase(), it) })
+        openPlaylist(playlist.name)
+        rowAction("3. Three", "Remove")
+        await(hasText("Remove track?")).assertIsDisplayed()
+        app!!.recreate()
+        await(hasText("Remove track?")).assertIsDisplayed()
+        database.customPlaylistDao().removeAt(playlist.id, 0, "2026-01-01T00:00:00Z")
+        compose.waitUntil(30_000) { compose.onAllNodesWithText("Tracks: 3").fetchSemanticsNodes().isNotEmpty() }
+        confirmRemoval()
+        show("Tracks: 2")
+        assertEquals(listOf("two", "four"), playlists.observeTracks(playlist.id).first().map { it.id })
+    }
+
+    @Test fun removeDialogClosesWhenItsTrackIsGone() = runBlocking {
+        val playlist = seed("Shrinking mix", listOf("One", "Two", "Three").map { song(it.lowercase(), it) })
+        openPlaylist(playlist.name)
+        rowAction("2. Two", "Remove")
+        await(hasText("Remove track?")).assertIsDisplayed()
+        database.customPlaylistDao().removeAt(playlist.id, 1, "2026-01-01T00:00:00Z")
+        waitAbsent("Remove track?")
+        await(hasText("The playlist changed meanwhile", substring = true)).assertIsDisplayed()
+        show("Tracks: 2")
+        assertEquals(listOf("one", "three"), playlists.observeTracks(playlist.id).first().map { it.id })
+    }
+
+    @Test fun removeDuplicateDialogKeepsTheChosenCopy() = runBlocking {
+        val playlist = seed("Copies mix", listOf(song("one", "One"), song("two", "Two"), song("one", "One")))
+        playlists.setDistinct(playlist.id, true)
+        val dao = database.customPlaylistDao()
+        val rows = dao.tracks(playlist.id).mapIndexed { i, row -> row.copy(addedAt = "2026-01-01T00:00:0${i}Z") }
+        dao.replaceTracks(playlist.id, rows)
+        openPlaylist(playlist.name)
+        clickList("Remove")
+        await(hasText("Remove duplicate?")).assertIsDisplayed()
+        // The chosen last copy moves to the front.
+        dao.replaceTracks(playlist.id, listOf(rows[2], rows[0], rows[1]))
+        compose.waitForIdle()
+        confirmRemoval()
+        show("Tracks: 2")
+        assertEquals(listOf(rows[0].addedAt, rows[1].addedAt), dao.tracks(playlist.id).map { it.addedAt })
+    }
+
+    @Test fun unpairRemovesMarks() = runBlocking {
+        val songs = listOf("One", "Two", "Three", "Four", "Five").map { song(it.lowercase(), it) }
+        val keys = songs.map { it.songKey() }
+        val playlist = seed("Chain mix", songs)
+        for ((first, second) in listOf(0 to 1, 1 to 2, 3 to 4)) assertTrue(playlists.linkSongs(playlist.id, keys[first], keys[second]))
+        openPlaylist(playlist.name)
+        assertMarkBelow("2. Two", "after: One")
+        assertMarkBelow("2. Two", "then: Three")
+        rowAction("2. Two", "Unpair")
+        waitAbsent("after: One")
+        for (mark in listOf("then: Two", "then: Three", "after: Two")) waitAbsent(mark)
+        assertMarkBelow("4. Four", "then: Five")
+        assertEquals(listOf(SongLink(keys[3], keys[4])), playlists.observeLinks(playlist.id).first())
+        openRowMenu("2. Two")
+        text("Play right after this…").assertIsDisplayed()
+        text("Unpair").assertDoesNotExist()
+    }
+
+    @Test fun openMenuClosesWhenAnotherSongTakesTheRow() = runBlocking {
+        val songs = listOf("One", "Two", "Three", "Four").map { song(it.lowercase(), it) }
+        val playlist = seed("Changing mix", songs)
+        assertTrue(playlists.linkSongs(playlist.id, songs[2].songKey(), songs[3].songKey()))
+        openPlaylist(playlist.name)
+        openRowMenu("3. Three")
+        text("Unpair").assertIsDisplayed()
+        playlists.removeTrackAt(playlist.id, 0)
+        // Row 3 is now "Four", which is paired too: the menu opened for "Three" may not act on it.
+        waitAbsent("Unpair")
+        show("3. Four")
+    }
+
+    @Test fun providerPlaylistHasNoPairAction() = runBlocking {
+        cacheProvider(listOf(song("p1", "Provider One"), song("p2", "Provider Two")))
+        open()
+        tab("PLAYLISTS")
+        clickList("Cached catalog")
+        openRowMenu("1. Provider One")
+        text("Add to Playlist").assertIsDisplayed()
+        text("Play right after this…").assertDoesNotExist()
+        text("Unpair").assertDoesNotExist()
+    }
+
     @Test fun unionCandidatesSaveMaterializeRefreshAndPlay() = runBlocking {
         val a = song("union-a", "Local source", duration = 120_000)
         val b = song("union-b", "Cached source", duration = 120_000)
@@ -373,6 +530,11 @@ class LibraryUiTest {
         show("Navigation mix")
     }
 
+    /** Removes the entry that is at [index] now, as the playlist screen does after asking. */
+    private suspend fun PlaylistRepository.removeTrackAt(playlistId: String, index: Int) {
+        assertTrue(removeEntry(playlistId, observeRows(playlistId).first()[index].entry!!))
+    }
+
     private fun open() { app = ActivityScenario.launch(MainActivity::class.java) }
 
     private fun tab(name: String) {
@@ -401,6 +563,15 @@ class LibraryUiTest {
         compose.waitUntil(30_000) { compose.onAllNodesWithText(value).fetchSemanticsNodes().isEmpty() }
     }
 
+    /** Sends Back straight to the window showing [value]: an injected system key can get lost on a slow emulator. */
+    private fun pressBackIn(value: String) {
+        val window = (text(value).fetchSemanticsNode().root as androidx.compose.ui.platform.ViewRootForTest).view.rootView
+        Device.onMain {
+            window.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BACK))
+            window.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_BACK))
+        }
+    }
+
     private fun hideKeyboard() {
         app!!.onActivity { activity ->
             val keyboard = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
@@ -426,7 +597,25 @@ class LibraryUiTest {
         show(name.ifBlank { "Untitled Playlist" })
     }
 
+    private fun inDialog(value: String) = await(hasText(value) and hasAnyAncestor(isDialog()))
+
+    /** [note] must be in the row of [title]: no other row title may lie between them. */
+    private fun assertMarkBelow(title: String, note: String) {
+        reveal(hasText(note)).assertIsDisplayed()
+        val noteY = text(note).fetchSemanticsNode().positionInRoot.y
+        val rowTitles = compose.onAllNodes(SemanticsMatcher("numbered row title") { node ->
+            node.config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.Text)?.any { ROW_TITLE.matches(it.text) } == true
+        }).fetchSemanticsNodes()
+        val owner = rowTitles.filter { it.positionInRoot.y < noteY }.maxBy { it.positionInRoot.y }
+        assertEquals(title, owner.config[androidx.compose.ui.semantics.SemanticsProperties.Text].single().text)
+    }
+
     private fun rowAction(title: String, action: String) {
+        openRowMenu(title)
+        compose.onNode(hasText(action) and hasAnyAncestor(isPopup())).performClick()
+    }
+
+    private fun openRowMenu(title: String) {
         reveal(hasText(title))
         val rowY = text(title).fetchSemanticsNode().boundsInRoot.center.y
         val menus = compose.onAllNodesWithContentDescription("Track actions")
@@ -434,7 +623,6 @@ class LibraryUiTest {
             kotlin.math.abs(menus[index].fetchSemanticsNode().boundsInRoot.center.y - rowY)
         }
         menus[nearest].performClick()
-        text(action).performClick()
     }
 
     private fun assertRowOrder(first: String, second: String) {
@@ -468,5 +656,9 @@ class LibraryUiTest {
 
     private suspend fun awaitPlaying(id: String) {
         awaitUntil(message = "playing $id") { engine.queue.value.current?.track?.id == id && engine.player.value.status == PlaybackStateType.PLAYING }
+    }
+
+    private companion object {
+        val ROW_TITLE = Regex("\\d+\\. .+")
     }
 }

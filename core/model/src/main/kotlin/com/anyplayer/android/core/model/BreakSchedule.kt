@@ -3,7 +3,7 @@ package com.anyplayer.android.core.model
 import kotlin.random.Random
 import kotlinx.serialization.Serializable
 
-/** [songsUntilBreak] counts real songs between the current song and the break's target.
+/** [songsUntilBreak] counts non-filler blocks between the current block and the break's target.
  * A zero means the break plays on the next advance, before the next playable song.
  * Saved across restarts; queue uids and [orderVersion] are persisted with the queue, so it stays valid. */
 @Serializable
@@ -18,7 +18,9 @@ data class BreakSchedule(
     fun songsAway(queue: QueueState): Int? {
         if (!enabled) return null
         val pos = targetUid?.let(queue::orderPosOfUid) ?: -1
-        return if (pos > queue.cursor) (queue.cursor + 1 until pos).count { !queue.entryAt(it).track.isDjFiller }
+        return if (pos > queue.cursor) (queue.cursor + 1 until queue.blockStart(pos)).count {
+            queue.isBlockStart(it) && !queue.entryAt(it).track.isDjFiller
+        }
         else songsUntilBreak
     }
 }
@@ -45,9 +47,12 @@ fun reduce(s: BreakSchedule, event: ScheduleEvent, queue: QueueState, random: Ra
         next = next.copy(songsUntilBreak = 3, anchorOrderPos = queue.cursor,
             orderVersion = queue.contentVersion, failedOnCurrent = true)
     } else if (!reset) {
-        val reanchor = next.orderVersion != queue.contentVersion || next.anchorOrderPos < 0 || queue.cursor < next.anchorOrderPos - 1
+        val reanchor = next.orderVersion != queue.contentVersion || next.anchorOrderPos < 0 || run {
+            val anchorBlock = queue.blockStart(next.anchorOrderPos)
+            anchorBlock > 0 && queue.cursor < queue.blockStart(anchorBlock - 1)
+        }
         val delta = if (reanchor || queue.cursor < 0) 0 else
-            (next.anchorOrderPos + 1..queue.cursor).count { !queue.entryAt(it).track.isDjFiller }
+            (next.anchorOrderPos + 1..queue.cursor).count { queue.isBlockStart(it) && !queue.entryAt(it).track.isDjFiller }
         val remaining = next.songsUntilBreak - delta
         next = next.copy(
             songsUntilBreak = if (remaining < 0) 3 else remaining,
@@ -55,16 +60,27 @@ fun reduce(s: BreakSchedule, event: ScheduleEvent, queue: QueueState, random: Ra
             failedOnCurrent = if (remaining < 0) true else if (delta > 0) false else next.failedOnCurrent,
         )
     }
-    var realSongs = 0
+    var blocks = 0
     var target: Long? = null
-    if (queue.cursor >= 0) for (pos in maxOf(next.anchorOrderPos, queue.cursor) + 1..queue.order.lastIndex) {
-        val entry = queue.entryAt(pos)
-        if (entry.track.isDjFiller) continue
-        if (realSongs >= next.songsUntilBreak && backendFor(entry.track) != BackendKind.UNPLAYABLE) {
-            target = entry.uid
-            break
+    if (queue.cursor >= 0) {
+        var pos = queue.blockEnd(maxOf(next.anchorOrderPos, queue.cursor)) + 1
+        while (pos <= queue.order.lastIndex) {
+            val end = queue.blockEnd(pos)
+            if (!queue.entryAt(pos).track.isDjFiller) {
+                if (blocks >= next.songsUntilBreak) {
+                    for (candidate in pos..end) {
+                        val entry = queue.entryAt(candidate)
+                        if (!entry.track.isDjFiller && backendFor(entry) != BackendKind.UNPLAYABLE) {
+                            target = entry.uid
+                            break
+                        }
+                    }
+                    if (target != null) break
+                }
+                blocks++
+            }
+            pos = end + 1
         }
-        realSongs++
     }
     return next.copy(targetUid = target)
 }

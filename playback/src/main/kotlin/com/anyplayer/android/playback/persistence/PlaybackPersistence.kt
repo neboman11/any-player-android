@@ -19,10 +19,18 @@ interface PlaybackPersistence {
 }
 
 internal fun QueueState.toRows(json: Json) = entries.mapIndexed { seq, entry ->
-    QueueEntryEntity(entry.uid, seq, json.encodeToString(entry.track))
+    QueueEntryEntity(entry.uid, seq, json.encodeToString(entry.track), entry.linkedToNext)
 }
 internal fun QueueState.toMeta() = QueueMetaEntity(orderUids = order.joinToString(",") { entries[it].uid.toString() },
     cursorUid = current?.uid, contentVersion = contentVersion)
+internal fun restoreQueue(rows: List<QueueEntryEntity>, meta: QueueMetaEntity, json: Json): QueueState {
+    val entries = rows.map { QueueEntry(it.uid, json.decodeFromString<Track>(it.trackJson), it.linkedToNext) }
+    val indices = entries.mapIndexed { i, e -> e.uid to i }.toMap()
+    val order = meta.orderUids.split(',').mapNotNull { indices[it.toLongOrNull()] }.distinct()
+    require(order.size == entries.size) { "Persisted queue order is incomplete" }
+    return QueueState(entries, order, order.indexOfFirst { entries[it].uid == meta.cursorUid },
+        contentVersion = meta.contentVersion, nextUid = (entries.maxOfOrNull { it.uid } ?: 0) + 1)
+}
 
 @Singleton
 class RoomPlaybackPersistence @Inject constructor(
@@ -37,13 +45,7 @@ class RoomPlaybackPersistence @Inject constructor(
         migrator.migrate()
         val snapshot = database.queueDao().snapshot()
         val meta = snapshot.meta ?: return@withContext QueueState()
-        val entries = snapshot.entries.map { QueueEntry(it.uid, json.decodeFromString<Track>(it.trackJson)) }
-        val indices = entries.mapIndexed { i, e -> e.uid to i }.toMap()
-        val order = meta.orderUids.split(',').mapNotNull { indices[it.toLongOrNull()] }.distinct()
-        require(order.size == entries.size) { "Persisted queue order is incomplete" }
-        QueueState(entries, order, order.indexOfFirst { entries[it].uid == meta.cursorUid },
-            contentVersion = meta.contentVersion, nextUid = (entries.maxOfOrNull { it.uid } ?: 0) + 1)
-            .also { mutex.withLock { writtenEntries = entries } }
+        restoreQueue(snapshot.entries, meta, json).also { mutex.withLock { writtenEntries = it.entries } }
     }
     override suspend fun writeContent(queue: QueueState) = withContext(Dispatchers.IO) {
         mutex.withLock {

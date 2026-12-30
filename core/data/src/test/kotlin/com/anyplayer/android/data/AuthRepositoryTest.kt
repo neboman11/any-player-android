@@ -83,4 +83,25 @@ class AuthRepositoryTest {
             assertFalse(saved.serverUrl!!.endsWith('/'))
         }
     }
+
+    @Test fun onlyTheLoginOfAProxyInFrontOfPlexIsKeptFromATypedAddress() = runTest {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"MediaContainer":{}}"""))
+            val store = FakeConnections()
+            val address = server.url("/").toString().replace("://", "://me:password@")
+            repository(store, server).connectPlex("$address?X-Plex-Token=pasted", "own", 300)
+            assertEquals(address.trimEnd('/'), store.connections.value.getValue(SourceType.PLEX).serverUrl)
+            server.takeRequest().let {
+                assertEquals("/identity?X-Plex-Token=own", it.path)
+                assertEquals(okhttp3.Credentials.basic("me", "password"), it.getHeader("Authorization"))
+            }
+            server.enqueue(MockResponse().setBody("{}"))
+            server.enqueue(MockResponse().setBody("""[{"Id":"uid","Name":"Listener"}]"""))
+            repository(store, server).connectJellyfin(address, "own", 300)
+            assertEquals("Jellyfin has no use for it", server.url("/").toString().trimEnd('/'), store.connections.value.getValue(SourceType.JELLYFIN).serverUrl)
+            for ((typed, message) in listOf(" " to "Server URL is required", "ftp://me:password@plex" to "Server URL is not valid")) {
+                try { repository(store, server).connectPlex(typed, "own", 300); fail(typed) } catch (e: IllegalArgumentException) { assertEquals(message, e.message) }
+            }
+        }
+    }
 }
