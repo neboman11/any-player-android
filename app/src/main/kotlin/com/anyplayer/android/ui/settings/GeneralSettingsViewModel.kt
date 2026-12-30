@@ -59,6 +59,8 @@ class GeneralSettingsViewModel @Inject constructor(
     private val commits = Mutex()
     /** An answer was given and is not carried out yet; a question that follows it is about data that has changed since. */
     private var answered = false
+    /** The playlist question that waited behind one about all domains, so it is older than an answer to that. */
+    private var waiting: Long? = null
 
     init {
         viewModelScope.launch {
@@ -74,10 +76,12 @@ class GeneralSettingsViewModel @Inject constructor(
                 if (state.value.sync.inProgress && !sync.inProgress && !sync.playlistSyncPaused &&
                     !sync.playlistConfirmationRequired && !sync.conflictPending && sync.status != CHOICE_WAITS) answered = false
                 mutableState.update {
-                    val overwrite = shownQuestion(it.overwriteQuestion, sync.playlistQuestion)
                     val conflict = shownQuestion(it.conflictQuestion, sync.conflictQuestion)
+                    // One dialog at a time.
+                    val overwrite = if (conflict == null) shownQuestion(it.overwriteQuestion, sync.playlistQuestion) else null
+                    if (conflict != null) waiting = sync.playlistQuestion
                     val opened = overwrite != it.overwriteQuestion || conflict != it.conflictQuestion
-                    it.copy(sync = sync, overwriteQuestion = overwrite, conflictQuestion = conflict, askedAgain = if (opened) answered else it.askedAgain)
+                    it.copy(sync = sync, overwriteQuestion = overwrite, conflictQuestion = conflict, askedAgain = if (opened) answered && (overwrite == null || overwrite != waiting) else it.askedAgain)
                 }
             }
         }

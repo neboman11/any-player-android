@@ -1,7 +1,7 @@
 package com.anyplayer.android.sync
 
-/** What the user decided about one conflict. [DISMISSED]: nothing yet, and not to be asked again. */
-enum class PlaylistChoice { LOCAL, SERVER, DISMISSED }
+/** What the user decided about one conflict. [DISMISSED]: nothing yet, and not to be asked again. [OPEN]: the question waits. */
+enum class PlaylistChoice { LOCAL, SERVER, DISMISSED, OPEN }
 
 /** [choice] was made for exactly these two copies, given as [playlistsSignature]s. It says nothing about others. */
 data class PlaylistAnswer(val local: String, val remote: String, val choice: PlaylistChoice, val importVersion: Long? = null)
@@ -35,6 +35,7 @@ internal class PlaylistFacts(
     val remoteChanged: Boolean,
     /** The last copy this device tried to upload, when it does not know whether that worked. */
     val sent: String? = null,
+    /** Of a question that is not settled yet, whichever copies it was about. */
     val answer: PlaylistAnswer? = null,
     /** The server had playlists of this device before, although there is no agreement (any more). */
     val known: Boolean = false,
@@ -49,17 +50,22 @@ internal class PlaylistFacts(
  * 2. An answer counts for the exact copies it was given for. A dismissed question is asked again only by Connect and
  *    Force Pull.
  * 3. A server copy that equals the last upload is that upload, even if its confirmation was lost.
- * 4. If only one side changed since the last agreement, that side wins.
+ * 4. If only one side changed since the last agreement, that side wins. But while a question is unsettled, the server's
+ *    copy does not replace playlists on this device: that is a new question. A question is unsettled from the moment it
+ *    comes up, whatever happens to the copies then and also after a restart, until the next agreement: the user has
+ *    chosen the server for exactly the present copies, this device's playlists have arrived there, or both sides are the
+ *    same or as agreed before. Cancel, an answer for other copies and an upload that is not confirmed do not settle it.
  * 5. If both did, the user decides, whatever the occasion.
  * 6. Only the first Connect to a server without playlists uploads without an agreement.
  */
 internal fun decidePlaylists(facts: PlaylistFacts, trigger: PlaylistTrigger): PlaylistStep = with(facts) {
     if (same) return PlaylistStep.AGREED
-    if (answer != null && answer.local == local && answer.remote == remote) return when (answer.choice) {
+    if (answer != null && answer.local == local && answer.remote == remote) when (answer.choice) {
         // Force Pull while an upload still waits for the server: the user may have changed their mind.
-        PlaylistChoice.LOCAL -> if (trigger == PlaylistTrigger.PULL) PlaylistStep.ASK else PlaylistStep.UPLOAD
-        PlaylistChoice.SERVER -> PlaylistStep.TAKE_SERVER
-        PlaylistChoice.DISMISSED -> if (trigger == PlaylistTrigger.PULL || trigger == PlaylistTrigger.CONNECT) PlaylistStep.ASK else PlaylistStep.WAIT
+        PlaylistChoice.LOCAL -> return if (trigger == PlaylistTrigger.PULL) PlaylistStep.ASK else PlaylistStep.UPLOAD
+        PlaylistChoice.SERVER -> return PlaylistStep.TAKE_SERVER
+        PlaylistChoice.DISMISSED -> return if (trigger == PlaylistTrigger.PULL || trigger == PlaylistTrigger.CONNECT) PlaylistStep.ASK else PlaylistStep.WAIT
+        PlaylistChoice.OPEN -> Unit
     }
     if (rolledBack) return PlaylistStep.ASK
     val arrived = remote == sent
@@ -74,7 +80,7 @@ internal fun decidePlaylists(facts: PlaylistFacts, trigger: PlaylistTrigger): Pl
         // An emptied server is rather a loss than an edit.
         remoteChanged && remoteEmpty && !localEmpty -> PlaylistStep.ASK
         !remoteChanged -> if (localChanged) PlaylistStep.UPLOAD else PlaylistStep.UNCHANGED
-        !localChanged -> PlaylistStep.TAKE_SERVER
+        !localChanged -> if (answer != null && !localEmpty) PlaylistStep.ASK else PlaylistStep.TAKE_SERVER
         else -> PlaylistStep.ASK
     }
 }

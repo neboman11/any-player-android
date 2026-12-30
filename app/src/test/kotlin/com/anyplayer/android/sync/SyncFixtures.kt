@@ -98,7 +98,7 @@ internal class FakeSyncBase : SyncBaseStore {
         SyncSignatures(it, localValues[domain to target] ?: it, target in paired)
     }
     private val paired = mutableSetOf<String>()
-    val answers = mutableMapOf<String, PlaylistAnswer>()
+    val answers = java.util.concurrent.ConcurrentHashMap<String, PlaylistAnswer>()
     val sent = mutableMapOf<String, String>()
     override suspend fun answer(target: String) = answers[target]
     override suspend fun setAnswer(target: String, answer: PlaylistAnswer?) { if (answer == null) answers -= target else answers[target] = answer }

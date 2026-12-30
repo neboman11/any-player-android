@@ -52,6 +52,19 @@ class SyncBaseStoreTest {
         assertNull(store.answer(a)); assertNull(store.sentPlaylists(a)); assertNull(store.get(SyncBase.PLAYLISTS, a))
     }
 
+    @Test fun anUnsettledQuestionIsNeverLost() = runBlocking {
+        val a = "http://server#a"
+        for ((stored, choice) in listOf("OPEN here there" to "OPEN", "LOCAL here there" to "LOCAL", "SERVER here there" to "SERVER", "SERVER here there 7" to "SERVER",
+            "DISMISSED here there" to "DISMISSED", "LATER here there" to "OPEN", "LOCAL here" to "OPEN", "" to "OPEN", "1 2 3 4 5 6" to "OPEN")) {
+            context.getSharedPreferences("", Context.MODE_PRIVATE).edit().putString("answer_$a", stored).commit()
+            val store = SharedPreferencesSyncBaseStore(context)
+            assertEquals(stored, choice, store.answer(a)?.choice?.name)
+            assertNull(store.answer("http://server#b"))
+            store.setAnswer(a, null)
+            assertNull(stored, SharedPreferencesSyncBaseStore(context).answer(a))
+        }
+    }
+
     @Test fun anAgreementAndItsVersionAreStoredTogether() = runBlocking {
         val a = "http://server#a"
         SharedPreferencesSyncBaseStore(context).run {

@@ -100,6 +100,28 @@ class SettingsViewModelsTest {
         assertEquals("while Settings is open", sync.state.value.playlistQuestion, third.state.value.overwriteQuestion)
         assertTrue(sync.answers.isEmpty() && sync.pulls == 0)
     }
+    @Test fun onlyOneQuestionIsShownAtATime() = runTest(dispatcher) {
+        for (playlistsFirst in listOf(true, false)) for (cancel in listOf(true, false)) {
+            val name = "playlistsFirst=$playlistsFirst cancel=$cancel"
+            val sync = FakeSync(); val vm = general(sync = sync); runCurrent()
+            if (playlistsFirst) { sync.askAboutPlaylists(); runCurrent(); sync.askAboutEverything() } else { sync.askAboutEverything(); runCurrent(); sync.askAboutPlaylists() }
+            runCurrent()
+            val all = sync.state.value.conflictQuestion!!
+            assertEquals(name, all to null, vm.state.value.run { conflictQuestion to overwriteQuestion })
+            if (cancel) vm.cancelQuestion(all) else vm.resolveConflict(all, true)
+            runCurrent()
+            val playlists = sync.state.value.playlistQuestion!!
+            assertEquals(name, null to playlists, vm.state.value.run { conflictQuestion to overwriteQuestion })
+            assertFalse("it was open before the answer", vm.state.value.askedAgain)
+            vm.resolveConflict(playlists, false); runCurrent()
+            assertEquals(if (cancel) listOf(false) else listOf(true, false), sync.answers)
+            assertNull(vm.state.value.overwriteQuestion)
+            // One that comes up after the answer is about changed data.
+            sync.askAboutPlaylists(); runCurrent()
+            assertTrue(vm.state.value.askedAgain)
+        }
+    }
+
     /** The note belongs to a question that followed an answer, not to a conflict of another day. */
     @Test fun theNoteAboutChangedDataEndsWithTheAnswer() = runTest(dispatcher) {
         val sync = FakeSync(); val vm = general(sync = sync)

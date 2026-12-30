@@ -68,6 +68,16 @@ class PlaylistDecisionTest {
         assertEquals("another device wrote after it", ASK, decide("later", "desktop", REALTIME, sent = "sent"))
     }
 
+    /** A question that came up and was not settled: whatever is stored about it, for whichever copies. */
+    @Test fun nothingReplacesPlaylistsHereWhileAQuestionIsUnsettled() {
+        for (choice in PlaylistChoice.entries) for (about in listOf("base" to "older", "older" to "desktop")) {
+            val answer = PlaylistAnswer(about.first, about.second, choice)
+            everywhere(ASK, "$choice, only the server changed") { decide("base", "desktop", it, answer = answer) }
+            everywhere(UPLOAD, "$choice, only this device changed") { decide("phone", "base", it, answer = answer) }
+            everywhere(TAKE_SERVER, "$choice, nothing here") { decide("", "desktop", it, agreed = false, answer = answer) }
+        }
+    }
+
     @Test fun connectOnlyFillsAServerThatNeverHadThePlaylists() {
         assertEquals(UPLOAD, decide("phone", "", CONNECT, agreed = false))
         assertEquals("it had them before", ASK, decide("phone", "", CONNECT, agreed = false, known = true))

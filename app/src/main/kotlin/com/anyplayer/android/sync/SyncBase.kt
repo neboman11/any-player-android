@@ -58,7 +58,10 @@ interface SyncBaseStore {
      */
     suspend fun restoring(target: String): PairRestore?
     suspend fun setRestoring(target: String, restore: PairRestore)
-    /** The user's answer to the last question about playlists, kept until it is carried out or no longer fits. */
+    /**
+     * The last question about playlists and what the user said to it, from when it comes up until the next agreement.
+     * [PlaylistChoice.OPEN] also stands for a stored value that this version cannot read.
+     */
     suspend fun answer(target: String): PlaylistAnswer?
     suspend fun setAnswer(target: String, answer: PlaylistAnswer?)
     /** The signature of the playlists last sent, until the server is known to have them. */
@@ -142,9 +145,9 @@ class SharedPreferencesSyncBaseStore @Inject constructor(@ApplicationContext pri
         prefs.edit(commit = true) { putString("restoring_$target", restore.run { "$before $oldBefore $after" }) }
     }
     override suspend fun answer(target: String): PlaylistAnswer? = withContext(Dispatchers.IO) {
-        val fields = prefs.getString("answer_$target", null)?.split(' ')?.takeIf { it.size in 3..4 } ?: return@withContext null
-        val (choice, local, remote) = fields
-        PlaylistChoice.entries.firstOrNull { it.name == choice }?.let { PlaylistAnswer(local, remote, it, fields.getOrNull(3)?.toLongOrNull()) }
+        val fields = prefs.getString("answer_$target", null)?.split(' ') ?: return@withContext null
+        val choice = PlaylistChoice.entries.firstOrNull { it.name == fields[0] && fields.size in 3..4 } ?: PlaylistChoice.OPEN
+        PlaylistAnswer(fields.getOrElse(1) { "" }, fields.getOrElse(2) { "" }, choice, fields.getOrNull(3)?.toLongOrNull())
     }
     override suspend fun setAnswer(target: String, answer: PlaylistAnswer?) = withContext(Dispatchers.IO) {
         val editor = prefs.edit().putString("answer_$target", answer?.run { "$choice $local $remote" + (importVersion?.let { " $it" } ?: "") })

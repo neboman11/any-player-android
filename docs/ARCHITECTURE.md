@@ -307,8 +307,17 @@ a message says so.
   equal (`samePlaylists`; each device counts those itself, and the agreement keeps each side's own
   signature); an answer counts only for the exact two copies it was given for; a server
   copy equal to the last upload is that upload, even if its confirmation was lost; one changed side
-  wins; if both changed, the user decides, whatever the occasion and also without pairs. Without an
+  wins, except that nothing replaces playlists here while a question is unsettled (next point); if both
+  changed, the user decides, whatever the occasion and also without pairs. Without an
   agreement, only the first Connect to a server without playlists uploads them unasked.
+- A question about playlists, also the one on Connect if it includes them, stays in force until it is
+  settled by the next agreement: the user chose the server for exactly the present copies, this device's
+  playlists arrived there, or both sides are the same or as agreed before. An open question, Cancel, an
+  answer for copies that have changed since and an unconfirmed upload settle nothing. Until then a server
+  copy that would replace playlists on this device raises a new question, also if only the server
+  changed. The question is saved per account in `sync_app_state_base` as `answer_<target>`: `OPEN` from
+  when it comes up, then the answer. So this holds after a restart. A value that cannot be read counts as
+  `OPEN`. A reset or restored server clears it with the agreement.
 - The decision is made inside the import's Room transaction, but the agreement and the used-up
   answer are written after it has committed. If the app dies in between, the next merge finds equal
   copies or asks; it never takes the old library for an edit. A receipt in Room tells which account the
@@ -335,11 +344,12 @@ a message says so.
   with backoff. A Force Pull that could not read, store or send everything is repeated too, until it
   worked or the user presses Connect or changes the server. Playback started meanwhile stays.
 - An open question pauses playlist sync with the status "Playlist sync paused: confirm in
-  Settings". Settings shows its dialog on every tab whenever it is or gets opened; elsewhere the shell's
-  snackbar announces each question once (`SyncNotices`). Cancelling saves that too: the same conflict is
-  not raised again, also not after a restart, until either copy changes or the user presses Connect or
-  Force Pull. An edit on this device while a question is
-  open or dismissed reads the server and decides again; it never uploads by itself then.
+  Settings". Settings shows its dialog on every tab whenever it is or gets opened, one at a time and a
+  question about all domains first; elsewhere the shell's snackbar announces each question once
+  (`SyncNotices`). Cancelling saves that too: the same conflict is not raised again, also not after a
+  restart, until either copy changes or the user presses Connect or Force Pull. An edit on this device
+  while a question is open or dismissed reads the server and decides again; it never uploads by itself
+  then.
 - Every question has an id, used up once it is answered, cancelled or replaced. `resolveConflict` and
   `dismissConflict` ignore any other id, so a late or second click does nothing. A dialog keeps the id
   it was opened with; if the data changed meanwhile, its answer is dropped and the current question

@@ -266,11 +266,18 @@ class DefaultSyncEngine internal constructor(
     /** [preferences]: the domains that have not followed yet. */
     private class Choice(val preferences: SyncPreferences, val useLocal: Boolean)
 
-    private fun ask(preferences: SyncPreferences, playlists: Copies?, playlistOnlyConnect: Boolean = false) = synchronized(questionLock) {
-        val asked = Question(++lastQuestion, preferences, playlists, playlistOnlyConnect)
-        conflict = asked
-        mutableState.update { it.copy(conflictQuestion = asked.id, status = "Server already has synced data - choose which side to keep.") }
+    private suspend fun ask(preferences: SyncPreferences, playlists: Copies?, playlistOnlyConnect: Boolean = false) {
+        playlists?.let { saveOpenQuestion(it) }
+        synchronized(questionLock) {
+            val asked = Question(++lastQuestion, preferences, playlists, playlistOnlyConnect)
+            conflict = asked
+            mutableState.update { it.copy(conflictQuestion = asked.id, status = "Server already has synced data - choose which side to keep.") }
+        }
     }
+
+    /** From now on, over a restart too, nothing replaces the playlists here unasked until the next agreement; see [decidePlaylists]. */
+    private suspend fun saveOpenQuestion(playlists: Copies) =
+        base.setAnswer(playlists.target, PlaylistAnswer(playlists.local, playlists.remote, PlaylistChoice.OPEN))
 
     private fun playlistOnlyConnectQuestion() = synchronized(questionLock) { conflict?.takeIf { it.playlistOnlyConnect } }
 
@@ -377,10 +384,11 @@ class DefaultSyncEngine internal constructor(
 
     override fun dismissConflict(question: Long) {
         val (asked, all) = take(question) ?: return
-        // Not asked again about these copies, neither now nor after a restart, unless they were answered after all.
+        // Not asked again about these copies, neither now nor after a restart, unless that was settled, answered or replaced meanwhile.
         asked.playlists?.let { scope.launch { operation.withLock {
-            val answer = base.answer(it.target)
-            if (answer?.local != it.local || answer.remote != it.remote) base.setAnswer(it.target, PlaylistAnswer(it.local, it.remote, PlaylistChoice.DISMISSED))
+            if (base.answer(it.target) == PlaylistAnswer(it.local, it.remote, PlaylistChoice.OPEN)) {
+                base.setAnswer(it.target, PlaylistAnswer(it.local, it.remote, PlaylistChoice.DISMISSED))
+            }
         } } }
         if (all) cancelConnect() else status(PLAYLISTS_PAUSED)
     }
@@ -777,7 +785,7 @@ class DefaultSyncEngine internal constructor(
                 playlistsSignature(config.exportPlaylistsWithCredentials(), withCredentials = true) != agreed.local,
             remoteChanged = agreed != null && copies.remote != agreed.remote && playlistsSignature(remote, withCredentials = true) != agreed.remote,
             sent, answer,
-            known = known != null || playlistPush.held || answer != null, rolledBack = known?.remote == LOST_AGREEMENT)
+            known = known != null || playlistPush.held || answer != null && answer.choice != PlaylistChoice.OPEN, rolledBack = known?.remote == LOST_AGREEMENT)
         return PlaylistPlan(decidePlaylists(facts, trigger), local, copies, pairs, agreed, arrived = copies.remote == sent)
     }
 
@@ -796,20 +804,25 @@ class DefaultSyncEngine internal constructor(
         val version = snapshot.number("version")
         when (plan.step) {
             PlaylistStep.AGREED -> return playlistPush.record(target, remote, plan.local, version)
-            PlaylistStep.UNCHANGED -> if (plan.agreed != SyncSignatures(plan.copies.remote, plan.copies.local, plan.pairs) || playlistPush.held) {
+            PlaylistStep.UNCHANGED -> if (plan.agreed != SyncSignatures(plan.copies.remote, plan.copies.local, plan.pairs) || playlistPush.held || base.answer(target) != null) {
                 return playlistPush.record(target, remote, plan.local, version)
             }
             else -> Unit
         }
         if (plan.arrived) base.set(SyncBase.PLAYLISTS, target, plan.copies.remote, pairs = plan.pairs, version = version)
         when (plan.step) {
-            PlaylistStep.UPLOAD -> { playlistPush.held = false; close(question = true) }
+            PlaylistStep.UPLOAD -> {
+                // The upload before this one has arrived, which settles what it was the answer to.
+                if (plan.arrived) base.setAnswer(target, null)
+                playlistPush.held = false
+                close(question = true)
+            }
             PlaylistStep.ASK, PlaylistStep.WAIT -> {
                 playlistPush.held = true
                 playlistPush.heldLocal = plan.copies.local
                 answering = null
                 if (plan.step == PlaylistStep.WAIT) close(question = true) else {
-                    base.setAnswer(target, null)
+                    saveOpenQuestion(plan.copies)
                     askAboutPlaylists(preferences, plan.copies)
                 }
                 mutableState.update { it.copy(playlistSyncPaused = true) }
