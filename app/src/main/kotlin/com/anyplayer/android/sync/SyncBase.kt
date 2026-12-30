@@ -219,6 +219,18 @@ internal fun playlistsSignature(playlists: JsonElement?, withCredentials: Boolea
     return sha256(canonical(JsonArray(entries)).toString())
 }
 
+/**
+ * Whether both are the same playlists. Every device counts the songs of a combined playlist itself, also when it only
+ * plays it, so copies that differ in nothing but these counts are the same.
+ */
+internal fun samePlaylists(a: JsonElement, b: JsonElement): Boolean =
+    playlistsSignature(a) == playlistsSignature(b) || playlistsSignature(a.withoutCombinedCounts()) == playlistsSignature(b.withoutCombinedCounts())
+
+private fun JsonElement.withoutCombinedCounts(): JsonElement = if (this !is JsonArray) this else JsonArray(map { entry ->
+    val playlist = (entry as? JsonObject)?.get("playlist") as? JsonObject
+    if (playlist?.string("playlist_type")?.trim()?.lowercase() == "union") JsonObject(entry + ("playlist" to JsonObject(playlist - "track_count"))) else entry
+})
+
 // SongLinks.ORDER expressed on wire values so unrecognized sources can still be signed.
 private val pairOrder = compareBy<JsonObject>(
     { it.string("first_source") }, { it.string("first_track_id") },

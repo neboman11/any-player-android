@@ -40,6 +40,7 @@ class ShellViewModel @Inject constructor(
     private val engine: PlaybackEngine,
     private val startup: AppStartup,
     private val redirects: SpotifyRedirectHolder,
+    notices: SyncNotices,
 ) : ViewModel() {
     private val currentTrack = engine.queue.map { it.current?.track }.distinctUntilChanged()
     val miniPlayer = combine(currentTrack, engine.player) { track, player ->
@@ -55,6 +56,7 @@ class ShellViewModel @Inject constructor(
     val startupBanner = startup.status.map { StartupBannerUi(it.inProgress, it.message, it.warnings) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), StartupBannerUi())
     val spotifySettingsRequests = redirects.settingsRequests
+    val syncNotices = notices.messages
     val playbackNotices = engine.events.filterIsInstance<EngineEvent.Notice>()
 
     fun retryStartup() = startup.retry()

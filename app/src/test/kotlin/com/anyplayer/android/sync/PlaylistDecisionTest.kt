@@ -11,7 +11,7 @@ class PlaylistDecisionTest {
     private fun decide(
         local: String, remote: String, trigger: PlaylistTrigger, agreed: Boolean = true, sent: String? = null,
         answer: PlaylistAnswer? = null, known: Boolean = false,
-    ) = decidePlaylists(PlaylistFacts(local, remote, local == "", remote == "", agreed, agreed && local != "base", agreed && remote != "base",
+    ) = decidePlaylists(PlaylistFacts(local, remote, same = local.substringBefore('#') == remote.substringBefore('#'), local == "", remote == "", agreed, agreed && local != "base", agreed && remote != "base",
         sent, answer, known), trigger)
 
     private fun everywhere(expected: PlaylistStep, name: String, decide: (PlaylistTrigger) -> PlaylistStep) {
@@ -23,6 +23,12 @@ class PlaylistDecisionTest {
             everywhere(AGREED, "$agreed $answer") {
                 decide("x", "x", it, agreed, answer = answer)
             }
+    }
+
+    /** "x#1" and "x#2" are the same playlists with other song counts. */
+    @Test fun songCountsAloneAreNoDifference() {
+        for (agreed in listOf(true, false)) for (choice in PlaylistChoice.entries)
+            everywhere(AGREED, "$agreed $choice") { decide("x#1", "x#2", it, agreed, answer = PlaylistAnswer("x#1", "x#2", choice)) }
     }
 
     @Test fun oneChangedSideWinsWithoutAQuestion() {
@@ -48,7 +54,7 @@ class PlaylistDecisionTest {
                 }
             }
             everywhere(TAKE_SERVER, "use server") { with(SERVER, it) }
-            assertEquals("the user asks for the server now", ASK, with(DISMISSED, PULL))
+            for (trigger in listOf(PULL, CONNECT)) assertEquals("the user turns to the server again, $trigger", ASK, with(DISMISSED, trigger))
             assertEquals(ASK, with(LOCAL, PULL))
         }
     }
@@ -68,7 +74,7 @@ class PlaylistDecisionTest {
         for (trigger in listOf(START, REALTIME, PULL)) assertEquals("$trigger", ASK, decide("phone", "", trigger, agreed = false))
         assertEquals("emptied since the agreement", ASK, decide("phone", "", CONNECT, known = true))
         assertEquals(ASK, decide("phone", "desktop", CONNECT))
-        assertEquals("not raised again", WAIT, decide("phone", "desktop", CONNECT, answer = PlaylistAnswer("phone", "desktop", DISMISSED)))
+        assertEquals("asked for again", ASK, decide("phone", "desktop", CONNECT, answer = PlaylistAnswer("phone", "desktop", DISMISSED)))
         assertEquals("still to be sent", UPLOAD, decide("phone", "desktop", CONNECT, answer = PlaylistAnswer("phone", "desktop", LOCAL)))
         assertEquals("another edit since", ASK, decide("later", "desktop", CONNECT, answer = PlaylistAnswer("phone", "desktop", DISMISSED)))
     }

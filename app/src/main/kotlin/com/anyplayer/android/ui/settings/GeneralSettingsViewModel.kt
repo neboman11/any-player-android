@@ -8,6 +8,7 @@ import com.anyplayer.android.data.settings.SyncPreferences
 import com.anyplayer.android.data.settings.SyncSettingsStore
 import com.anyplayer.android.data.sync.SyncEngine
 import com.anyplayer.android.data.sync.SyncUiState
+import com.anyplayer.android.sync.CHOICE_WAITS
 import com.anyplayer.android.data.transfer.*
 import com.anyplayer.android.playback.PlaybackEngine
 import com.anyplayer.android.sync.SyncImportStatus
@@ -56,8 +57,7 @@ class GeneralSettingsViewModel @Inject constructor(
     private var targetDirty = false
     private var tokenDirty = false
     private val commits = Mutex()
-    private var pullPending = false
-    /** An answer was given; a question that follows it is about data that has changed since. */
+    /** An answer was given and is not carried out yet; a question that follows it is about data that has changed since. */
     private var answered = false
 
     init {
@@ -71,10 +71,10 @@ class GeneralSettingsViewModel @Inject constructor(
         }
         viewModelScope.launch {
             syncEngine.state.collect { sync ->
-                if (pullPending && (state.value.sync.inProgress || state.value.sync.pullPending) &&
-                    !sync.inProgress && !sync.pullPending && !sync.playlistConfirmationRequired) pullPending = false
+                if (state.value.sync.inProgress && !sync.inProgress && !sync.playlistSyncPaused &&
+                    !sync.playlistConfirmationRequired && !sync.conflictPending && sync.status != CHOICE_WAITS) answered = false
                 mutableState.update {
-                    val overwrite = shownQuestion(it.overwriteQuestion, sync.playlistQuestion.takeIf { pullPending && !sync.pullPending })
+                    val overwrite = shownQuestion(it.overwriteQuestion, sync.playlistQuestion)
                     val conflict = shownQuestion(it.conflictQuestion, sync.conflictQuestion)
                     val opened = overwrite != it.overwriteQuestion || conflict != it.conflictQuestion
                     it.copy(sync = sync, overwriteQuestion = overwrite, conflictQuestion = conflict, askedAgain = if (opened) answered else it.askedAgain)
@@ -138,26 +138,20 @@ class GeneralSettingsViewModel @Inject constructor(
             }
         }
     }
-    fun connect() { viewModelScope.launch { if (persistFields()) { answered = false; pullPending = false; syncEngine.connect() } } }
+    fun connect() { viewModelScope.launch { if (persistFields()) { answered = false; syncEngine.connect() } } }
     fun requestPull() {
-        pullPending = true
         answered = false
         if (!targetDirty && !tokenDirty) syncEngine.pull()
-        else viewModelScope.launch { if (persistFields()) syncEngine.pull() else pullPending = false }
+        else viewModelScope.launch { if (persistFields()) syncEngine.pull() }
     }
     /** An open dialog keeps the question the user has read: a click in it must not answer a newer one. */
     private fun shownQuestion(shown: Long?, open: Long?) = if (shown != null && open != null) shown else open
 
     fun resolveConflict(question: Long, useLocal: Boolean) = closeDialog(question) {
-        // If the playlists changed since the question, the new one about them is shown at once.
-        pullPending = true
         answered = true
         syncEngine.resolveConflict(question, useLocal)
     }
-    fun cancelQuestion(question: Long) = closeDialog(question) {
-        pullPending = false
-        syncEngine.dismissConflict(question)
-    }
+    fun cancelQuestion(question: Long) = closeDialog(question) { syncEngine.dismissConflict(question) }
 
     /**
      * Closes the dialog of [question] with [act]. Nothing happens for a question that is out of date by then: the

@@ -25,6 +25,8 @@ internal enum class PlaylistStep {
 internal class PlaylistFacts(
     val local: String,
     val remote: String,
+    /** Whether they are the same playlists, see [samePlaylists]. */
+    val same: Boolean,
     val localEmpty: Boolean,
     val remoteEmpty: Boolean,
     /** The last agreement, or null before the first one; [localChanged] and [remoteChanged] are relative to it. */
@@ -42,20 +44,22 @@ internal class PlaylistFacts(
 /**
  * The one place that decides about playlists, for every way they are read from the server:
  *
- * 1. Equal copies never raise a question.
- * 2. An answer counts for the exact copies it was given for.
+ * 1. Equal copies never raise a question, nor do copies that differ only in the song counts of combined playlists.
+ *    With any other difference such a count is an ordinary one.
+ * 2. An answer counts for the exact copies it was given for. A dismissed question is asked again only by Connect and
+ *    Force Pull.
  * 3. A server copy that equals the last upload is that upload, even if its confirmation was lost.
  * 4. If only one side changed since the last agreement, that side wins.
  * 5. If both did, the user decides, whatever the occasion.
  * 6. Only the first Connect to a server without playlists uploads without an agreement.
  */
 internal fun decidePlaylists(facts: PlaylistFacts, trigger: PlaylistTrigger): PlaylistStep = with(facts) {
-    if (local == remote) return PlaylistStep.AGREED
+    if (same) return PlaylistStep.AGREED
     if (answer != null && answer.local == local && answer.remote == remote) return when (answer.choice) {
         // Force Pull while an upload still waits for the server: the user may have changed their mind.
         PlaylistChoice.LOCAL -> if (trigger == PlaylistTrigger.PULL) PlaylistStep.ASK else PlaylistStep.UPLOAD
         PlaylistChoice.SERVER -> PlaylistStep.TAKE_SERVER
-        PlaylistChoice.DISMISSED -> if (trigger == PlaylistTrigger.PULL) PlaylistStep.ASK else PlaylistStep.WAIT
+        PlaylistChoice.DISMISSED -> if (trigger == PlaylistTrigger.PULL || trigger == PlaylistTrigger.CONNECT) PlaylistStep.ASK else PlaylistStep.WAIT
     }
     if (rolledBack) return PlaylistStep.ASK
     val arrived = remote == sent

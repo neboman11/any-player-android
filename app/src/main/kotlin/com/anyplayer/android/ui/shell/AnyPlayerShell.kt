@@ -47,6 +47,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.anyplayer.android.ui.components.Artwork
 import com.anyplayer.android.ui.components.LocalSnackbarHostState
+import com.anyplayer.android.ui.components.MessagesEffect
 import com.anyplayer.android.ui.nav.AnyPlayerNavigation
 import com.anyplayer.android.ui.nav.MainDestination
 import com.anyplayer.android.ui.nav.YOUR_YEAR_ROUTE
@@ -83,6 +84,8 @@ fun AnyPlayerShell(viewModel: ShellViewModel = hiltViewModel()) {
         }
     }
     CompositionLocalProvider(LocalSnackbarHostState provides snackbar) {
+        // Settings shows the question itself.
+        if (route != null && route != MainDestination.SETTINGS.route) MessagesEffect(viewModel.syncNotices)
         Scaffold(
             topBar = {
                 if (!fullScreen) TopAppBar(

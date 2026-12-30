@@ -282,7 +282,7 @@ class DefaultSyncEngine internal constructor(
         connectRetry.stop()
         val local = config.exportPlaylistsJson()
         val remote = snapshot.playlists()
-        if (playlistsSignature(local) != playlistsSignature(remote)) return
+        if (!samePlaylists(local, remote)) return
         val target = syncBaseTarget(open.preferences)
         forgetRolledBackServer(snapshot, target)
         playlistPush.record(target, remote, local, snapshot.number("version"))
@@ -362,7 +362,7 @@ class DefaultSyncEngine internal constructor(
         var left = made.preferences
         try {
             left = if (made.useLocal) pushLocal(made.preferences, snapshot) else {
-                val outcome = applySnapshot(snapshot, made.preferences, PlaylistTrigger.CONNECT)
+                val outcome = applySnapshot(snapshot, made.preferences)
                 made.preferences.copy(syncAppState = false, syncSettings = false,
                     syncPlaylists = made.preferences.syncPlaylists && outcome.waits,
                     syncProviderConfiguration = made.preferences.syncProviderConfiguration && outcome == Outcome.FAILED)
@@ -771,7 +771,7 @@ class DefaultSyncEngine internal constructor(
         val answer = base.answer(target)
         val pairs = hasPairs(local) || hasPairs(remote) || agreed?.pairs == true
         // The agreement can stem from a version that signed addresses with their credentials.
-        val facts = PlaylistFacts(copies.local, copies.remote, localEmpty = (local as? JsonArray).isNullOrEmpty(),
+        val facts = PlaylistFacts(copies.local, copies.remote, same = copies.local == copies.remote || samePlaylists(local, remote), localEmpty = (local as? JsonArray).isNullOrEmpty(),
             remoteEmpty = (remote as? JsonArray).isNullOrEmpty(), agreed = agreed != null,
             localChanged = agreed != null && copies.local != agreed.local &&
                 playlistsSignature(config.exportPlaylistsWithCredentials(), withCredentials = true) != agreed.local,
@@ -976,20 +976,23 @@ class DefaultSyncEngine internal constructor(
         val id = settings.clientId()
         // Goes first: the other uploads move the version it expects.
         playlistPush.conflicted = false
+        val trigger = if (firstConnect) PlaylistTrigger.CONNECT else PlaylistTrigger.START
         val playlistsStored = !preferences.syncPlaylists || domainPush {
-            !applyPlaylistSnapshot(snapshot, preferences.copy(syncProviderConfiguration = false), PlaylistTrigger.CONNECT).waits
+            !applyPlaylistSnapshot(snapshot, preferences.copy(syncProviderConfiguration = false), trigger).waits
         }
         if (!playlistsStored && firstConnect && playlistPush.conflicted) return@supervisorScope preferences
-        val appState = async { !preferences.syncAppState || pushAppState(preferences) }
-        val settingsSent = async { !preferences.syncSettings || domainPush { settingsPush.push(preferences) } }
-        val providers = async { !preferences.syncProviderConfiguration || domainPush { client.push(preferences, "provider-configuration", id, config.exportProviderConfigJson()) } }
+        // The user can have switched domains off meanwhile.
+        val others = if (firstConnect) preferences.only(settings.preferences.value.namespaces()) else preferences
+        val appState = async { !others.syncAppState || pushAppState(preferences) }
+        val settingsSent = async { !others.syncSettings || domainPush { settingsPush.push(preferences) } }
+        val providers = async { !others.syncProviderConfiguration || domainPush { client.push(preferences, "provider-configuration", id, config.exportProviderConfigJson()) } }
         preferences.copy(syncPlaylists = !playlistsStored, syncAppState = !appState.await(), syncSettings = !settingsSent.await(), syncProviderConfiguration = !providers.await())
     }
 
     /** Whether the queue, settings and server addresses in [snapshot] are what this device has, as far as it syncs them. */
     private suspend fun holdsOurData(snapshot: JsonObject, preferences: SyncPreferences): Boolean {
         fun stored(namespace: String) = snapshot[namespace] as? JsonObject ?: JsonObject(emptyMap())
-        if (preferences.syncAppState && if (hasServerData(snapshot, preferences.only(listOf(APP_STATE)))) remoteSignature(stored(APP_STATE)) != localSignature()
+        if (preferences.syncAppState && if (hasServerData(snapshot, preferences.only(listOf(APP_STATE)))) !isOurQueue(stored(APP_STATE))
             else engine.queue.value.entries.isNotEmpty()) return false
         if (preferences.syncSettings) {
             val local = playerSettings.awaitLoaded()
@@ -999,6 +1002,17 @@ class DefaultSyncEngine internal constructor(
         val local = config.exportProviderConfigJson() as? JsonObject ?: JsonObject(emptyMap())
         fun JsonObject.address(provider: String) = (get(provider) as? JsonObject)?.string("base_url").orEmpty()
         return listOf("jellyfin", "plex").all { isSameServer(stored("provider_configuration").address(it), local.address(it)) }
+    }
+
+    /** Also false when the file of a custom song has moved, which the signatures do not tell. */
+    private fun isOurQueue(data: JsonObject): Boolean {
+        if (remoteSignature(data) != localSignature()) return false
+        val remote = RemoteQueue(data)
+        val queue = engine.queue.value
+        val local = queue.entries.map { it.track }
+        // A current song that is not in the received queue comes before it.
+        val received = remote.tracks.let { if (it.size < local.size) listOfNotNull(remote.current) + it else it }
+        return (received.zip(local) + listOfNotNull(remote.current).zip(listOfNotNull(queue.current?.track))).none { (theirs, ours) -> theirs.hasMovedFrom(ours) }
     }
 
     /** Records what [holdsOurData] has found, so that only later changes count. */

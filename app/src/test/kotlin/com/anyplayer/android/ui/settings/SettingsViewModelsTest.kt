@@ -83,13 +83,36 @@ class SettingsViewModelsTest {
         runCurrent(); vm.setDomain("playlists", false)
         assertFalse(settings.writes.receive().syncPlaylists)
     }
-    @Test fun backgroundPlaylistConflictDoesNotOpenDialogOnSettingsVisits() = runTest(dispatcher) {
+    @Test fun anOpenPlaylistQuestionIsShownWheneverSettingsIsOpen() = runTest(dispatcher) {
         val sync = FakeSync().apply { askAboutPlaylists() }
         val first = general(sync = sync); runCurrent()
-        assertNull("Opening Settings is not permission to overwrite", first.state.value.overwriteQuestion)
+        assertEquals("on opening Settings", sync.state.value.playlistQuestion, first.state.value.overwriteQuestion)
+        assertFalse(first.state.value.askedAgain)
         first.viewModelScope.cancel()
         val second = general(sync = sync); runCurrent()
+        assertEquals("not answered yet", sync.state.value.playlistQuestion, second.state.value.overwriteQuestion)
+        second.cancelQuestion(second.state.value.overwriteQuestion!!); runCurrent()
         assertNull(second.state.value.overwriteQuestion)
+        second.viewModelScope.cancel()
+        val third = general(sync = sync); runCurrent()
+        assertNull("cancelled", third.state.value.overwriteQuestion)
+        sync.askAboutPlaylists(); runCurrent()
+        assertEquals("while Settings is open", sync.state.value.playlistQuestion, third.state.value.overwriteQuestion)
+        assertTrue(sync.answers.isEmpty() && sync.pulls == 0)
+    }
+    /** The note belongs to a question that followed an answer, not to a conflict of another day. */
+    @Test fun theNoteAboutChangedDataEndsWithTheAnswer() = runTest(dispatcher) {
+        val sync = FakeSync(); val vm = general(sync = sync)
+        for (settled in listOf(false, true)) {
+            sync.state.value = sync.state.value.copy(playlistSyncPaused = true)
+            sync.askAboutPlaylists(); runCurrent()
+            vm.resolveConflict(vm.state.value.overwriteQuestion!!, true)
+            sync.state.value = sync.state.value.copy(inProgress = true); runCurrent()
+            sync.state.value = sync.state.value.copy(inProgress = false, playlistSyncPaused = !settled); runCurrent()
+            sync.askAboutPlaylists(); runCurrent()
+            assertEquals("settled=$settled", !settled, vm.state.value.askedAgain)
+            vm.cancelQuestion(vm.state.value.overwriteQuestion!!); runCurrent()
+        }
     }
 
     @Test fun keepDeviceChoiceDismissesPullDialog() = runTest(dispatcher) {

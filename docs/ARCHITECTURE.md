@@ -303,7 +303,9 @@ a message says so.
   changed → the app always asks.
 - `decidePlaylists` (`PlaylistDecision.kt`) is the only place that decides about playlists, for
   start, Connect, Force Pull, notices, uploads and retries. Its comment lists the rules in order:
-  equal copies never ask; an answer counts only for the exact two copies it was given for; a server
+  equal copies never ask, and copies that differ only in the song counts of combined playlists are
+  equal (`samePlaylists`; each device counts those itself, and the agreement keeps each side's own
+  signature); an answer counts only for the exact two copies it was given for; a server
   copy equal to the last upload is that upload, even if its confirmation was lost; one changed side
   wins; if both changed, the user decides, whatever the occasion and also without pairs. Without an
   agreement, only the first Connect to a server without playlists uploads them unasked.
@@ -317,10 +319,12 @@ a message says so.
   and decides again. If only another namespace changed, an answer stays valid. On Connect to
   an account without data, playlists go first, because every namespace moves the version: after a
   `409` the other namespaces wait too. After any other failure they are sent and synced as usual, and
-  only the playlists are tried again, unless they were switched off meanwhile.
+  only the playlists are tried again. Domains switched off meanwhile are left out; this is checked
+  again after the playlists were sent.
 - Connect asks when the server has data and any selected domain differs. If the queue, settings and
   server addresses it has are this device's own, that is recorded as the agreement and nothing is
-  sent. Domains that are switched off are not compared.
+  sent. Domains that are switched off are not compared. A custom song in the queue with another web
+  address counts as a difference. Playlist data carries no stream addresses, so none are compared there.
 - An answer that could not be carried out yet is retried with backoff until the server confirms
   it, under the status "Sync server unavailable. Your choice will be applied when it can be
   reached." The playlists answer and the last unconfirmed upload are saved per account and survive
@@ -331,14 +335,16 @@ a message says so.
   with backoff. A Force Pull that could not read, store or send everything is repeated too, until it
   worked or the user presses Connect or changes the server. Playback started meanwhile stays.
 - An open question pauses playlist sync with the status "Playlist sync paused: confirm in
-  Settings". Cancelling saves that too: the same conflict is not raised again, also not by Connect,
-  until either copy changes or the user presses Force Pull. An edit on this device while a question is
+  Settings". Settings shows its dialog on every tab whenever it is or gets opened; elsewhere the shell's
+  snackbar announces each question once (`SyncNotices`). Cancelling saves that too: the same conflict is
+  not raised again, also not after a restart, until either copy changes or the user presses Connect or
+  Force Pull. An edit on this device while a question is
   open or dismissed reads the server and decides again; it never uploads by itself then.
 - Every question has an id, used up once it is answered, cancelled or replaced. `resolveConflict` and
   `dismissConflict` ignore any other id, so a late or second click does nothing. A dialog keeps the id
   it was opened with; if the data changed meanwhile, its answer is dropped and the current question
-  is shown with a note. "Confirm playlist overwrite" appears only for Force Pull
-  and touches playlists only. An emptied server copy always asks. Settings merge the same way,
+  is shown with a note. "Which playlists do you want to keep?" touches
+  playlists only. An emptied server copy always asks. Settings merge the same way,
   without a dialog.
 - Cancelling the Connect conflict dialog stops realtime and automatic pushes until the next
   Connect or app start.
@@ -791,8 +797,8 @@ DjController lazily through DefaultAppStartup after the visibility/playback gate
   data is never echoed back. Retries and socket-open checks fetch a full snapshot and merge
   before pushing. Playlists merge three-way (see §5.5): with no base, identical payloads
   establish one and differing payloads ask; an empty remote asks only if it changed since the
-  base; a realtime conflict pauses playlist sync with a persistent status instead of popping a
-  dialog. Whether local playlists exist is read from the export inside the merge transaction.
+  base; a realtime conflict pauses playlist sync with a persistent status and asks in
+  Settings (§5.5). Whether local playlists exist is read from the export inside the merge transaction.
 - Realtime applies only the event's namespace and never snapshot playback for
   playlist/settings/provider events; an event older than the version cursor, and every socket
   open, fetches the full snapshot so a server rollback is detected. Synced normalization is

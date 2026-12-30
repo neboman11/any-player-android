@@ -34,6 +34,7 @@ fun SettingsScreen(modifier: Modifier = Modifier, onOpenYourYear: () -> Unit = {
     var selectedTab by rememberSaveable { mutableStateOf("GENERAL") }
     SpotifyAuthLauncher(providers)
     SpotifyResultReveal(providers) { general.commitFields(); selectedTab = "PROVIDERS" }
+    PlaylistQuestionDialog(general)
     DisposableEffect(general) { onDispose { general.commitFields() } }
     Column(modifier.fillMaxSize()) {
         TabRow(selectedTabIndex = listOf("GENERAL", "PROVIDERS", "AI_DJ").indexOf(selectedTab)) {

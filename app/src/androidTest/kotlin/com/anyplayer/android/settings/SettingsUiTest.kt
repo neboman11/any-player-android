@@ -198,17 +198,17 @@ class SettingsUiTest {
         seedServerPlaylist("Replacement")
         openSettings()
         click("Force Pull from Server")
-        status("Confirm playlist overwrite")
+        status(QUESTION)
         click("Cancel")
-        absent("Confirm playlist overwrite")
+        absent(QUESTION)
         assertEquals(listOf(local.id), playlists.customPlaylists.first().map { it.id })
         assertEquals(1, server.server.requestsTo("/v1/snapshot").size)
         click("Force Pull from Server")
-        status("Confirm playlist overwrite")
-        click("Continue")
+        status(QUESTION)
+        click("Keep server playlists")
         status("Sync pull complete.")
         assertEquals(listOf("Replacement"), playlists.customPlaylists.first().map { it.name })
-        // Each attempt checks the merge; only Continue performs the final, forced pull.
+        // Each attempt checks the merge; only the answer performs the final, forced pull.
         assertEquals(3, server.server.requestsTo("/v1/snapshot").size)
         compose.onNodeWithTag("tab_PLAYLISTS").performClick()
         status("Replacement")
@@ -226,7 +226,7 @@ class SettingsUiTest {
         awaitUntil { sync.get().state.value.realtimeConnected }
         server.namespaces["playlists"] = JsonArray(emptyList())
         click("Force Pull from Server")
-        status("Confirm playlist overwrite")
+        status(QUESTION)
         val read = sync.get().state.value.playlistQuestion
         assertNotNull(read)
         seedServerPlaylist("Desktop meanwhile")
@@ -235,14 +235,14 @@ class SettingsUiTest {
         server.publishFromOtherClient(socket, "playlists")
         awaitUntil { sync.get().state.value.playlistQuestion.let { it != null && it != read } }
         val writes = server.server.log.count { it.method == "PUT" }
-        for (answer in listOf("Continue", "Cancel")) {
+        for (answer in listOf("Keep server playlists", "Cancel")) {
             click(answer)
-            if (answer == "Continue") compose.waitUntil(30_000) {
+            if (answer == "Keep server playlists") compose.waitUntil(30_000) {
                 compose.onAllNodesWithText("The data has changed since your last answer", substring = true).fetchSemanticsNodes().isNotEmpty()
             }
             assertEquals(listOf("Phone mix, edited"), playlists.customPlaylists.first().map { it.name })
         }
-        absent("Confirm playlist overwrite")
+        absent(QUESTION)
         assertEquals(writes, server.server.log.count { it.method == "PUT" })
         assertTrue(server.namespaces["playlists"].toString().contains("Desktop meanwhile"))
     }
@@ -257,7 +257,7 @@ class SettingsUiTest {
         playlists.create("Unpushed phone edit", PlaylistType.STANDARD)
         click("Force Pull from Server")
         status("Sync pull complete.")
-        absent("Confirm playlist overwrite")
+        absent(QUESTION)
         assertEquals(setOf("Agreed phone", "Unpushed phone edit"), playlists.customPlaylists.first().map { it.name }.toSet())
         assertTrue(server.server.requestsTo("/v1/snapshot").size > before)
         assertTrue(server.namespaces["playlists"].toString().contains("Unpushed phone edit"))
@@ -272,42 +272,58 @@ class SettingsUiTest {
         sync.get().pull()
         status("Sync cancelled: playlist overwrite requires confirmation.")
         assertEquals(listOf("Keep after reset"), playlists.customPlaylists.first().map { it.name })
+        status(QUESTION)
+        click("Cancel")
+        absent(QUESTION)
         click("Force Pull from Server")
-        status("Confirm playlist overwrite")
+        status(QUESTION)
         assertEquals(listOf("Keep after reset"), playlists.customPlaylists.first().map { it.name })
         click("Cancel")
         assertEquals(listOf("Keep after reset"), playlists.customPlaylists.first().map { it.name })
     }
 
 
-    @Test fun realtimeResetWaitsForOwnPullAndKeepDeviceRestoresServer() = runBlocking {
+    @Test fun aQuestionFromAnotherDeviceIsAnnouncedAndWaitsInSettings() = runBlocking {
         syncSettings.update { it.copy(syncAppState = false, syncProviderConfiguration = false, syncSettings = false) }
         playlists.create("Keep phone after reset", PlaylistType.STANDARD)
         openSettings()
         click("Connect")
         status("Connected. Pushed local data to server.")
         val socket = server.awaitSocket()
+        awaitUntil { sync.get().state.value.realtimeConnected }
+        compose.onNodeWithTag("settings_tab_PROVIDERS").performClick()
+        compose.onNodeWithTag("tab_PLAYLISTS").performClick()
         server.namespaces["playlists"] = JsonArray(emptyList())
         server.publishFromOtherClient(socket, "playlists")
-        awaitUntil { sync.get().state.value.playlistSyncPaused }
-        status("Playlist sync paused: confirm in Settings")
-        absent("Confirm playlist overwrite")
-        compose.onNodeWithTag("tab_PLAYLISTS").performClick()
+        status(PAUSED)
+        absent(PAUSED)
+        absent(QUESTION)
+        compose.onNodeWithTag("tab_SEARCH").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText(PAUSED).assertDoesNotExist()
+        // Settings opens on the tab it was left on.
         compose.onNodeWithTag("tab_SETTINGS").performClick()
-        absent("Confirm playlist overwrite")
-        click("Force Pull from Server")
-        status("Confirm playlist overwrite")
+        status(QUESTION)
         click("Cancel")
         awaitUntil { !sync.get().state.value.playlistConfirmationRequired }
         assertTrue(sync.get().state.value.playlistSyncPaused)
         compose.onNodeWithTag("tab_PLAYLISTS").performClick()
         compose.onNodeWithTag("tab_SETTINGS").performClick()
-        absent("Confirm playlist overwrite")
+        compose.onNodeWithTag("settings_tab_GENERAL").performClick()
+        absent(QUESTION)
         click("Force Pull from Server")
-        status("Confirm playlist overwrite")
+        status(QUESTION)
+        click("Cancel")
+        awaitUntil { !sync.get().state.value.playlistConfirmationRequired }
+        assertTrue(sync.get().state.value.playlistSyncPaused)
+        compose.onNodeWithTag("tab_PLAYLISTS").performClick()
+        compose.onNodeWithTag("tab_SETTINGS").performClick()
+        absent(QUESTION)
+        click("Force Pull from Server")
+        status(QUESTION)
         click("Keep this device's playlists")
         status("Pushed local data to server.")
-        absent("Confirm playlist overwrite")
+        absent(QUESTION)
         assertEquals(listOf("Keep phone after reset"), playlists.customPlaylists.first().map { it.name })
         assertTrue(server.namespaces["playlists"].toString().contains("Keep phone after reset"))
         assertFalse(sync.get().state.value.playlistSyncPaused)
@@ -581,5 +597,10 @@ class SettingsUiTest {
                 putJsonArray("union_sources") {}
             }
         }
+    }
+
+    private companion object {
+        const val QUESTION = "Which playlists do you want to keep?"
+        const val PAUSED = "Playlist sync is paused. Open Settings to choose which playlists to keep."
     }
 }

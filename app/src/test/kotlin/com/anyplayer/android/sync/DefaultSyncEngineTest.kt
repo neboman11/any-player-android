@@ -2324,9 +2324,9 @@ class DefaultSyncEngineTest {
             assertEquals(first, if (first == "server") store.playlists else playlistsJson("Phone"), f.config.playlists)
             if (first != "cancel") continue
             f.sync.connect()
-            f.sync.state.first { it.status.startsWith("Connected") }
+            val again = f.sync.state.first { it.conflictPending && !it.inProgress }.conflictQuestion!!
             settleUntil { true }
-            assertFalse("dismissed for exactly these copies", f.sync.state.value.conflictPending)
+            assertNotEquals("Connect asks for it again", question, again)
             assertTrue(store.puts.isEmpty())
             assertEquals(playlistsJson("Phone"), f.config.playlists)
         }
@@ -2628,7 +2628,7 @@ class DefaultSyncEngineTest {
         val empty = JsonArray(emptyList())
         val phone = playlistsJson("Phone"); val desktop = pairedPlaylists("Desktop", pairAB); val base = playlistsJson("Base")
         for (case in listOf(
-            Case("dismissed before", desktop, phone, dismissed = true, paused = true),
+            Case("dismissed before", desktop, phone, dismissed = true, asks = true),
             Case("an emptied server", empty, base, asks = true),
             Case("an emptied server, edited here", empty, phone, asks = true),
             Case("both changed", desktop, phone, asks = true),
@@ -2916,6 +2916,31 @@ class DefaultSyncEngineTest {
         }
     }
 
+    /** The switch can move while the playlists are on their way. */
+    @Test fun domainsSwitchedOffDuringThePlaylistUploadAreNotSent() = runTest {
+        for (retry in listOf(false, true)) {
+            val store = DocumentServer()
+            val f = Fixture(this, allDomains())
+            var attempts = 0
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    if (request.path == "/v1/state/playlists" && request.method == "PUT") {
+                        if (retry && attempts++ == 0) return MockResponse().setResponseCode(409)
+                        runBlocking { f.settings.update { it.copy(syncSettings = false, syncProviderConfiguration = false) } }
+                    }
+                    return store.dispatch(request)
+                }
+            }
+            f.editLocalPlaylists("Phone")
+            f.engine.setQueue(listOf(song), origin = ChangeOrigin.RESTORE)
+            f.sync.connect()
+            settleUntil { store.data["app_state"] != null }
+            assertEquals("retry=$retry", listOf("playlists", "app_state"), store.writes)
+            assertEquals("Connected. Pushed local data to server.", f.sync.state.value.status)
+            f.scopeJob.cancelAndJoin()
+        }
+    }
+
     // ------------------------------------------------- Connect with the same data on both sides
 
     private val media = buildJsonObject { put("spotify", JsonNull); putJsonObject("jellyfin") { put("base_url", "https://jf.example") }; putJsonObject("plex") { put("base_url", "https://plex.example/base") } }
@@ -2946,6 +2971,95 @@ class DefaultSyncEngineTest {
             // The agreement holds: edits on either side go through without a question.
             f.engine.setQueue(listOf(secondSong)); f.playerSettings.update { it.copy(normalizationEnabled = false) }
             settleUntil { store.stored("app_state").songs() == listOf("two") && store.stored("settings") == settingsJson(false, false) }
+            f.scopeJob.cancelAndJoin()
+        }
+    }
+
+    /** [count]: how many songs this device or the server has counted in the combined playlist. */
+    private fun counted(count: Int, name: String = "Mix", type: String = "union") = JsonArray(playlistsJson(name).map { entry ->
+        JsonObject(entry.jsonObject + ("playlist" to JsonObject(entry.jsonObject.getValue("playlist").jsonObject + mapOf("track_count" to JsonPrimitive(count), "playlist_type" to JsonPrimitive(type)))))
+    })
+
+    @Test fun songCountsOfCombinedPlaylistsAloneAreNoDifference() = runTest {
+        for (occasion in listOf("notice", "upload check", "start", "reconnect", "pull", "connect", "connect with other domains", "open question")) for (agreed in listOf(true, false)) {
+            val name = "$occasion agreed=$agreed"
+            val connects = occasion.startsWith("connect") || occasion == "open question"
+            val store = DocumentServer("playlists" to counted(3)).also { server.dispatcher = it }
+            val f = Fixture(this, if (occasion == "connect with other domains") allDomains() else playlistPreferences())
+            if (occasion == "connect with other domains") { f.holdSameData(); for ((domain, value) in sameData()) if (domain != "playlists") store.data[domain] = value }
+            f.config.playlists = counted(3); f.playlists.customPlaylists.value = listOf(localPlaylist)
+            if (!connects) { f.sync.start(); f.sync.state.first { it.status == "Sync pull complete." && !it.inProgress } } else if (agreed)
+                f.base.set(SyncBase.PLAYLISTS, f.target, playlistsSignature(counted(3)))
+            if (!agreed) f.base.clear(f.target)
+            if (occasion == "open question") {
+                f.config.playlists = playlistsJson("Phone")
+                store.edit("playlists", counted(5))
+                f.sync.connect(); f.sync.state.first { it.conflictPending && !it.inProgress }
+                f.config.playlists = counted(8)
+                f.sync.receiveUpdate(f.settings.preferences.value, SyncUpdate("playlists", store.version, "other"))
+            } else {
+                f.config.playlists = counted(8); store.edit("playlists", counted(5))
+                when (occasion) {
+                    "notice" -> f.sync.receiveUpdate(f.settings.preferences.value, SyncUpdate("playlists", store.version, "other"))
+                    "upload check" -> if (agreed) f.playlists.customPlaylists.value = listOf(localPlaylist.copy(name = "counted")) else f.sync.pull()
+                    "start" -> { f.scopeJob.cancelAndJoin(); f.restarted(this).also { settleUntil { true }; assertFalse(name, it.sync.state.value.playlistSyncPaused) } }
+                    "reconnect" -> f.network.value = true
+                    "pull" -> f.sync.pull()
+                    else -> f.sync.connect()
+                }
+            }
+            settleUntil { f.playlistBase() == playlistsSignature(counted(5)) }
+            f.network.value = false
+            assertFalse(name, f.sync.state.value.run { playlistSyncPaused || conflictPending || playlistConfirmationRequired })
+            assertTrue("$name: ${store.writes}", store.writes.isEmpty())
+            assertEquals(name, counted(8), f.config.playlists)
+            assertEquals("each side with its own count", playlistsSignature(counted(8)), f.base.get(SyncBase.PLAYLISTS, f.target)?.local)
+            f.scopeJob.cancelAndJoin()
+        }
+    }
+
+    @Test fun songCountsChangeNothingWhenAnythingElseDiffers() = runTest {
+        class Case(val name: String, val local: JsonElement, val remote: JsonElement, val asks: Boolean, val result: JsonElement? = null)
+        for (case in listOf(
+            Case("count and a name on both sides", counted(8, "Phone"), counted(5, "Desktop"), asks = true),
+            Case("a count here, a name there", counted(8), counted(5, "Desktop"), asks = true),
+            Case("only the server changed", counted(3), counted(5, "Desktop"), asks = false, result = counted(5, "Desktop")),
+            Case("only this device changed", counted(8, "Phone"), counted(3), asks = false, result = counted(8, "Phone")),
+            Case("another kind of playlist", counted(8, type = "standard"), counted(5, type = "standard"), asks = true),
+        )) {
+            val store = PlaylistServer(case.remote).also { server.dispatcher = it }
+            val f = Fixture(this, playlistPreferences())
+            f.base.set(SyncBase.PLAYLISTS, f.target, playlistsSignature(counted(3, type = if ("kind" in case.name) "standard" else "union")))
+            f.config.playlists = case.local
+            f.sync.receiveUpdate(f.settings.preferences.value, SyncUpdate("playlists", 1, "other"))
+            assertEquals(case.name, case.asks, f.sync.state.value.playlistConfirmationRequired)
+            assertEquals(case.name, case.result ?: case.remote, store.playlists)
+            assertEquals(case.name, case.result ?: case.local, f.config.playlists)
+        }
+    }
+
+    @Test fun connectAsksWhenACustomSongHasMovedOnOneSide() = runTest {
+        fun file(url: String?) = song.copy(source = SourceType.CUSTOM, url = url)
+        class Case(val local: Track, val remote: Track, val asks: Boolean)
+        val here = file("https://listener:invented@nas.example/one.mp3")
+        for (case in listOf(Case(here, here.copy(url = "https://nas.example/one.mp3"), asks = false), Case(here, here.copy(url = "https://nas.example/moved.mp3"), asks = true),
+            Case(here, here.copy(url = "https://other.example/one.mp3"), asks = true), Case(here, here.copy(url = null), asks = false),
+            Case(song.copy(url = "https://jf.example/a"), song.copy(url = "https://jf.lan/a"), asks = false))) for (current in listOf(true, false)) for (synced in listOf(true, false)) {
+            val name = "${case.local.url} ${case.remote.url} current=$current synced=$synced"
+            val queue = { track: Track -> if (current) listOf(track, secondSong) else listOf(secondSong, track) }
+            val store = DocumentServer(*sameData()).also { it.data["app_state"] = appState(queue = queue(case.remote), current = queue(case.remote)[0]); server.dispatcher = it }
+            val f = Fixture(this, allDomains().copy(syncAppState = synced))
+            f.holdSameData()
+            f.engine.setQueue(queue(case.local), origin = ChangeOrigin.RESTORE)
+            f.engine.setShuffle(true, ChangeOrigin.RESTORE)
+            f.sync.connect()
+            f.sync.state.first { !it.inProgress && (it.conflictPending || it.status.startsWith("Conn")) }
+            assertEquals(name, case.asks && synced, f.sync.state.value.conflictPending)
+            assertTrue(name, store.writes.isEmpty())
+            if (case.asks && synced) {
+                f.sync.resolveConflict(useLocal = false)
+                settleUntil { f.engine.queue.value.entries.any { it.track.url == case.remote.url } }
+            }
             f.scopeJob.cancelAndJoin()
         }
     }

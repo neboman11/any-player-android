@@ -182,7 +182,7 @@ private val ADDRESS_FIELDS = setOf("url", "image_url", "imageUrl")
  * moved, which its new address tells; it comes without the login of the old one. [servers]: see [keptAddress].
  */
 fun Track.keepingAddressesOf(local: Track?, servers: Collection<String>): Track = if (local == null) this else copy(
-    url = if (source == SourceType.CUSTOM && isNewAddress(local.url.orEmpty(), url)) url else local.url?.takeIf(String::isNotBlank) ?: url,
+    url = if (hasMovedFrom(local)) url else local.url?.takeIf(String::isNotBlank) ?: url,
     imageUrl = keptAddress(local.imageUrl, imageUrl, servers),
 )
 
@@ -196,6 +196,9 @@ fun keptAddress(local: String?, received: String?, servers: Collection<String>):
     servers.any { isAtServer(local, it) } && servers.none { isAtServer(received, it) } -> local
     else -> received
 }
+
+/** Whether this song, as received from another device, has an address of its own that is a new one for [local]. */
+fun Track.hasMovedFrom(local: Track): Boolean = source == SourceType.CUSTOM && isNewAddress(local.url.orEmpty(), url)
 
 /** Whether [received] is a web address other than [local]. Files of another device cannot be opened here. */
 private fun isNewAddress(local: String, received: String?) = received?.toHttpUrlOrNull() != null && !isCleaned(local, received)

@@ -41,22 +41,30 @@ internal fun GeneralSettingsTab(viewModel: GeneralSettingsViewModel) {
     Text("Data", style = MaterialTheme.typography.titleMedium)
     DataWorkflows(viewModel, state.transferBusy)
     if (state.transferStatus != "State transfer idle") { HorizontalDivider(); Text(state.transferStatus) }
-    // Every button answers the question its dialog was opened for, not the one that is open when the click arrives.
-    val changed = if (state.askedAgain) "The data has changed since your last answer, so nothing was replaced. " else ""
-    state.overwriteQuestion?.let { question -> AlertDialog(onDismissRequest = { viewModel.cancelQuestion(question) },
-        title = { Text("Confirm playlist overwrite") },
-        text = { Text(changed + "Syncing playlists replaces local playlists with server state and may delete local-only playlists. Continue?") },
-        confirmButton = { TextButton(onClick = { viewModel.resolveConflict(question, false) }) { Text("Continue") } },
-        dismissButton = { Column {
-            TextButton(onClick = { viewModel.resolveConflict(question, true) }) { Text("Keep this device's playlists") }
-            TextButton(onClick = { viewModel.cancelQuestion(question) }) { Text("Cancel") }
-        } }) }
+    val changed = state.changedNote()
     state.conflictQuestion?.let { question -> AlertDialog(onDismissRequest = { viewModel.cancelQuestion(question) },
         title = { Text("Sync server already has data") },
         text = { Text(changed + "This server already has synced data for at least one enabled domain. Keep this device's data (overwrites the server) or take the server's data (overwrites this device)?") },
         confirmButton = { TextButton(onClick = { viewModel.resolveConflict(question, true) }) { Text("Keep This Device") } },
         dismissButton = { Column {
             TextButton(onClick = { viewModel.resolveConflict(question, false) }) { Text("Use Server Data") }
+            TextButton(onClick = { viewModel.cancelQuestion(question) }) { Text("Cancel") }
+        } }) }
+}
+
+private fun GeneralSettingsState.changedNote() =
+    if (askedAgain) "The data has changed since your last answer, so nothing was replaced. " else ""
+
+/** Shown on every tab. Each button answers the question its dialog was opened for, not the one that is open when the click arrives. */
+@Composable
+internal fun PlaylistQuestionDialog(viewModel: GeneralSettingsViewModel) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    state.overwriteQuestion?.let { question -> AlertDialog(onDismissRequest = { viewModel.cancelQuestion(question) },
+        title = { Text("Which playlists do you want to keep?") },
+        text = { Text(state.changedNote() + "This device and the server have different playlists. The playlists you don't keep will be replaced.") },
+        confirmButton = { TextButton(onClick = { viewModel.resolveConflict(question, false) }) { Text("Keep server playlists") } },
+        dismissButton = { Column {
+            TextButton(onClick = { viewModel.resolveConflict(question, true) }) { Text("Keep this device's playlists") }
             TextButton(onClick = { viewModel.cancelQuestion(question) }) { Text("Cancel") }
         } }) }
 }
