@@ -261,7 +261,7 @@ class LibraryUiTest {
         openRowMenu("1. Zulu")
         text("Unpair").assertIsDisplayed()
         text("Play right after this…").assertDoesNotExist()
-        Device.instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        pressBackIn("Unpair")
         waitAbsent("Unpair")
         rowAction("3. Alpha", "Play")
         awaitPlaying("zulu")
@@ -561,6 +561,15 @@ class LibraryUiTest {
 
     private fun waitAbsent(value: String) {
         compose.waitUntil(30_000) { compose.onAllNodesWithText(value).fetchSemanticsNodes().isEmpty() }
+    }
+
+    /** Sends Back straight to the window showing [value]: an injected system key can get lost on a slow emulator. */
+    private fun pressBackIn(value: String) {
+        val window = (text(value).fetchSemanticsNode().root as androidx.compose.ui.platform.ViewRootForTest).view.rootView
+        Device.onMain {
+            window.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BACK))
+            window.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_BACK))
+        }
     }
 
     private fun hideKeyboard() {
