@@ -42,7 +42,8 @@ for each song by its id shortly before it plays. A song the server no longer has
 ## What leaves the device
 
 Sync, portable exports and config files hold addresses without tokens or passwords; each device
-uses its own connection to play the songs and show their pictures. If a Plex or Jellyfin server
+uses its own connection to play the songs and show their pictures. If Plex is behind a proxy with a
+login, enter the address as `https://name:password@host`; the login goes only to that server. If a Plex or Jellyfin server
 address arrives this way and is not the server you are signed in to, the app keeps your server; to
 use the other one, connect to it in Settings. A private export also holds
 the tokens of your music servers, encrypted with your passphrase. Portable files exported by

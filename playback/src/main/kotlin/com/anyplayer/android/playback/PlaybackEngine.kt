@@ -5,6 +5,7 @@ import com.anyplayer.android.core.model.PlaybackStateType
 import com.anyplayer.android.core.model.QueueState
 import com.anyplayer.android.core.model.RepeatMode
 import com.anyplayer.android.core.model.Track
+import com.anyplayer.android.playback.backend.ItemKey
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -28,7 +29,10 @@ data class PlayerState(
     val disabledReason: String? = null,
     /** Non-null while a DJ break plays (cursor stays on the pre-break song). */
     val activeBreak: ActiveBreak? = null,
-)
+) {
+    /** The song or DJ break that [anchorPositionMs] is a position in. */
+    val currentItem: ItemKey? get() = activeBreak?.let { ItemKey.Break(it.breakId) } ?: currentUid?.let(ItemKey::Song)
+}
 
 data class ActiveBreak(val breakId: String, val durationMs: Long)
 
@@ -88,7 +92,8 @@ interface PlaybackEngine {
     fun togglePlayPause()
     fun next()
     fun previous()
-    fun seekTo(ms: Long, origin: ChangeOrigin = ChangeOrigin.USER)
+    /** With an [item], only while that is still the current one. */
+    fun seekTo(ms: Long, origin: ChangeOrigin = ChangeOrigin.USER, item: ItemKey? = null)
     fun setVolume(percent: Int, origin: ChangeOrigin = ChangeOrigin.USER)
     fun setShuffle(on: Boolean, origin: ChangeOrigin = ChangeOrigin.USER)
     fun setRepeat(mode: RepeatMode, origin: ChangeOrigin = ChangeOrigin.USER)

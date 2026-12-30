@@ -5,6 +5,7 @@ import com.anyplayer.android.core.model.*
 import com.anyplayer.android.dj.PreparationStatus
 import com.anyplayer.android.playback.ActiveBreak
 import com.anyplayer.android.playback.PlayerState
+import com.anyplayer.android.playback.backend.ItemKey
 import com.anyplayer.android.ui.nowplaying.*
 import com.anyplayer.android.ui.settings.FakeDj
 import kotlinx.coroutines.*
@@ -185,6 +186,39 @@ class NowPlayingViewModelTest {
 
     @Test fun emptyQueueNeverShowsSyntheticDjOnlyQueue() {
         assertTrue(QueueUiBuilder.build(QueueState(), DjQueueHint(true, 0, PreparationStatus.READY)).isEmpty)
+    }
+
+    @Test fun aDragBelongsToTheSongOrBreakItBeganOn() = runTest(dispatcher) {
+        val engine = RecordingEngine()
+        val vm = NowPlayingViewModel(engine, FakeDj(), dispatcher).also { viewModel = it }
+        val song = ItemKey.Song(1); val next = ItemKey.Song(2); val dj = ItemKey.Break("dj")
+        val drag = SliderDragState()
+        for ((from, to) in listOf(song to next, song to dj, dj to next)) {
+            drag.onValueChange(9_000f, from)
+            assertEquals(9_000f, drag.displayValue(100f, from))
+            assertEquals("the live position of what plays now", 200f, drag.displayValue(200f, to))
+            // The finger still moves, also after going back to the first song.
+            drag.onValueChange(9_500f, to)
+            drag.onValueChange(9_600f, from)
+            assertEquals(300f, drag.displayValue(300f, from))
+            drag.onValueChangeFinished { vm.seekTo(it.toLong(), from) }
+            assertTrue(engine.seeks.isEmpty())
+            assertEquals(400f, drag.displayValue(400f, to))
+        }
+        // The next drag works as ever, and names what it began on, for a change the screen has not shown yet.
+        drag.onValueChange(2_000f, next)
+        drag.onValueChangeFinished { vm.seekTo(it.toLong(), next) }
+        assertEquals(listOf(2_000L) to listOf(next), engine.seeks to engine.soughtItems)
+    }
+
+    @Test fun theShownPositionNamesItsSongOrBreak() = runTest(dispatcher) {
+        val engine = RecordingEngine()
+        val vm = NowPlayingViewModel(engine, FakeDj(), dispatcher).also { viewModel = it }
+        backgroundScope.launch { vm.state.collect {} }
+        engine.player.value = PlayerState(currentUid = 7, durationMs = 1_000); runCurrent()
+        assertEquals(ItemKey.Song(7), vm.state.value.item)
+        engine.player.value = engine.player.value.copy(activeBreak = ActiveBreak("dj", 5_000)); runCurrent()
+        assertEquals(ItemKey.Break("dj"), vm.state.value.item)
     }
 
     @Test fun sliderDragsCommitOnlyOnceOnFinishToEngine() = runTest(dispatcher) {

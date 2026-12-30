@@ -194,6 +194,30 @@ class ProviderIntegrationTest {
         player.pause()
     }
 
+    @Test fun plexBehindAProxyWithALoginPlaysAndNobodyElseGetsIt() = runBlocking {
+        val basic = okhttp3.Credentials.basic("listener", "invented")
+        val gate = server.url("/plex").replace("://", "://listener:invented@")
+        val picture = "/library/metadata/1/thumb/2"
+        server.route("GET", "/plex$picture") { okhttp3.mockwebserver.MockResponse().setResponseCode(200) }
+        auth.get().connectPlex(gate, plex.token, 300)
+        val other = foreign ?: TestServer().also { foreign = it }
+        app = ActivityScenario.launch(MainActivity::class.java)
+        val byId = Track("px-1", "Synced song", "Artist", durationMs = 60_000, source = SourceType.PLEX, imageUrl = plex.url + picture)
+        val elsewhere = Track("own", "Own file", "Artist", durationMs = 60_000, source = SourceType.CUSTOM, url = other.audio("/own.wav"))
+        val player = engine.get()
+        player.awaitRestored()
+        player.setQueue(listOf(byId, elsewhere))
+        awaitPlaying("px-1")
+        awaitUntil(message = "artwork") { server.requestsTo("/plex$picture").isNotEmpty() }
+        player.next()
+        awaitPlaying("own")
+        assertTrue(server.requestsTo("/plex/library/parts/px-1/").isNotEmpty())
+        for (request in server.requestsTo("/plex")) assertEquals(request.path, basic, request.headers["Authorization"])
+        assertTrue(other.log.isNotEmpty() && other.log.all { it.headers["Authorization"] == null })
+        assertTrue(database.queueDao().entries().none { "listener" in it.trackJson })
+        player.pause()
+    }
+
     @Test fun songsAndArtworkOfAnotherDevicePlayAndShowWithThisDevicesToken() = runBlocking {
         auth.get().connectPlex(plex.url, plex.token, 300)
         val picture = "/library/metadata/1/thumb/2"

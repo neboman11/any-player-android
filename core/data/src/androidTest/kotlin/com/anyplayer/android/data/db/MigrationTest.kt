@@ -125,6 +125,14 @@ class MigrationTest {
             try {
                 assertEquals(receipt, reopened.customPlaylistDao().importReceipt("test-account"))
                 assertNull(reopened.customPlaylistDao().importReceipt("other-account"))
+                // Only the last import says whose playlists these are.
+                val playlists = reopened.customPlaylistDao()
+                assertEquals(receipt, playlists.otherImportReceipt("other-account"))
+                assertNull(playlists.otherImportReceipt("test-account"))
+                val later = receipt.copy(target = "other-account")
+                repeat(2) { playlists.saveImportReceipt(later) }
+                assertNull(playlists.importReceipt("test-account"))
+                assertEquals(later, playlists.otherImportReceipt("test-account"))
             } finally { reopened.close() }
         }
     }

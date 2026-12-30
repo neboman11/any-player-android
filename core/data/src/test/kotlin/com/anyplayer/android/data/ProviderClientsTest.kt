@@ -162,6 +162,27 @@ class ProviderClientsTest {
             assertEquals("/plex/library/metadata/7,8", server.takeRequest().requestUrl!!.encodedPath)
         }
     }
+    @Test fun plexSignsInToAProxyInFrontOfItsServerOnly() = runTest {
+        MockWebServer().use { server -> MockWebServer().use { other ->
+            val answer = """{"MediaContainer":{"Metadata":[{"ratingKey":"7","title":"Song","thumb":"/library/metadata/7/thumb/1","Media":[{"Part":[{"key":"/library/parts/7/1/file.flac"}]}]}]}}"""
+            val conn = StoredConnection(SourceType.PLEX, server.url("/plex/").toString().replace("://", "://listener:in%20v%C3%A9nted@"), token = "t")
+            val basic = okhttp3.Credentials.basic("listener", "in vénted", Charsets.UTF_8)
+            repeat(2) { server.enqueue(MockResponse().setBody(answer)) }
+            server.enqueue(MockResponse().setResponseCode(302).addHeader("Location", other.url("/library")))
+            other.enqueue(MockResponse().setBody(answer))
+            val client = PlexClient(http)
+            client.validate(conn)
+            val track = client.tracksById(conn, listOf("7")).single()
+            assertEquals("addresses of songs never hold the login", server.url("/plex/library/parts/7/1/file.flac?X-Plex-Token=t").toString(), track.url)
+            assertEquals(server.url("/plex/library/metadata/7/thumb/1?X-Plex-Token=t").toString(), track.imageUrl)
+            client.search(conn, "x", SearchType.TRACKS, 5)
+            repeat(3) { server.takeRequest().let { assertEquals(it.path, basic, it.getHeader("Authorization")) } }
+            assertNull("not after a redirect", other.takeRequest().getHeader("Authorization"))
+            server.enqueue(MockResponse().setBody(answer))
+            client.validate(conn.copy(serverUrl = server.url("/plex/").toString()))
+            assertNull(server.takeRequest().getHeader("Authorization"))
+        } }
+    }
     @Test fun jellyfinFindsSongsByIdInOneRequest() = runTest {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setBody("""[{"Id":"uid","Name":"Listener"}]"""))

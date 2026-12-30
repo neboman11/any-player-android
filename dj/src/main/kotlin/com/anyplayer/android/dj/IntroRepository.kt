@@ -27,6 +27,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -123,7 +124,9 @@ class IntroRepository internal constructor(
     private suspend fun address(track: Track): URI? {
         val url = if (!streams.needsLookup(track)) track.url else
             try { streams.url(track.songKey()) } catch (_: IOException) { null }
-        return url?.trim()?.let(::parseUri)?.takeIf {
+        // The login of a proxy in front of Plex, which queues of older versions can hold, is not for the sync server.
+        val address = if (track.source == SourceType.PLEX) url?.trim()?.toHttpUrlOrNull()?.newBuilder()?.username("")?.password("")?.build()?.toString() else url
+        return address?.trim()?.let(::parseUri)?.takeIf {
             it.rawAuthority != null && (it.scheme.equals("http", true) || it.scheme.equals("https", true))
         }
     }

@@ -2,6 +2,8 @@ package com.anyplayer.android.playback.backend
 
 import android.content.Context
 import android.net.Uri
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.*
 import androidx.media3.datasource.cache.*
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -25,6 +27,7 @@ import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import okio.ByteString.Companion.encodeUtf8
 
+@OptIn(UnstableApi::class)
 @Singleton
 class AudioCache @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -42,7 +45,7 @@ class AudioCache @Inject constructor(
                 val http = OkHttpDataSource.Factory(client)
                 val resolving = ResolvingDataSource.Factory(http) { original ->
                     val spec = lookedUp(original)
-                    val headers = streamHeaders.forUrl(spec.uri.toString())
+                    val headers = streamHeaders.forPlayer(spec.uri.toString())
                     checkConnection(original)
                     if (headers.isEmpty()) spec else spec.withRequestHeaders(spec.httpRequestHeaders + headers)
                 }
@@ -115,6 +118,7 @@ internal fun QueueEntry.streamUri(): Uri? =
 internal fun QueueEntry.songCacheKey(): String = "${track.source}:${track.id}"
 
 /** The Plex or Jellyfin song a [songCacheKey] names, also with the server [AudioCache] has added. */
+@OptIn(UnstableApi::class)
 private fun DataSpec.providerSong(): SongKey? = key?.let { key ->
     listOf(SourceType.PLEX, SourceType.JELLYFIN).firstOrNull { key.startsWith("${it.name}:") }
         ?.let { SongKey(it, key.removePrefix("${it.name}:").let { id -> if ('#' in id) id.substringBeforeLast('#').substringBeforeLast('@') else id }) }

@@ -2,8 +2,10 @@ package com.anyplayer.android.playback.backend
 
 import android.content.Context
 import android.os.SystemClock
+import androidx.annotation.OptIn
 import androidx.annotation.VisibleForTesting
 import androidx.media3.common.*
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.anyplayer.android.core.model.*
@@ -118,6 +120,7 @@ class ExoBackend @Inject constructor(
             } else mutableEvents.tryEmit(BackendEvent.Error(id, item, error.message ?: error.errorCodeName))
         }
     }
+    @OptIn(UnstableApi::class)
     private suspend fun ensurePlayer(): ExoPlayer {
         player?.let { return it }
         val factory = cache.factory()
@@ -591,6 +594,7 @@ class ExoBackend @Inject constructor(
     override fun positionMs(): Long = player?.currentPosition ?: 0
     override fun durationMs(): Long = player?.duration?.takeIf { it != C.TIME_UNSET } ?: 0
     private fun key(id: String): ItemKey? = if (id.startsWith("dj-filler:")) ItemKey.Break(id.removePrefix("dj-filler:")) else id.toLongOrNull()?.let(ItemKey::Song)
+    @OptIn(UnstableApi::class)
     private fun toMediaItem(item: PlanItem): MediaItem = when (item) {
         is PlanItem.Song -> MediaItem.Builder().setMediaId(item.entry.uid.toString()).setUri(item.entry.streamUri())
             .setCustomCacheKey(item.entry.songCacheKey())

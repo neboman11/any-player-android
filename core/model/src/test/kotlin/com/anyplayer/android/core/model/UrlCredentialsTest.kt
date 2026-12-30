@@ -130,6 +130,25 @@ class UrlCredentialsTest {
         )) assertEquals("$local", received, keptAddress(local, received, servers))
     }
 
+    @Test fun onlyAFileWithAnAddressOfItsOwnFollowsItToANewOne() {
+        fun kept(source: SourceType, local: String?, received: String?) =
+            Track("1", "T", "A", source = source, url = received).keepingAddressesOf(Track("1", "T", "A", source = source, url = local), listOf("http://plex")).url
+        for ((local, received) in listOf(
+            "https://nas/a.mp3" to "https://nas/b.mp3", "https://nas/a.mp3" to "https://new.example/a.mp3", "http://nas/a.mp3" to "https://nas/a.mp3",
+            "https://listener:invented@nas/a.mp3" to "https://nas/b.mp3", "https://nas/a.mp3?signature=invented" to "https://nas/b.mp3",
+            "https://nas/a.mp3?v=1" to "https://nas/a.mp3?v=2", null to "https://nas/a.mp3", "" to "https://nas/a.mp3",
+        )) assertEquals("$local", received, kept(SourceType.CUSTOM, local, received))
+        for ((local, received) in listOf(
+            "https://listener:invented@nas/a.mp3" to "https://nas/a.mp3", "HTTPS://listener:invented@NAS:443/a.mp3#x" to "https://nas/a.mp3",
+            "https://nas/a.mp3?v=1&signature=invented" to "https://nas/a.mp3?v=1", "https://nas/a.mp3?signature=invented" to "https://nas/a.mp3",
+            "https://nas/a.mp3" to null, "https://nas/a.mp3" to " ",
+            // The files of another device cannot be opened here.
+            "https://nas/a.mp3" to "content://media/audio/7", "file:///storage/a.mp3?x=y" to "file:///storage/a.mp3", "content://media/audio/7#x" to "content://media/audio/7",
+        )) assertEquals("$received", local, kept(SourceType.CUSTOM, local, received))
+        for (source in listOf(SourceType.PLEX, SourceType.JELLYFIN, SourceType.SPOTIFY))
+            assertEquals("looked up on the own server", "http://plex/a?X-Plex-Token=t", kept(source, "http://plex/a?X-Plex-Token=t", "http://other/b"))
+    }
+
     @Test fun eachCopyOfASongKeepsItsOwnAddresses() {
         fun song(id: String, picture: String? = null) = Track(id, "T", "A", source = SourceType.PLEX, imageUrl = picture?.let { "http://plex/$it?X-Plex-Token=t" })
         val local = listOf(song("a", "1"), song("b", "2"), song("a", "3"), song("a", "4"))

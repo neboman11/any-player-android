@@ -54,6 +54,7 @@ class DefaultSyncEngine internal constructor(
     private val importReceipt: suspend (String) -> PlaylistImportReceipt?,
     private val saveImportReceipt: suspend (PlaylistImportReceipt) -> Unit,
     private val clearImportReceipt: suspend (String) -> Unit,
+    private val otherImportReceipt: suspend (String) -> PlaylistImportReceipt?,
     private val playlistChanges: Flow<*>,
     /** The addresses of the media servers this device is signed in to. */
     private val mediaServers: suspend () -> List<String>,
@@ -75,7 +76,7 @@ class DefaultSyncEngine internal constructor(
         { System.nanoTime() / 1_000_000 }, { jitterBase -> Random.nextLong((jitterBase * 3 / 4).coerceAtLeast(1), jitterBase + 1) },
         imports, base, { block -> database.withTransaction { block() } },
         database.customPlaylistDao()::importReceipt, database.customPlaylistDao()::saveImportReceipt,
-        database.customPlaylistDao()::clearImportReceipt,
+        database.customPlaylistDao()::clearImportReceipt, database.customPlaylistDao()::otherImportReceipt,
         database.invalidationTracker.createFlow("custom_playlists", "playlist_tracks", "union_playlist_sources", "playlist_song_links"),
         { connections.awaitLoaded().mediaServers() })
 
@@ -118,6 +119,7 @@ class DefaultSyncEngine internal constructor(
     /** The answer for all domains, until each of them followed it. Nothing of those is sent or applied automatically before that. */
     @Volatile private var choice: Choice? = null
     private val choiceRetry = Retry { carryOut(it) }
+    /** The domains the first upload of a Connect has not sent yet. Nothing else sends them; the others sync as usual. */
     @Volatile private var pendingConnect: SyncPreferences? = null
     private val connectRetry = Retry(::connectAgain)
     /** The user's Force Pull, given by the local [revisions] of that moment, until it worked. */
@@ -160,7 +162,6 @@ class DefaultSyncEngine internal constructor(
         pendingStartup = null
         confirmedPreferences = null
         setPulling(null)
-        pendingConnect = null
         forgetConflict()
         close(question = true)
         // Even a failed explicit Connect ends continuity with the previous server.
@@ -195,18 +196,21 @@ class DefaultSyncEngine internal constructor(
         confirmedPreferences = preferences
         adoptLegacyBasesOnce(snapshot, preferences)
         forgetRolledBackServer(snapshot, syncBaseTarget(preferences))
-        val others = hasServerData(snapshot, preferences.copy(syncPlaylists = false))
-        val asked = playlistsToAskAbout(snapshot, preferences, PlaylistTrigger.CONNECT, alsoOneSided = others)
-        if (asked != null || others) {
-            ask(preferences, asked, playlistOnlyConnect = !others)
+        val others = preferences.copy(syncPlaylists = false)
+        val stored = hasServerData(snapshot, others)
+        val same = stored && holdsOurData(snapshot, others)
+        val asked = playlistsToAskAbout(snapshot, preferences, PlaylistTrigger.CONNECT, alsoOneSided = stored)
+        if (asked != null || stored && !same) {
+            ask(preferences, asked, playlistOnlyConnect = !stored)
             return
         }
-        val remaining = pushLocal(preferences, snapshot, firstConnect = true)
+        if (same) agreeOnOurData(snapshot, others)
+        val remaining = pushLocal(if (same) preferences.only(listOf("playlists")) else preferences, snapshot, firstConnect = true)
         if (remaining.syncPlaylists) {
-            pendingConnect = preferences
-            connectRetry.schedule(preferences)
+            pendingConnect = remaining
+            connectRetry.schedule(remaining)
         }
-        status(if (remaining.anyDomain()) "Connected, but some local data failed to push." else "Connected. Pushed local data to server.")
+        status(if (remaining.anyDomain()) "Connected, but some local data failed to push." else if (same) "Connected." else "Connected. Pushed local data to server.")
     }
 
     private suspend fun connectAgain(preferences: SyncPreferences) {
@@ -215,6 +219,10 @@ class DefaultSyncEngine internal constructor(
             return
         }
         if (pendingConnect !== preferences) return
+        if (awaitsAnswer()) {
+            connectRetry.schedule(preferences)
+            return
+        }
         if (target(settings.awaitLoaded()) != target(preferences)) {
             pendingConnect = null
             return
@@ -225,9 +233,11 @@ class DefaultSyncEngine internal constructor(
         } else {
             // This operation alone may write; queued realtime work still waits on operation.
             pendingConnect = null
-            if (!domainPush { connectSnapshot(preferences, snapshot); true }) {
-                pendingConnect = preferences
-                connectRetry.schedule(preferences)
+            // The user can have switched domains off meanwhile.
+            val left = preferences.only(settings.preferences.value.namespaces())
+            if (left.anyDomain() && !domainPush { connectSnapshot(left, snapshot); true }) {
+                pendingConnect = left
+                connectRetry.schedule(left)
             }
         }
     }
@@ -308,9 +318,11 @@ class DefaultSyncEngine internal constructor(
         asked to (all != null)
     }
 
+    /** Whether a question about all domains is open, or its answer still has to be carried out. */
+    private fun awaitsAnswer() = state.value.conflictPending || choice != null
     /** Whether the user has to decide first about one of the [domains], or has decided and the server does not know yet. */
     private fun undecided(domains: (SyncPreferences) -> Boolean = { it.anyDomain() }) =
-        state.value.conflictPending || pendingConnect != null || choice?.preferences?.let(domains) == true
+        state.value.conflictPending || pendingConnect?.let(domains) == true || choice?.preferences?.let(domains) == true
 
     /**
      * The answer belongs to the exact playlists that were compared for the question. It is kept, over a restart
@@ -387,6 +399,7 @@ class DefaultSyncEngine internal constructor(
     private fun forgetConflict() {
         close(conflict = true)
         choice = null
+        pendingConnect = null
         answering = null
     }
 
@@ -608,8 +621,8 @@ class DefaultSyncEngine internal constructor(
         if (!appStateOnly && preferences.syncSettings) {
             val data = snapshot["settings"] as? JsonObject ?: JsonObject(emptyMap())
             val local = playerSettings.awaitLoaded()
-            val enabled = data.boolean("audio_normalization_enabled") ?: data.boolean("audioNormalizationEnabled") ?: local.normalizationEnabled
-            val strict = data.boolean("audio_normalization_strict_mode") ?: data.boolean("audioNormalizationStrictMode") ?: local.normalizationStrict
+            val enabled = data.normalizationEnabled() ?: local.normalizationEnabled
+            val strict = data.normalizationStrict() ?: local.normalizationStrict
             val agreed = base.get(SyncBase.SETTINGS, target)
             val localData = settingsJson(local.normalizationEnabled, local.normalizationStrict)
             val localSignature = settingsSignature(localData)
@@ -617,7 +630,7 @@ class DefaultSyncEngine internal constructor(
             val localChanged = agreed != null && localSignature != agreed.local
             val remoteChanged = agreed != null && remoteSignature != agreed.remote
             if (merge && localChanged && remoteChanged && localSignature != remoteSignature) {
-                ask(preferences, playlistsToAskAbout(snapshot, selectedFor(preferences), trigger))
+                ask(preferences, playlistsToAskAbout(snapshot, selectedFor(preferences).withoutPendingConnect(), trigger))
             } else if (merge && localChanged && !remoteChanged) {
                 settingsPush.push(preferences, localData)
             } else {
@@ -665,12 +678,16 @@ class DefaultSyncEngine internal constructor(
         }
     }
 
-    /** Room's receipt proves the import committed, even if the user edited its result before sync restarted. */
+    /**
+     * Room's receipt proves the import committed, even if the user edited its result before sync restarted. One of
+     * another account says that these playlists are that account's: finished as well, it ends the agreement with
+     * [target], and cannot count later for playlists that have changed accounts since.
+     */
     private suspend fun finishPlaylistImport(target: String) {
         if (recoveredImportTarget == target) return
-        importReceipt(target)?.let {
+        (importReceipt(target) ?: otherImportReceipt(target))?.let {
             base.finishImport(it)
-            clearImportReceipt(target)
+            clearImportReceipt(it.target)
             playlistPush.playlistsAgreed()
         }
         recoveredImportTarget = target
@@ -759,7 +776,7 @@ class DefaultSyncEngine internal constructor(
             localChanged = agreed != null && copies.local != agreed.local &&
                 playlistsSignature(config.exportPlaylistsWithCredentials(), withCredentials = true) != agreed.local,
             remoteChanged = agreed != null && copies.remote != agreed.remote && playlistsSignature(remote, withCredentials = true) != agreed.remote,
-            pairs, sent, answer, questioned = playlistPush.held, uncertain = playlistPush.uncertain,
+            sent, answer,
             known = known != null || playlistPush.held || answer != null, rolledBack = known?.remote == LOST_AGREEMENT)
         return PlaylistPlan(decidePlaylists(facts, trigger), local, copies, pairs, agreed, arrived = copies.remote == sent)
     }
@@ -892,8 +909,9 @@ class DefaultSyncEngine internal constructor(
     }
 
     private fun realtimePreferences(): SyncPreferences? = confirmedPreferences?.let { confirmed ->
-        selectedFor(confirmed)
+        selectedFor(confirmed).withoutPendingConnect()
     }
+    private fun SyncPreferences.withoutPendingConnect() = pendingConnect?.let { only(namespaces() - it.namespaces().toSet()) } ?: this
     /** The domains selected now, for the account of [account]. */
     private fun selectedFor(account: SyncPreferences) =
         settings.preferences.value.copy(serverTarget = account.serverTarget, authToken = account.authToken)
@@ -957,14 +975,39 @@ class DefaultSyncEngine internal constructor(
     private suspend fun pushLocal(preferences: SyncPreferences, snapshot: JsonObject, firstConnect: Boolean = false): SyncPreferences = supervisorScope {
         val id = settings.clientId()
         // Goes first: the other uploads move the version it expects.
+        playlistPush.conflicted = false
         val playlistsStored = !preferences.syncPlaylists || domainPush {
             !applyPlaylistSnapshot(snapshot, preferences.copy(syncProviderConfiguration = false), PlaylistTrigger.CONNECT).waits
         }
-        if (!playlistsStored && firstConnect) return@supervisorScope preferences
+        if (!playlistsStored && firstConnect && playlistPush.conflicted) return@supervisorScope preferences
         val appState = async { !preferences.syncAppState || pushAppState(preferences) }
         val settingsSent = async { !preferences.syncSettings || domainPush { settingsPush.push(preferences) } }
         val providers = async { !preferences.syncProviderConfiguration || domainPush { client.push(preferences, "provider-configuration", id, config.exportProviderConfigJson()) } }
         preferences.copy(syncPlaylists = !playlistsStored, syncAppState = !appState.await(), syncSettings = !settingsSent.await(), syncProviderConfiguration = !providers.await())
+    }
+
+    /** Whether the queue, settings and server addresses in [snapshot] are what this device has, as far as it syncs them. */
+    private suspend fun holdsOurData(snapshot: JsonObject, preferences: SyncPreferences): Boolean {
+        fun stored(namespace: String) = snapshot[namespace] as? JsonObject ?: JsonObject(emptyMap())
+        if (preferences.syncAppState && if (hasServerData(snapshot, preferences.only(listOf(APP_STATE)))) remoteSignature(stored(APP_STATE)) != localSignature()
+            else engine.queue.value.entries.isNotEmpty()) return false
+        if (preferences.syncSettings) {
+            val local = playerSettings.awaitLoaded()
+            if (stored("settings").run { normalizationEnabled() != local.normalizationEnabled || normalizationStrict() != local.normalizationStrict }) return false
+        }
+        if (!preferences.syncProviderConfiguration) return true
+        val local = config.exportProviderConfigJson() as? JsonObject ?: JsonObject(emptyMap())
+        fun JsonObject.address(provider: String) = (get(provider) as? JsonObject)?.string("base_url").orEmpty()
+        return listOf("jellyfin", "plex").all { isSameServer(stored("provider_configuration").address(it), local.address(it)) }
+    }
+
+    /** Records what [holdsOurData] has found, so that only later changes count. */
+    private suspend fun agreeOnOurData(snapshot: JsonObject, preferences: SyncPreferences) {
+        val target = syncBaseTarget(preferences)
+        (snapshot[APP_STATE] as? JsonObject)?.takeIf { hasServerData(snapshot, preferences.only(listOf(APP_STATE))) }?.let { base.set(SyncBase.APP_STATE, target, remoteSignature(it)) }
+        (snapshot["settings"] as? JsonObject)?.takeIf { preferences.syncSettings }?.let {
+            settingsPush.record(target, it, settingsJson(it.normalizationEnabled() == true, it.normalizationStrict() == true))
+        }
     }
 
     private suspend fun domainPush(block: suspend () -> Boolean): Boolean = try { block() } catch (e: Exception) {
@@ -998,9 +1041,8 @@ class DefaultSyncEngine internal constructor(
         /** The last attempt failed, so the server has to be read before the next. */
         var retrying = false
             private set
-        /** The last attempt failed without a version conflict, so edits on both sides since then are for the user to decide. */
-        var uncertain = false
-            private set
+        /** The last attempt failed because the server has a newer version. */
+        var conflicted = false
 
         private fun canPush() = confirmedPreferences != null && !undecided(selected)
         private fun answered() = domain == SyncBase.PLAYLISTS && answering != null && !undecided(selected)
@@ -1110,7 +1152,7 @@ class DefaultSyncEngine internal constructor(
         fun failed(target: String, conflict: Boolean = false) {
             lastPushAt = now()
             pendingTarget = target
-            uncertain = !conflict
+            conflicted = conflict
             retrying = true
             scheduleRetry()
         }
@@ -1121,7 +1163,7 @@ class DefaultSyncEngine internal constructor(
             retryDelay = MIN_PUSH_INTERVAL_MS
             pendingTarget = null
             retrying = false
-            uncertain = false
+            conflicted = false
         }
 
         private fun scheduleRetry() {
@@ -1193,7 +1235,7 @@ class DefaultSyncEngine internal constructor(
                             operation.withLock {
                                 val open = playlistOnlyConnectQuestion()
                                 if (open != null) refreshConnectQuestion(open)
-                                else if (!undecided()) {
+                                else if (!awaitsAnswer()) {
                                     // Local playback changed since the last push (e.g. started from the car while sync was
                                     // still connecting) is newer than the server's copy: store it before the pull can rewind it.
                                     val current = realtimePreferences() ?: preferences
@@ -1256,7 +1298,7 @@ class DefaultSyncEngine internal constructor(
 
     private suspend fun readUpdate(preferences: SyncPreferences, current: SyncPreferences, event: SyncUpdate) {
         if (event.version != null && event.version < lastSyncVersion) {
-            if (undecided()) return
+            if (awaitsAnswer()) return
             applySnapshot(client.snapshot(preferences) ?: throw IOException("Sync server unavailable."), current, merge = true)
             return
         }
@@ -1303,11 +1345,17 @@ internal const val PULL_WAITS = "Sync server unavailable. The pull will be repea
 internal const val IMPORT_WAITS = "Some server data could not be saved. It will be tried again."
 internal const val CHOICE_WAITS = "Sync server unavailable. Your choice will be applied when it can be reached."
 
+private fun JsonObject.normalizationEnabled() = boolean("audio_normalization_enabled") ?: boolean("audioNormalizationEnabled")
+private fun JsonObject.normalizationStrict() = boolean("audio_normalization_strict_mode") ?: boolean("audioNormalizationStrictMode")
 private fun JsonObject.playlists(): JsonElement = get("playlists") ?: JsonArray(emptyList())
 
 /** The document namespaces the user syncs, by their wire names. */
 private fun SyncPreferences.namespaces() = listOfNotNull(APP_STATE.takeIf { syncAppState }, "playlists".takeIf { syncPlaylists },
     "settings".takeIf { syncSettings }, "provider_configuration".takeIf { syncProviderConfiguration })
+
+private fun SyncPreferences.only(namespaces: Collection<String>) = copy(syncAppState = syncAppState && APP_STATE in namespaces,
+    syncPlaylists = syncPlaylists && "playlists" in namespaces, syncSettings = syncSettings && "settings" in namespaces,
+    syncProviderConfiguration = syncProviderConfiguration && "provider_configuration" in namespaces)
 
 private fun SyncPreferences.anyDomain() = syncAppState || syncPlaylists || syncSettings || syncProviderConfiguration
 

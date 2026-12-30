@@ -7,6 +7,7 @@ import com.anyplayer.android.data.playlists.PlaylistRepository
 import com.anyplayer.android.data.settings.*
 import com.anyplayer.android.data.transfer.*
 import com.anyplayer.android.playback.*
+import com.anyplayer.android.playback.backend.ItemKey
 import java.io.InputStream
 import java.lang.reflect.Proxy
 import kotlin.random.Random
@@ -58,7 +59,7 @@ internal class FakeEngine : PlaybackEngine {
     }
     override fun play(origin: ChangeOrigin) { player.value = player.value.copy(status = PlaybackStateType.PLAYING); changed("play", origin) }
     override fun pause(origin: ChangeOrigin) { player.value = player.value.copy(status = PlaybackStateType.PAUSED); changed("pause", origin) }
-    override fun seekTo(ms: Long, origin: ChangeOrigin) { player.value = player.value.copy(anchorPositionMs = ms); changed("seek:$ms", origin) }
+    override fun seekTo(ms: Long, origin: ChangeOrigin, item: ItemKey?) { player.value = player.value.copy(anchorPositionMs = ms); changed("seek:$ms", origin) }
     override fun setVolume(percent: Int, origin: ChangeOrigin) { player.value = player.value.copy(volume = percent); changed("volume:$percent", origin) }
     override fun setShuffle(on: Boolean, origin: ChangeOrigin) { queue.value = queue.value.copy(shuffle = on); changed("shuffle:$on", origin, true) }
     override fun setRepeat(mode: RepeatMode, origin: ChangeOrigin) { queue.value = queue.value.copy(repeat = mode); changed("repeat:$mode", origin) }
@@ -108,7 +109,8 @@ internal class FakeSyncBase : SyncBaseStore {
         if (version != null) versions[target] = maxOf(version, versions[target] ?: -1)
         if (domain == SyncBase.PLAYLISTS) { if (pairs) paired += target else paired -= target }
         localValues[domain to target] = localSignature
-        values.value += (domain to target) to signature
+        // Like the real one, it keeps one account per domain.
+        values.value = values.value.filterKeys { it.first != domain || it.second == target } + ((domain to target) to signature)
     }
     override suspend fun version(target: String) = versions[target]
     override suspend fun recordVersion(target: String, version: Long) { versions[target] = maxOf(version, versions[target] ?: -1) }
@@ -200,7 +202,8 @@ internal class FakeConfig : ConfigFiles {
     /** Like the real one, exports what it has without credentials. */
     override suspend fun exportPlaylistsJson(): JsonElement = playlists.withoutCredentials()
     override suspend fun exportPlaylistsWithCredentials(): JsonElement = playlists
-    override suspend fun exportProviderConfigJson(): JsonElement = JsonObject(emptyMap())
+    var providers: JsonElement = JsonObject(emptyMap())
+    override suspend fun exportProviderConfigJson(): JsonElement = providers
 
     private fun normalize(data: JsonElement): JsonElement {
         val json = Json { ignoreUnknownKeys = true }

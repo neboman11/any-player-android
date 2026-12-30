@@ -121,6 +121,15 @@ class IntroRepositoryTest {
         assertEquals(JsonNull, sent(synced)["url"])
     }
 
+    @Test fun `the login of a proxy in front of Plex is not for the sync server`() = runBlocking {
+        val old = Track("7", "Song", "Artist", source = SourceType.PLEX, url = "https://listener:invented@plex.example/library/parts/7/a%20b.mp3?X-Plex-Token=own")
+        server.enqueue(MockResponse().setBody("""{"track_key":"plex:7","excluded":false}"""))
+        repository.lookup(old)
+        val sent = server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8()
+        assertFalse(sent, "invented" in sent)
+        assertEquals(JsonPrimitive("https://plex.example/library/parts/7/a%20b.mp3?X-Plex-Token=own"), AppJson.parseToJsonElement(sent).jsonObject["url"])
+    }
+
     /** Nothing may leave the device once the user switched the AI DJ off, or chose another sync server. */
     @Test fun `a lookup that is under way ends without sending credentials`() = runBlocking {
         val switchOff = { player.update { it.copy(aiDjEnabled = false) } }

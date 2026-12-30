@@ -197,7 +197,9 @@ used by catalog/search/player calls; 401 gets one forced refresh/retry.
 `ProviderRegistry` maps sources to `JellyfinClient`, `PlexClient`, `SpotifyClient`:
 - Jellyfin uses legacy Emby token/authorization headers, resolves `/Users` when needed
   and generates `/Audio/{id}/universal` stream URLs; page size defaults to 300.
-- Plex uses `X-Plex-Token`, JSON responses and the media Part stream path.
+- Plex uses `X-Plex-Token`, JSON responses and the media Part stream path. A user name and password in
+  the server address are for a proxy in front of it: they stay in the connection, and API, picture and
+  stream requests to that server carry them as HTTP Basic (`loginFor`), never the addresses themselves.
 - Spotify uses Web API playlists/tracks/search and PKCE auth, not a native audio decoder.
   `DefaultAuthRepository.profiles` is UI-facing; `ConnectionStore.connections` holds
   persisted credentials. Restore is local for Jellyfin/Plex; Spotify refreshes when needed.
@@ -220,7 +222,7 @@ fragments and every query parameter not on a short list of harmless ones, and le
 it cannot read. Received files and queues are cleaned the same way, since older versions still send
 tokens. An address that differs from the stored one of the same entry only because it was cleaned
 never replaces it (`keptAddress`), and neither does one of another host for a song or picture of the
-connected server. A Plex address without a token, one of the connected server with an old token, and
+connected server. A custom song follows its file to a new web address, without the login of the old one. A Plex address without a token, one of the connected server with an old token, and
 a Jellyfin address of another host count as unknown (`needsLookup`) and are looked up by id.
 `PlexArtwork` signs only Plex picture paths below the base path of the connected server; Coil and the
 media notification use its client. Jellyfin headers need the same origin and base path. Requests are
@@ -298,24 +300,27 @@ a message says so.
   differs from that domain's local base; applied remote data is never echoed back. Failed
   pushes retry with backoff, and on socket open; both first fetch a full snapshot and run the
   merge. Playlists merge three-way: only one side changed → that side wins silently; both
-  changed → manual/startup pulls, reconnects and retries after a failed attempt ask for a
-  choice.
+  changed → the app always asks.
 - `decidePlaylists` (`PlaylistDecision.kt`) is the only place that decides about playlists, for
   start, Connect, Force Pull, notices, uploads and retries. Its comment lists the rules in order:
   equal copies never ask; an answer counts only for the exact two copies it was given for; a server
   copy equal to the last upload is that upload, even if its confirmation was lost; one changed side
-  wins; if both changed, the user decides, except that an update or upload keeps this device's
-  library when neither copy nor the last agreement has pairs. In that case edits another device
-  made to other playlists at the same moment can be lost. Without an agreement, only the first
-  Connect to a server without playlists uploads them unasked.
+  wins; if both changed, the user decides, whatever the occasion and also without pairs. Without an
+  agreement, only the first Connect to a server without playlists uploads them unasked.
 - The decision is made inside the import's Room transaction, but the agreement and the used-up
   answer are written after it has committed. If the app dies in between, the next merge finds equal
-  copies or asks; it never takes the old library for an edit. The one-time pair restore below notes
+  copies or asks; it never takes the old library for an edit. A receipt in Room tells which account the
+  last import came from; there is only one, and it is used up by the next sync, also with another account. The one-time pair restore below notes
   its signatures before it commits, for the same reason.
 - Every playlist push, also after an explicit choice, first fetches a snapshot and sends its
   version as `expected_version`; without a readable snapshot nothing is sent. On `409` it fetches
   and decides again. If only another namespace changed, an answer stays valid. On Connect to
-  an account without data, playlists go first, because every namespace moves the version.
+  an account without data, playlists go first, because every namespace moves the version: after a
+  `409` the other namespaces wait too. After any other failure they are sent and synced as usual, and
+  only the playlists are tried again, unless they were switched off meanwhile.
+- Connect asks when the server has data and any selected domain differs. If the queue, settings and
+  server addresses it has are this device's own, that is recorded as the agreement and nothing is
+  sent. Domains that are switched off are not compared.
 - An answer that could not be carried out yet is retried with backoff until the server confirms
   it, under the status "Sync server unavailable. Your choice will be applied when it can be
   reached." The playlists answer and the last unconfirmed upload are saved per account and survive
@@ -538,7 +543,8 @@ playlist detail routes; Settings contains General, Providers and AI DJ tabs.
 Route composables obtain ViewModels and collect with `collectAsStateWithLifecycle`.
 Screen components receive state/actions. Queue/track-table models build off-main using
 the compute dispatcher; occurrence keys avoid duplicate-track collisions. Search uses
-collectLatest for cancellation. Slider drags stay local until completion. Only visible
+collectLatest for cancellation. Slider drags stay local until completion; a position
+belongs to the song or break its drag began on and is dropped when another one plays by then. Only visible
 playing position widgets tick; the rest observes event-driven state. Settings document
 I/O goes through `SettingsDocuments`, not composable-side stream/crypto work.
 

@@ -1268,6 +1268,29 @@ class DefaultPlaybackEngineTest {
         assertEquals(ItemKey.Song(2) to 9_000L, f.exo.seeks.last())
         assertEquals("c", f.current)
     }
+    @Test fun aSeekChosenInOneItemNeverReachesTheNext() = runTest {
+        val f = pair(links = emptySet())
+        f.engine.setPendingBreak(PendingBreak(3, "dj", "file:///dj.wav")); runCurrent()
+        val song = ItemKey.Song(f.engine.queue.value.current!!.uid)
+        f.engine.seekTo(4_000, item = song); runCurrent()
+        assertEquals(4_000L, f.engine.positionMs())
+        // Released in the same moment as the change: the engine decides, not the screen.
+        f.engine.next(); f.engine.seekTo(9_000, item = song); runCurrent()
+        assertEquals("b", f.current)
+        assertEquals(0L, f.engine.positionMs())
+        f.engine.next(); runCurrent()
+        assertEquals(ItemKey.Break("dj"), f.engine.player.value.currentItem)
+        f.engine.seekTo(9_000, item = ItemKey.Song(2)); runCurrent()
+        assertEquals("the song before the break is not the break", 0L, f.engine.positionMs())
+        f.engine.seekTo(1_000, item = ItemKey.Break("dj")); runCurrent()
+        assertEquals(1_000L, f.engine.positionMs())
+        f.engine.next(); runCurrent()
+        assertEquals("c", f.current)
+        f.engine.seekTo(9_000, item = ItemKey.Break("dj")); runCurrent()
+        assertEquals(0L, f.engine.positionMs())
+        f.engine.seekTo(5_000); runCurrent()
+        assertEquals("a seek without an item is for whatever plays", 5_000L, f.engine.positionMs())
+    }
     @Test fun aSeekJustBeforeTheEndIsNotLostToIt() = runTest {
         val f = pair(links = emptySet())
         f.exo.pauseGate = CompletableDeferred()

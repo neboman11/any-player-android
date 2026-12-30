@@ -13,6 +13,7 @@ import com.anyplayer.android.dj.DjController
 import com.anyplayer.android.dj.introTrackKey
 import com.anyplayer.android.playback.PlaybackEngine
 import com.anyplayer.android.playback.PlayerState
+import com.anyplayer.android.playback.backend.ItemKey
 import com.anyplayer.android.ui.components.ComputeDispatcher
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
@@ -45,6 +46,8 @@ data class NowPlayingUi(
     val anchorPositionMs: Long = 0,
     val anchorElapsedMs: Long = 0,
     val canSeek: Boolean = false,
+    /** The song or DJ break the position belongs to. */
+    val item: ItemKey? = null,
     val volume: Int = 100,
     val shuffle: Boolean = false,
     val repeat: RepeatMode = RepeatMode.OFF,
@@ -122,6 +125,7 @@ class NowPlayingViewModel @Inject constructor(
             anchorPositionMs = player.anchorPositionMs,
             anchorElapsedMs = player.anchorElapsedRealtimeMs,
             canSeek = (dj != null || track != null) && (dj?.durationMs ?: player.durationMs) > 0,
+            item = player.currentItem,
             volume = player.volume,
             shuffle = header.shuffle,
             repeat = header.repeat,
@@ -171,7 +175,8 @@ class NowPlayingViewModel @Inject constructor(
 
     fun previous() = engine.previous()
 
-    fun seekTo(positionMs: Long) = engine.seekTo(positionMs)
+    /** [item]: the song or break the position was chosen in. */
+    fun seekTo(positionMs: Long, item: ItemKey? = null) = engine.seekTo(positionMs, item = item)
 
     fun setVolume(percent: Int) = engine.setVolume(percent.coerceIn(0, 100))
 

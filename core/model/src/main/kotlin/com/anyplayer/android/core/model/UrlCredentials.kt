@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.Credentials
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
@@ -106,6 +107,25 @@ fun serverAddress(url: String): String {
     return if (hasScheme) clean else clean.removePrefix("https://")
 }
 
+/** [serverAddress], but with the user name and password, which a proxy in front of the server can ask for ([loginFor]). */
+fun serverAddressWithLogin(url: String): String {
+    val clean = serverAddress(url)
+    if (clean.isEmpty()) return ""
+    val typed = url.trim().let { if (WEB_SCHEME.matchesAt(it, 0)) it else "https://$it" }.toHttpUrlOrNull()
+    if (typed?.hasUser() != true) return clean
+    return typed.newBuilder().query(null).fragment(null).build().toString().trimEnd('/')
+}
+
+/**
+ * The `Authorization` header with the user name and password in the address of [server], as HTTP Basic. Null when it
+ * has none or [url] leads elsewhere.
+ */
+fun loginFor(url: String, server: String): String? {
+    if ('@' !in server) return null
+    val address = server.toHttpUrlOrNull()?.takeIf { it.hasUser() && isAtServer(url, server) } ?: return null
+    return Credentials.basic(address.username, address.password, Charsets.UTF_8)
+}
+
 /** Whether [url] leads to the server at [server]. Another path on the same host can belong to another service. */
 fun isAtServer(url: String, server: String): Boolean {
     val address = url.toHttpUrlOrNull() ?: return false
@@ -158,10 +178,11 @@ private val ADDRESS_FIELDS = setOf("url", "image_url", "imageUrl")
 
 /**
  * This song as received from another device, but with the addresses [local] already has for it: received ones
- * never hold a token, so they must not replace one that works here. [servers]: see [keptAddress].
+ * never hold a token, so they must not replace one that works here. Only a file that no server is asked for can have
+ * moved, which its new address tells; it comes without the login of the old one. [servers]: see [keptAddress].
  */
 fun Track.keepingAddressesOf(local: Track?, servers: Collection<String>): Track = if (local == null) this else copy(
-    url = local.url?.takeIf(String::isNotBlank) ?: url,
+    url = if (source == SourceType.CUSTOM && isNewAddress(local.url.orEmpty(), url)) url else local.url?.takeIf(String::isNotBlank) ?: url,
     imageUrl = keptAddress(local.imageUrl, imageUrl, servers),
 )
 
@@ -175,6 +196,9 @@ fun keptAddress(local: String?, received: String?, servers: Collection<String>):
     servers.any { isAtServer(local, it) } && servers.none { isAtServer(received, it) } -> local
     else -> received
 }
+
+/** Whether [received] is a web address other than [local]. Files of another device cannot be opened here. */
+private fun isNewAddress(local: String, received: String?) = received?.toHttpUrlOrNull() != null && !isCleaned(local, received)
 
 /** Whether [received] can be [local] after someone removed credentials from it, by whatever rules. */
 private fun isCleaned(local: String, received: String): Boolean {

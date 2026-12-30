@@ -298,4 +298,7 @@ class SettingsViewModelsTest {
         vm.state.first { !it.transferBusy }
         assertEquals(before, engine.player.value to engine.queue.value)
     }
+
+    @Test fun theConnectionHintNeverShowsTheLoginInTheServerAddress() = assertEquals("Connected • https://media.example/plex",
+        providerConnectionTooltip(ProviderConnectionProfile(SourceType.PLEX, true, serverUrl = "https://listener:invented@media.example/plex")))
 }

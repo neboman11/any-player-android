@@ -28,7 +28,8 @@ internal class RecordingEngine : PlaybackEngine by FakeEngine() {
     }
     override fun playEntry(uid: Long, autoPlay: Boolean) { playedUid = uid }
     override fun playNext(track: Track) { queued += track }
-    override fun seekTo(ms: Long, origin: ChangeOrigin) { seeks += ms }
+    val soughtItems = mutableListOf<com.anyplayer.android.playback.backend.ItemKey?>()
+    override fun seekTo(ms: Long, origin: ChangeOrigin, item: com.anyplayer.android.playback.backend.ItemKey?) { seeks += ms; soughtItems += item }
     override fun setVolume(percent: Int, origin: ChangeOrigin) { volumes += percent }
 }
 

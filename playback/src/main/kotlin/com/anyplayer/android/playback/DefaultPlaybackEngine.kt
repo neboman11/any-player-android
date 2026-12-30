@@ -533,7 +533,9 @@ class DefaultPlaybackEngine internal constructor(
                 else -> null
             })
     }
-    override fun seekTo(ms: Long, origin: ChangeOrigin) = command { seek(ms, origin) }
+    override fun seekTo(ms: Long, origin: ChangeOrigin, item: ItemKey?) = command {
+        if (item == null || item == playingKey()) seek(ms, origin)
+    }
     private fun seek(ms: Long, origin: ChangeOrigin) {
         seekPosition = ms.coerceAtLeast(0).let { if (player.value.durationMs > 0) it.coerceAtMost(player.value.durationMs) else it }
         seekKey = playingKey()

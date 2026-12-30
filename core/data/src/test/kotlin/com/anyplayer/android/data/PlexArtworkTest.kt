@@ -33,6 +33,26 @@ class PlexArtworkTest {
         assertNull(plexAddress("https://plex.example/base/a".toHttpUrl(), connection.copy(token = null)))
     }
 
+    @Test fun picturesBehindAProxyAreRequestedWithItsLogin() {
+        MockWebServer().use { server -> MockWebServer().use { other ->
+            val picture = "/library/metadata/7/thumb/3"
+            val connections = FakeConnections(StoredConnection(SourceType.PLEX, server.url("/").toString().replace("://", "://listener:invented@"), token = "own"))
+            val client = PlexArtwork(OkHttpClient(), connections).client
+            fun requested(url: String, at: MockWebServer = server): String? {
+                at.enqueue(MockResponse())
+                client.newCall(Request.Builder().url(url).build()).execute().close()
+                return at.takeRequest().getHeader("Authorization")
+            }
+            val basic = okhttp3.Credentials.basic("listener", "invented")
+            assertEquals(basic, requested(server.url(picture).toString()))
+            assertEquals(basic, requested(server.url("$picture?X-Plex-Token=local").toString()))
+            assertNull(requested(other.url("/cover.jpg").toString(), other))
+            assertNull(requested(other.url("$picture?X-Plex-Token=its-own").toString(), other))
+            server.enqueue(MockResponse().setResponseCode(302).addHeader("Location", other.url("/elsewhere")))
+            assertNull("not after a redirect", requested(server.url(picture).toString(), other))
+        } }
+    }
+
     @Test fun requestsAreSignedOnlyWhenTheyHaveNoTokenOfTheirOwn() {
         MockWebServer().use { server ->
             server.start()

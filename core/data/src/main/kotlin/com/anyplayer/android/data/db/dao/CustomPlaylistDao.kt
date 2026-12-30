@@ -12,8 +12,18 @@ import kotlinx.coroutines.flow.Flow
 abstract class CustomPlaylistDao {
     @Query("SELECT * FROM playlist_import_receipts WHERE target = :target")
     abstract suspend fun importReceipt(target: String): PlaylistImportReceipt?
+    @Query("SELECT * FROM playlist_import_receipts WHERE target != :target LIMIT 1")
+    abstract suspend fun otherImportReceipt(target: String): PlaylistImportReceipt?
     @Upsert
-    abstract suspend fun saveImportReceipt(receipt: PlaylistImportReceipt)
+    protected abstract suspend fun upsertImportReceipt(receipt: PlaylistImportReceipt)
+    @Query("DELETE FROM playlist_import_receipts WHERE target != :target")
+    protected abstract suspend fun clearOtherImportReceipts(target: String)
+    /** An import replaces the playlists, so what earlier ones brought from other accounts says nothing any more. */
+    @Transaction
+    open suspend fun saveImportReceipt(receipt: PlaylistImportReceipt) {
+        clearOtherImportReceipts(receipt.target)
+        upsertImportReceipt(receipt)
+    }
     @Query("DELETE FROM playlist_import_receipts WHERE target = :target")
     abstract suspend fun clearImportReceipt(target: String)
 

@@ -31,15 +31,9 @@ internal class PlaylistFacts(
     val agreed: Boolean,
     val localChanged: Boolean,
     val remoteChanged: Boolean,
-    /** Either copy or the last agreement has pairs. */
-    val pairs: Boolean,
     /** The last copy this device tried to upload, when it does not know whether that worked. */
     val sent: String? = null,
     val answer: PlaylistAnswer? = null,
-    /** A question is open, or was dismissed, about an earlier state of the copies. */
-    val questioned: Boolean = false,
-    /** The last upload failed for a reason other than a newer server copy. */
-    val uncertain: Boolean = false,
     /** The server had playlists of this device before, although there is no agreement (any more). */
     val known: Boolean = false,
     val rolledBack: Boolean = false,
@@ -52,8 +46,7 @@ internal class PlaylistFacts(
  * 2. An answer counts for the exact copies it was given for.
  * 3. A server copy that equals the last upload is that upload, even if its confirmation was lost.
  * 4. If only one side changed since the last agreement, that side wins.
- * 5. If both did, this device wins an update or upload, as it has the latest edit. With pairs, after an uncertain
- *    upload, while a question is open, or at start, Connect and Force Pull, the user decides.
+ * 5. If both did, the user decides, whatever the occasion.
  * 6. Only the first Connect to a server without playlists uploads without an agreement.
  */
 internal fun decidePlaylists(facts: PlaylistFacts, trigger: PlaylistTrigger): PlaylistStep = with(facts) {
@@ -78,7 +71,6 @@ internal fun decidePlaylists(facts: PlaylistFacts, trigger: PlaylistTrigger): Pl
         remoteChanged && remoteEmpty && !localEmpty -> PlaylistStep.ASK
         !remoteChanged -> if (localChanged) PlaylistStep.UPLOAD else PlaylistStep.UNCHANGED
         !localChanged -> PlaylistStep.TAKE_SERVER
-        trigger == PlaylistTrigger.REALTIME && !pairs && !uncertain && !questioned && answer == null -> PlaylistStep.UPLOAD
         else -> PlaylistStep.ASK
     }
 }
